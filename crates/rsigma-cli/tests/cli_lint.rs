@@ -1,6 +1,6 @@
 //! Integration tests for the lint subcommand.
 
-mod common;
+use crate::common;
 
 use common::{rsigma, temp_file};
 use predicates::prelude::*;
@@ -353,6 +353,32 @@ detection:
         .stdout(predicate::str::contains("schema:"));
 }
 
+#[test]
+fn lint_with_local_schema_stops_at_malformed_yaml() {
+    let schema_file = temp_file(
+        ".json",
+        r#"{"type": "object", "properties": {"title": {"maxLength": 10}}}"#,
+    );
+    let rule = temp_file(
+        ".yml",
+        "title: This Title Is Way Too Long\n---\ntitle: [unclosed\n",
+    );
+
+    rsigma()
+        .args([
+            "rule",
+            "lint",
+            rule.path().to_str().unwrap(),
+            "--schema",
+            schema_file.path().to_str().unwrap(),
+        ])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("schema:"))
+        .stdout(predicate::str::contains("YAML parse error"));
+}
+
 // =========================================================================
 // lint --fix
 // =========================================================================
@@ -545,4 +571,194 @@ fn lint_quiet_still_emits_findings() {
         .args(["--quiet", "rule", "lint", rule.path().to_str().unwrap()])
         .assert()
         .stdout(predicate::str::contains("invalid_level"));
+}
+
+#[test]
+fn lint_reports_undefined_condition_reference() {
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: Missing Reference
+correlation:
+    type: temporal
+    rules: [login]
+    group-by: [User]
+    timespan: 5m
+    condition: login and not mfa
+"#,
+    );
+    rsigma()
+        .args(["rule", "lint", rule.path().to_str().unwrap()])
+        .assert()
+        .stdout(predicate::str::contains(
+            "extended_condition_undefined_rule",
+        ));
+}
+
+const LINT_PLACEHOLDER_RULE: &str = r#"title: Known DCs
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4886
+    filter_main_known:
+        Attributes|contains|expand: '%known_cdcs%'
+    filter_main_admins:
+        User|expand: '%admins%'
+    condition: selection and not 1 of filter_main_*
+"#;
+
+fn lint_json(args: &[&str], dir: &std::path::Path) -> serde_json::Value {
+    let output = rsigma()
+        .current_dir(dir)
+        .args(["rule", "lint"])
+        .args(args)
+        .args(["--output-format", "json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// The 1-based line of every finding of `rule_name` in a lint JSON envelope.
+fn findings(report: &serde_json::Value, rule_name: &str) -> Vec<u64> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["rule"] == rule_name)
+        .map(|w| w["line"].as_u64().unwrap_or(u64::MAX))
+        .collect()
+}
+
+#[test]
+fn unresolved_placeholder_runs_only_with_pipelines() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("rule.yml"), LINT_PLACEHOLDER_RULE).unwrap();
+    std::fs::write(
+        dir.path().join("dcs.yml"),
+        "name: dcs\nvars:\n  known_cdcs: [dc1]\n  admins: [root]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("unrelated.yml"),
+        "name: u\ntransformations:\n  - type: field_name_suffix\n    suffix: ''\n",
+    )
+    .unwrap();
+
+    let report = lint_json(&["rule.yml"], dir.path());
+    assert!(findings(&report, "unresolved_placeholder").is_empty());
+
+    let report = lint_json(&["rule.yml", "-p", "dcs.yml"], dir.path());
+    assert!(findings(&report, "unresolved_placeholder").is_empty());
+
+    let report = lint_json(&["rule.yml", "-p", "unrelated.yml"], dir.path());
+    assert_eq!(findings(&report, "unresolved_placeholder"), [9, 11]);
+
+    let report = lint_json(
+        &[
+            "rule.yml",
+            "-p",
+            "unrelated.yml",
+            "--disable",
+            "unresolved_placeholder",
+        ],
+        dir.path(),
+    );
+    assert!(findings(&report, "unresolved_placeholder").is_empty());
+
+    std::fs::write(
+        dir.path().join("suppressed.yml"),
+        format!("# rsigma-disable unresolved_placeholder\n{LINT_PLACEHOLDER_RULE}"),
+    )
+    .unwrap();
+    let report = lint_json(&["suppressed.yml", "-p", "unrelated.yml"], dir.path());
+    assert!(findings(&report, "unresolved_placeholder").is_empty());
+}
+
+#[test]
+fn lint_config_pipelines_resolve_against_the_config_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::create_dir_all(rules.join("windows")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pipelines")).unwrap();
+    std::fs::write(rules.join("windows/rule.yml"), LINT_PLACEHOLDER_RULE).unwrap();
+    std::fs::write(
+        dir.path().join("pipelines/dcs.yml"),
+        "name: dcs\nvars:\n  known_cdcs: [dc1]\ntransformations:\n  - type: value_placeholders\n    include: [known_cdcs]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".rsigma-lint.yml"),
+        "pipelines:\n  - pipelines/dcs.yml\n",
+    )
+    .unwrap();
+    let report = lint_json(&["rules"], dir.path());
+    assert_eq!(findings(&report, "unresolved_placeholder"), [11]);
+    // `-p` replaces the configured list.
+    std::fs::write(
+        dir.path().join("all.yml"),
+        "name: all\nvars:\n  known_cdcs: [dc1]\n  admins: [root]\ntransformations:\n  - type: value_placeholders\n",
+    )
+    .unwrap();
+    let report = lint_json(&["rules", "-p", "all.yml"], dir.path());
+    assert!(findings(&report, "unresolved_placeholder").is_empty());
+}
+
+#[test]
+fn expand_without_placeholder_fix_round_trip() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("rule.yml");
+    std::fs::write(
+        &path,
+        "title: T\nlogsource:\n    category: test\ndetection:\n    sel:\n        F|contains|expand: 'plain'\n        G|expand: '100\\%'\n    condition: sel\n",
+    )
+    .unwrap();
+    let report = lint_json(&["rule.yml"], dir.path());
+    assert_eq!(findings(&report, "expand_without_placeholder"), [6, 7]);
+    rsigma()
+        .args(["rule", "lint", path.to_str().unwrap(), "--fix"])
+        .output()
+        .unwrap();
+    let fixed = std::fs::read_to_string(&path).unwrap();
+    assert!(fixed.contains("        F|contains: 'plain'\n"), "{fixed}");
+    assert!(fixed.contains("        G|expand: '100\\%'\n"), "{fixed}");
+    let report = lint_json(&["rule.yml"], dir.path());
+    assert_eq!(findings(&report, "expand_without_placeholder"), [7]);
+}
+
+#[cfg(unix)]
+#[test]
+fn lint_escapes_control_characters_in_file_paths() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("bad\u{1b}[2J.yml"), LINT_INVALID_LEVEL).unwrap();
+    std::fs::write(
+        dir.path().join("ok\u{1b}]0;pwned\u{7}.yml"),
+        LINT_VALID_RULE,
+    )
+    .unwrap();
+    let output = rsigma()
+        .args([
+            "rule",
+            "lint",
+            dir.path().to_str().unwrap(),
+            "--verbose",
+            "--color",
+            "never",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains(['\u{1b}', '\u{7}']),
+        "raw control characters reached the terminal: {stdout:?}"
+    );
+    assert!(stdout.contains("bad\\x1b[2J.yml\n"), "{stdout}");
+    assert!(stdout.contains("ok\\x1b]0;pwned\\x07.yml OK"), "{stdout}");
 }

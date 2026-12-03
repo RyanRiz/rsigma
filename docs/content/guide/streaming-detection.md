@@ -99,6 +99,8 @@ rsigma engine daemon -r rules/ --timestamp-field time --timestamp-field _ts
 
 When an event has no parseable timestamp, the daemon falls back to the wall clock by default. Pass `--timestamp-fallback skip` to instead drop the event from correlation state (detections still fire). This is what you want for forensic replay of historical data.
 
+A timestamp more than `--max-future-skew` (default `5m`, config key `daemon.correlation.max_future_skew`) ahead of the wall clock also keeps the event out of correlation state, counted in `rsigma_correlation_future_events_skipped_total`, and a smaller lead is clamped to the wall clock. State restored from `--state-db` gets the same bound. {{ added "unreleased" }}
+
 ### Window modes
 
 A correlation rule's optional `window` attribute controls how its `timespan` is anchored to the stream, and the engine evaluates each mode directly:
@@ -107,12 +109,19 @@ A correlation rule's optional `window` attribute controls how its `timespan` is 
 - `tumbling`: fixed, boundary-aligned, non-overlapping buckets of size `timespan`. The per-group state resets when an event lands in a new bucket. Use this when you want calendar-style buckets (for example a per-hour quota), accepting that events on opposite sides of a boundary are not compared.
 - `session`: a dynamic window that stays open while consecutive in-group events are within `gap` of each other, and closes after `gap` of inactivity. It restarts once the total span would exceed `timespan` (the hard cap). This is the only mode that catches a low-and-slow chain whose steps are each close together but whose total span exceeds any fixed `timespan`.
 
-`window` and `gap` are an RSigma extension (a portable-spec version was declined upstream), so the primary spelling is the `rsigma.*` engine-extension namespace and the bare keys are kept as aliases. Both of these are equivalent:
+`window` and `gap` are an RSigma extension (a [portable-spec version](https://github.com/SigmaHQ/sigma-specification/issues/214) was declined upstream), so the primary spelling is the `rsigma.*` engine-extension namespace and the bare keys are kept as aliases. All of these are equivalent:
 
 ```yaml
 # Primary: rsigma.* extension keys (top level, like rsigma.suppress)
 rsigma.window: session
 rsigma.gap: 5m
+```
+
+```yaml
+# The same keys inside the custom_attributes block
+custom_attributes:
+    rsigma.window: session
+    rsigma.gap: 5m
 ```
 
 ```yaml
@@ -122,11 +131,28 @@ correlation:
     gap: 5m
 ```
 
-The `rsigma.*` spelling wins if both appear. The engine reads the resolved value either way.
+The `custom_attributes:` block wins over a top-level `rsigma.*` key, and either wins over the `correlation` keys. {{ added "unreleased" }} A pipeline's `set_custom_attribute` and a ruleset overlay can also set `rsigma.window` and `rsigma.gap`. An override that switches to `sliding` or `tumbling` drops the gap, and one that switches to `session` needs a gap. The engine reads the resolved value either way.
 
-Window decisions follow arrival order, the same contract as the existing sliding window: the engine reasons about the events currently retained per group, not a global watermark. One asymmetry is deliberate: a tumbling window discards a late event that belongs to an earlier, already-passed bucket rather than letting it reset the active bucket, so out-of-order stragglers cannot wipe an accumulating count. Window bookkeeping is derived from the per-group timestamps already tracked, so persisted state (`--state-db`) stays compatible and survives upgrades.
+Window decisions are made per group against the events it retains, not a global watermark, and the retained events stay ordered by timestamp whatever order they arrive in. A late event joins the window it belongs to, and is discarded when that window has already passed: a sliding window ends at the newer of the event and the group's newest entry, so an event older than that window is dropped; a tumbling window drops an event from an earlier bucket rather than letting it reset the active one; and a session window drops an event from a session that already closed rather than restarting or extending the current one. An older event never moves a group's newest timestamp back, so it cannot make an active session look idle. {{ added "unreleased" }} Window bookkeeping is derived from the per-group timestamps already tracked, so persisted state (`--state-db`) stays compatible and survives upgrades.
 
 All three modes have the same per-event cost (the window decision is O(1)), so choosing `session` over `sliding` is free at evaluation time; what differs is how long state is retained per group. See [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) for the memory characteristics and the [Benchmarks](../benchmarks.md#window-mode-memory-stress) page for measured numbers under high-cardinality and long-lived-session stress.
+
+## Absence correlations in the daemon
+
+Absence correlations, including deadman alerts, fire from a per-tenant event-time clock. The daemon keeps one clock per tenant, advanced by the event timestamps it sees. While input is idle, a one-second tick advances each tenant with absence state by the elapsed real time, so a host that stops sending heartbeats alerts after its deadline even when no further events arrive. A tenant whose events all used the wall-clock fallback is advanced to the wall clock. Batches whose events are no newer than the clock, such as a stuck source replaying old records, neither restart that advance nor move a wall-clock tenant back to event time. {{ added "unreleased" }}
+
+A streaming daemon never finalizes, including on a shutdown signal: pending obligations wait for their deadline on the clock. A stdin batch run that reads to end of input without `--state-db` finalizes pending obligations the way `engine eval` does, and armed deadmen stay armed. Any other end of input, such as a lost connection or a failed stdin read, leaves them pending. With `--state-db`, pending obligations, armed deadmen, and tenant clocks persist across runs, which covers the documented cron-style `--input stdin --state-db` workflow. Restoring state and hot-reloading reset the idle reference to now, so downtime does not count and a restart does not cause an alert storm.
+
+Six metrics report absence behavior: `rsigma_correlation_absence_pending`, `rsigma_correlation_absence_fired_total`, `rsigma_correlation_absence_cancelled_total`, `rsigma_correlation_absence_refused_total`, `rsigma_correlation_absence_evicted_total`, and `rsigma_correlation_absence_late_negatives_total`. A rising `late_negatives_total` means negated hits are arriving after their deadline fired, so increase `rsigma.absence_grace` or widen the window:
+
+```yaml
+- alert: RsigmaAbsenceLateNegatives
+  expr: rate(rsigma_correlation_absence_late_negatives_total[10m]) > 0
+  for: 15m
+  labels: {severity: warning}
+```
+
+{{ added "unreleased" }}
 
 ## Output sinks
 
@@ -175,6 +201,8 @@ If the new configuration fails to parse, the daemon keeps the old engine running
 Correlation windows carry over to the new engine for correlations that still exist after the reload. Rules load while events keep flowing through the old engine; the window state is then copied across and the engines swapped while ordered batches are briefly paused, so counts and windows include every event processed during the load.
 
 Builtin pipelines (`ecs_windows`, `sysmon`) are embedded in the binary and are not file-watched.
+
+The watcher does not follow symlinks or junctions out of a watched directory unless the daemon runs with `--follow-external-links`, the same flag that makes rule loading follow them, so a link to `/` in the rules directory cannot make it watch the whole filesystem. Links that stay inside the directory are watched through their targets. {{ added "unreleased" }}
 
 ## State persistence
 

@@ -11,7 +11,10 @@ mod value;
 
 use std::collections::HashMap;
 
-use rsigma_parser::validate::{check_detection_item, check_regex, exists_flag};
+use rsigma_parser::validate::{
+    MAX_WINDASH_VARIANTS_PER_RULE, check_detection_item, check_detection_windash_budget,
+    check_item_windash_budget, check_regex, check_windash_budget, exists_flag,
+};
 use rsigma_parser::{
     ConditionExpr, CorrelationRule, Detection, DetectionItem, Detections, FilterRule, Modifier,
     SigmaParserError, SigmaRule, SigmaValue,
@@ -25,7 +28,7 @@ use crate::{
 
 use helpers::{Result, yaml_to_json_map};
 use mod_ctx::ModCtx;
-use value::{lower_value, lower_value_keywords};
+use value::{lower_fieldless_bool, lower_value, lower_value_keywords};
 
 /// Options controlling the lowering strictness.
 #[derive(Debug, Clone, Default)]
@@ -36,8 +39,15 @@ pub struct LowerOptions {
     pub permissive_placeholders: bool,
 }
 
+/// A `|windash` budget rejection, carried as the parser's error for it.
+fn windash_budget(message: String) -> IrError {
+    IrError::Parser(rsigma_parser::SigmaParserError::WindashBudget(message))
+}
+
 /// Lower a single parsed `SigmaRule` into its HIR form.
 pub fn lower_rule(rule: &SigmaRule, opts: &LowerOptions) -> Result<IrRule> {
+    check_windash_budget(&rule.detection)
+        .map_err(|e| windash_budget(format!("rule '{}': {e}", rule.title)))?;
     let mut detections = HashMap::new();
     for (name, detection) in &rule.detection.named {
         detections.insert(name.clone(), lower_detection(detection, opts)?);
@@ -75,6 +85,23 @@ pub fn lower_conditions(section: &Detections) -> Result<Vec<IrCondition>> {
 
 /// Lower a parsed detection into `IrDetection`.
 pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrDetection> {
+    let total = check_detection_windash_budget(detection).map_err(windash_budget)?;
+    if total > MAX_WINDASH_VARIANTS_PER_RULE {
+        return Err(windash_budget(format!(
+            "|windash expands the detection into {total} variants, more than the limit of \
+             {MAX_WINDASH_VARIANTS_PER_RULE} for one rule"
+        )));
+    }
+    lower_detection_in(detection, opts, false)
+}
+
+/// Lower a detection whose field-less items match the event when
+/// `array_member` is false, and an array member inside an array body.
+fn lower_detection_in(
+    detection: &Detection,
+    opts: &LowerOptions,
+    array_member: bool,
+) -> Result<IrDetection> {
     match detection {
         Detection::AllOf(items) => {
             if items.is_empty() {
@@ -84,7 +111,7 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
             }
             let lowered: Result<Vec<_>> = items
                 .iter()
-                .map(|item| lower_detection_item(item, opts))
+                .map(|item| lower_item(item, opts, array_member))
                 .collect();
             Ok(IrDetection::AllOf(lowered?))
         }
@@ -94,7 +121,10 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
                     "AnyOf detection must not be empty (would never match)".into(),
                 ));
             }
-            let lowered: Result<Vec<_>> = dets.iter().map(|d| lower_detection(d, opts)).collect();
+            let lowered: Result<Vec<_>> = dets
+                .iter()
+                .map(|d| lower_detection_in(d, opts, array_member))
+                .collect();
             Ok(IrDetection::AnyOf(lowered?))
         }
         Detection::ArrayMatch {
@@ -102,7 +132,7 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
             quantifier,
             body,
         } => {
-            let compiled_body = lower_detection(body, opts)?;
+            let compiled_body = lower_detection_in(body, opts, true)?;
             Ok(IrDetection::ArrayMatch {
                 field: field.clone(),
                 quantifier: *quantifier,
@@ -115,7 +145,10 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
                     "And detection must not be empty".into(),
                 ));
             }
-            let lowered: Result<Vec<_>> = dets.iter().map(|d| lower_detection(d, opts)).collect();
+            let lowered: Result<Vec<_>> = dets
+                .iter()
+                .map(|d| lower_detection_in(d, opts, array_member))
+                .collect();
             Ok(IrDetection::And(lowered?))
         }
         Detection::Conditional { named, condition } => {
@@ -126,7 +159,7 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
             }
             let mut lowered_named = HashMap::new();
             for (k, d) in named {
-                lowered_named.insert(k.clone(), lower_detection(d, opts)?);
+                lowered_named.insert(k.clone(), lower_detection_in(d, opts, array_member)?);
             }
             let names: Vec<String> = lowered_named.keys().cloned().collect();
             let lowered_cond = lower_condition(condition, &names)?;
@@ -155,6 +188,15 @@ pub fn lower_detection(detection: &Detection, opts: &LowerOptions) -> Result<IrD
 
 /// Lower a detection item — absorbs modifier interpretation.
 pub fn lower_detection_item(item: &DetectionItem, opts: &LowerOptions) -> Result<IrDetectionItem> {
+    check_item_windash_budget(item).map_err(windash_budget)?;
+    lower_item(item, opts, false)
+}
+
+fn lower_item(
+    item: &DetectionItem,
+    opts: &LowerOptions,
+    array_member: bool,
+) -> Result<IrDetectionItem> {
     if !opts.permissive_placeholders {
         for v in &item.values {
             reject_placeholders(v)?;
@@ -198,6 +240,8 @@ pub fn lower_detection_item(item: &DetectionItem, opts: &LowerOptions) -> Result
             _ => None,
         }
         .ok_or_else(|| IrError::IncompatibleValue("|exists takes a single boolean value".into()))?;
+        // `|neq` negates the whole item, so `|exists|neq: true` means the field is absent.
+        let expect = expect != ctx.has_neq();
         return Ok(IrDetectionItem {
             field: item.field.name.clone(),
             matcher: IrMatcher::Exists(expect),
@@ -230,7 +274,12 @@ pub fn lower_detection_item(item: &DetectionItem, opts: &LowerOptions) -> Result
     let matchers: Result<Vec<IrMatcher>> = item
         .values
         .iter()
-        .map(|v| lower_value(v, &value_ctx))
+        .map(|v| match (v, &item.field.name) {
+            // A field-less boolean searches the event for the word, as in a
+            // keyword list; inside an array body it compares the member.
+            (SigmaValue::Bool(b), None) if !array_member => Ok(lower_fieldless_bool(*b)),
+            _ => lower_value(v, &value_ctx),
+        })
         .collect();
     let matchers = matchers?;
 
@@ -330,6 +379,8 @@ pub fn lower_correlation(corr: &CorrelationRule) -> Result<IrCorrelation> {
 
 /// Lower a filter rule into `IrFilter`.
 pub fn lower_filter(filter: &FilterRule, opts: &LowerOptions) -> Result<IrFilter> {
+    check_windash_budget(&filter.detection)
+        .map_err(|e| windash_budget(format!("filter '{}': {e}", filter.title)))?;
     let mut detections = HashMap::new();
     for (name, detection) in &filter.detection.named {
         detections.insert(name.clone(), lower_detection(detection, opts)?);

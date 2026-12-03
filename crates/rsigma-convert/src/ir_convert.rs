@@ -11,11 +11,13 @@
 use std::collections::HashMap;
 
 use rsigma_ir::{
-    IrCondition, IrDetection, IrDetectionItem, IrMatcher, IrNumber, IrStrOp, NumericLiteral,
+    IrCondition, IrDetection, IrDetectionItem, IrEncoding, IrMatcher, IrNumber, IrStrOp,
+    NumericLiteral,
 };
 use rsigma_parser::{Quantifier, SelectorPattern};
 
 use crate::backend::{Backend, CompareOp, TokenType};
+use crate::condition_ir::ir_err;
 use crate::convert::field_has_positional_index;
 use crate::error::{ConvertError, Result};
 use crate::state::{ConversionState, ConvertResult};
@@ -238,8 +240,40 @@ fn convert_keyword<B: Backend + ?Sized>(
         IrMatcher::Str {
             op: IrStrOp::Exact | IrStrOp::Contains,
             pattern,
-            ..
+            case_insensitive: true,
         } => backend.convert_keyword_str(pattern, state),
+        IrMatcher::Str {
+            op: IrStrOp::Exact | IrStrOp::Contains,
+            pattern,
+            case_insensitive: false,
+        } => backend.convert_keyword_str_cased(pattern, state),
+        IrMatcher::Encoded {
+            encodings,
+            op,
+            pattern,
+            case_insensitive,
+        } => {
+            let base64 = encodings
+                .iter()
+                .any(|e| matches!(e, IrEncoding::Base64 | IrEncoding::Base64Offset));
+            let parts = rsigma_ir::encoding::expand_encoded(encodings, *op, pattern)
+                .map_err(ir_err)?
+                .into_iter()
+                .map(|(op, pattern)| {
+                    if base64 {
+                        backend.convert_keyword_substr(&pattern, *case_insensitive, state)
+                    } else {
+                        let variant = IrMatcher::Str {
+                            op,
+                            pattern,
+                            case_insensitive: *case_insensitive,
+                        };
+                        convert_keyword(backend, &variant, state)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            backend.convert_condition_or(&parts)
+        }
         IrMatcher::NumericEq(n) => backend.convert_keyword_num(number(n)?, state),
         _ => Err(ConvertError::UnsupportedKeyword),
     }
@@ -267,6 +301,11 @@ fn convert_keyword_item<B: Backend + ?Sized>(
             let expr = convert_keyword_item(backend, inner, state)?;
             negate(backend, Operand::new(expr, matcher_op(inner)))
         }
+        IrMatcher::Str {
+            op: IrStrOp::Contains,
+            pattern,
+            case_insensitive,
+        } => backend.convert_keyword_contains(pattern, *case_insensitive, state),
         other => convert_keyword(backend, other, state),
     }
 }
@@ -412,23 +451,15 @@ fn convert_leaf<B: Backend + ?Sized>(
             "encoding modifiers must be expanded before conversion".into(),
         )),
         IrMatcher::Not(inner) => convert_not(backend, field, inner, state),
-        IrMatcher::Expand { template, .. } => {
-            let unresolved: Vec<&str> = template
-                .iter()
-                .filter_map(|part| match part {
-                    rsigma_ir::IrExpandPart::Placeholder(name) => Some(name.as_str()),
-                    rsigma_ir::IrExpandPart::Literal(_) => None,
-                })
-                .collect();
-            Err(ConvertError::UnsupportedModifier(format!(
-                "expand placeholder(s) {} not resolved by a pipeline; conversion \
-                 cannot substitute event fields at match time",
-                unresolved
-                    .iter()
-                    .map(|name| format!("%{name}%"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )))
+        IrMatcher::Expand { .. } => {
+            let mut names = Vec::new();
+            crate::placeholders::collect_matcher(matcher, &mut names);
+            names.sort_unstable();
+            names.dedup();
+            Err(ConvertError::UnresolvedPlaceholder {
+                placeholders: names.into_iter().map(str::to_string).collect(),
+                locations: vec![format!("field '{field}'")],
+            })
         }
         IrMatcher::TimestampPart { .. } => {
             Err(ConvertError::UnsupportedModifier("timestamp part".into()))

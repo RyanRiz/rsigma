@@ -3,7 +3,7 @@
 //! Every test works on a writable copy of the ruleset fixtures, so a test can
 //! add configs and overlays without disturbing the committed fixtures.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -523,7 +523,8 @@ fn explicit_pipeline_overrides_the_ruleset_pipeline() {
             "--pipeline",
             "ecs_windows",
             "--event",
-            r#"{"process.executable":"C:\\Windows\\System32\\whoami.exe","User":"SYSTEM"}"#,
+            // The pipeline maps the filter's `User` too.
+            r#"{"process.executable":"C:\\Windows\\System32\\whoami.exe","user.name":"SYSTEM"}"#,
             "--emit-detections",
             "--output-format",
             "json",

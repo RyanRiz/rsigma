@@ -56,11 +56,13 @@ An envelope that pairs the resolved tree with the per-leaf source map.
   "sources": {
     "daemon.api.addr": "file"
   },
-  "ignored_keys": []
+  "ignored_keys": [],
+  "skipped_files": [],
+  "refused_delegations": []
 }
 ```
 
-`ignored_keys` {{ added "0.27.0" }} lists the protected keys dropped from project files as `{ "file", "key" }` objects. JSON mode prints no stderr warning for them.
+`ignored_keys` {{ added "0.27.0" }} lists the protected keys dropped from project files as `{ "file", "key" }` objects. `skipped_files` {{ added "unreleased" }} lists discovered files that failed the [ownership check](../../reference/configuration.md#file-ownership) as `{ "file", "reason" }` objects. `refused_delegations` {{ added "unreleased" }} lists the `convert` groups `backend build` would refuse to hand to sigma-cli, as `{ "group", "message" }` objects. JSON mode prints no stderr warning for any of them.
 
 ### YAML mode
 

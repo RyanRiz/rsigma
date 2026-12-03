@@ -11,17 +11,21 @@
 //! handlers are thin synchronous wrappers over the underlying rsigma crates,
 //! which keeps stdout reserved for the transport (all diagnostics go to stderr).
 
+mod confine;
 mod daemon;
 #[cfg(feature = "http")]
 mod http;
 mod input;
+mod route;
+#[cfg(test)]
+mod test_json;
 mod tools;
 
 pub use daemon::{DaemonClient, DaemonConnect, DaemonError};
 #[cfg(feature = "http")]
 pub use http::{
-    AllowedHosts, HttpOptions, LOOPBACK_HOSTS, http_router, http_router_with, serve_http,
-    serve_http_with,
+    AllowedHosts, HttpOptions, LOOPBACK_HOSTS, ServeLimits, http_router, http_router_with,
+    serve_http, serve_http_with,
 };
 pub use tools::RsigmaMcp;
 

@@ -4,14 +4,14 @@ description: "Run RSigma with Docker: the signed multi-arch ghcr.io/timescale/rs
 
 # Docker
 
-`rsigma` ships as a multi-arch container image at `ghcr.io/timescale/rsigma`. Images are built from the Alpine-based builder in the repo-root [Dockerfile](https://github.com/timescale/rsigma/blob/main/Dockerfile), scanned by Grype (critical CVEs gate the push), signed with keyless cosign, and shipped with an SPDX SBOM plus SLSA Build L3 provenance attestations. The runtime image runs `FROM scratch` with no shell and no package manager.
+`rsigma` ships as a multi-arch container image at `ghcr.io/timescale/rsigma`. Images are built from the Alpine-based builder in the repo-root [Dockerfile](https://github.com/timescale/rsigma/blob/main/Dockerfile), scanned by Grype (a critical CVE stops the release before the image is tagged or signed), signed with keyless cosign, and shipped with an SPDX SBOM plus a signed SLSA build provenance attestation. The runtime image runs `FROM scratch` with no shell and no package manager.
 
 ## Image
 
 | Property | Value |
 |----------|-------|
 | Registry | `ghcr.io/timescale/rsigma` |
-| Tags | `latest`, `{{ rsigma.version }}`, and the minor line (for example `0.20`) on every release |
+| Tags | `{{ rsigma.version }}` and the minor line (for example `0.20`) on every release, and `latest` for the newest release |
 | Architectures | `linux/amd64`, `linux/arm64` |
 | Base image | `FROM scratch` (no shell, no package manager) |
 | User | `65534:65534` (`nobody:nogroup`) |
@@ -51,24 +51,45 @@ docker run --rm ghcr.io/timescale/rsigma@sha256:<digest> --version
 
 ## Verify the signature
 
-The image is signed keylessly via Sigstore/Fulcio OIDC. Verify with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+The release workflow signs each image keylessly with Sigstore: GitHub Actions issues an OIDC token for the run, Fulcio turns it into a short-lived certificate naming the workflow file and the git ref, and the signature is recorded in the Rekor transparency log. Verify a pinned release with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) against that exact identity:
 
 ```bash
 cosign verify \
-    --certificate-identity-regexp 'github.com/timescale/rsigma' \
+    --certificate-identity 'https://github.com/timescale/rsigma/.github/workflows/docker.yml@refs/tags/v{{ rsigma.version }}' \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    ghcr.io/timescale/rsigma:{{ rsigma.version }}
+```
+
+For `latest`, or any release without naming its version, match the identity with an anchored pattern instead:
+
+```bash
+cosign verify \
+    --certificate-identity-regexp '^https://github\.com/timescale/rsigma/\.github/workflows/docker\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     ghcr.io/timescale/rsigma:latest
 ```
 
-A successful verification proves the image was built by `timescale/rsigma`'s GitHub Actions and not tampered with after publication. Run this as part of your container admission flow or before promoting an image into production.
+A pass proves that the image's manifest digest was signed by the `docker.yml` workflow of the `timescale/rsigma` repository, running for that release tag (any `vX.Y.Z` tag with the pattern), and that nothing changed after signing. The signed manifest is the multi-arch index, which lists each platform's image and its SBOM and BuildKit provenance by digest, so the signature covers those too. Signatures from another repository (including one whose name only starts with `rsigma`), another workflow, or a branch or other ref do not match. The `0.14.0` image is the one exception among published releases: it was rebuilt from `main` after its release run failed, so its signer is `https://github.com/timescale/rsigma/.github/workflows/docker.yml@refs/heads/main`. Run this as part of your container admission flow or before promoting an image into production, and deploy by the digest you verified (see [Pin to a release tag](#pin-to-a-release-tag)) so the tag cannot move between verification and pull.
 
-The image also ships with a SLSA Build L3 provenance attestation:
+The same workflow attaches a signed SLSA build provenance attestation (SLSA v1.0 Build Level 2) that records the source commit, the workflow, and the run. Verify it with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-gh attestation verify \
-    --owner timescale \
-    oci://ghcr.io/timescale/rsigma:latest
+gh attestation verify oci://ghcr.io/timescale/rsigma:{{ rsigma.version }} \
+    --repo timescale/rsigma \
+    --cert-identity 'https://github.com/timescale/rsigma/.github/workflows/docker.yml@refs/tags/v{{ rsigma.version }}' \
+    --deny-self-hosted-runners
 ```
+
+This proves the same signer as the cosign check and that the build ran on a GitHub-hosted runner. The release workflow runs both checks right after signing and fails if either does not pass.
+
+To read the SPDX SBOM for one platform:
+
+{% raw %}
+```bash
+docker buildx imagetools inspect ghcr.io/timescale/rsigma:latest \
+    --format '{{ json (index .SBOM "linux/amd64").SPDX }}'
+```
+{% endraw %}
 
 ## Hardened runtime flags
 
@@ -95,6 +116,8 @@ Inside a container the API has to bind a non-loopback address to be reachable th
 {{ added "0.25.0" }}
 
 A non-loopback bind also needs authentication, so the examples pass `--api-token-env RSIGMA_API_TOKEN` and forward the secret from the host with `-e RSIGMA_API_TOKEN` (generate one with `openssl rand -hex 32`). Clients send it as `Authorization: Bearer <token>`; `GET /healthz` and `GET /readyz` stay open for probes. Use the `daemon.api.auth` config block for per-client roles, `--tls-client-ca` for certificate-based authentication, or `--allow-unauthenticated` only when an authenticating proxy fronts the container. See [Daemon API authentication](../reference/security.md#daemon-api-authentication).
+
+With a token and no `anonymous_permissions`, the API accepts any `Host` header. {{ added "unreleased" }} An unauthenticated container accepts only `localhost`, `127.0.0.1`, and `::1`, so add `--api-allowed-host` for each name clients use (for example `--api-allowed-host rsigma` on a Compose network); requests addressed to other names get `403`. `/healthz` and `/readyz` answer any host. See [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation). {{ added "unreleased" }}
 
 | Flag | Why |
 |------|-----|

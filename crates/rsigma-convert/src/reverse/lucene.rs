@@ -20,7 +20,8 @@ use rsigma_ir::{IrMatcher, IrNumber, IrPattern, IrPatternPart, NumericLiteral};
 use crate::error::{ConvertError, Result};
 
 use super::{
-    Frontend, QueryDialect, QueryExpr, QueryLeaf, ReverseCtx, infer_str_matcher, parse_pattern,
+    Frontend, MAX_REVERSE_FIELD_NAME_LEN, QueryDialect, QueryExpr, QueryLeaf, ReverseCtx,
+    infer_str_matcher, parse_pattern,
 };
 
 /// The Lucene boolean dialect.
@@ -48,9 +49,12 @@ impl Frontend for LuceneFrontend {
     fn parse_atom(&self, atom: &str, ctx: &ReverseCtx) -> Result<QueryExpr<QueryLeaf>> {
         if let Some((field, value)) = split_field(atom) {
             if field == "_exists_" {
-                return Ok(leaf(field_leaf(unquote(value), IrMatcher::Exists(true))));
+                let target = unquote(value);
+                check_field_len(&target)?;
+                return Ok(leaf(field_leaf(target, IrMatcher::Exists(true))));
             }
             if is_field_name(field) {
+                check_field_len(field)?;
                 return parse_field(field, value.trim(), ctx);
             }
         }
@@ -91,7 +95,7 @@ fn parse_field(field: &str, value: &str, ctx: &ReverseCtx) -> Result<QueryExpr<Q
 /// over the bare values, all bound to `field`.
 fn parse_value_group(field: &str, inner: &str, _ctx: &ReverseCtx) -> Result<QueryExpr<QueryLeaf>> {
     let tokens = super::tokenize(&LUCENE_DIALECT, inner)?;
-    let tree = super::parse_boolean(&LUCENE_DIALECT, tokens)?;
+    let tree = super::parse_boolean(&LUCENE_DIALECT, tokens, 1)?;
     tree.expand(&mut |atom: String| {
         Ok(QueryExpr::Leaf(field_leaf(
             field.to_string(),
@@ -282,6 +286,16 @@ fn is_field_name(name: &str) -> bool {
     }
     name.chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
+}
+
+fn check_field_len(field: &str) -> Result<()> {
+    if field.len() <= MAX_REVERSE_FIELD_NAME_LEN {
+        return Ok(());
+    }
+    let head: String = field.chars().take(32).collect();
+    Err(ConvertError::QueryParse(format!(
+        "field name '{head}...' is longer than {MAX_REVERSE_FIELD_NAME_LEN} bytes"
+    )))
 }
 
 fn strip_pair(value: &str, open: char, close: char) -> Option<&str> {
@@ -476,5 +490,30 @@ mod tests {
             .parse_query("roam~", &ReverseCtx::default())
             .unwrap_err();
         assert!(matches!(err, ConvertError::UnsupportedConstruct(_)));
+    }
+
+    #[test]
+    fn reverse_field_name_over_256_is_error() {
+        let frontend = LuceneFrontend;
+        let ctx = ReverseCtx::default();
+        let long = "f".repeat(257);
+        for query in [
+            format!("{long}:value"),
+            format!("{long}:(a OR b)"),
+            format!("{long}:[1 TO 2]"),
+            format!("_exists_:{long}"),
+        ] {
+            let err = frontend.parse_query(&query, &ctx).unwrap_err();
+            assert!(
+                matches!(&err, ConvertError::QueryParse(m) if m.contains("longer than 256 bytes")),
+                "{query}: {err}"
+            );
+        }
+        let at_limit = "f".repeat(256);
+        assert!(
+            frontend
+                .parse_query(&format!("{at_limit}:value"), &ctx)
+                .is_ok()
+        );
     }
 }

@@ -6,7 +6,7 @@ use clap::Args;
 use rsigma_parser::lint::{self, FileLintResult, LintConfig};
 use serde::Deserialize;
 
-use crate::output::{OutputCtx, OutputFormat, Painter};
+use crate::output::{OutputCtx, OutputFormat, Painter, escape_controls};
 
 /// Counts returned by `cmd_lint` so the caller can decide the exit code.
 pub(crate) struct LintCounts {
@@ -64,6 +64,12 @@ pub(crate) struct LintArgs {
     /// Example: --tag-namespace myorg --tag-namespace internal
     #[arg(long = "tag-namespace")]
     pub tag_namespaces: Vec<String>,
+
+    /// Processing pipeline(s) for the `unresolved_placeholder` check
+    /// (repeatable): builtin names or YAML file paths. Replaces the lint
+    /// config's `pipelines:` list. Without pipelines the check does not run.
+    #[arg(short = 'p', long = "pipeline")]
+    pub pipelines: Vec<PathBuf>,
 }
 
 pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
@@ -77,6 +83,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         fix: apply_fix,
         fail_level: _,
         tag_namespaces,
+        pipelines: pipeline_paths,
     } = args;
     let p = Painter::new(ctx.color);
 
@@ -93,10 +100,10 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
 
     // 1. Run built-in lint checks (with suppression)
     let results: Vec<FileLintResult> = if path.is_dir() {
-        match lint::lint_yaml_directory_with_config(&path, &config) {
+        match lint::lint_yaml_directory_with_options(&path, &config, crate::walk_options()) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", escape_controls(&e.to_string()));
                 process::exit(crate::exit_code::RULE_ERROR);
             }
         }
@@ -104,7 +111,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         match lint::lint_yaml_file_with_config(&path, &config) {
             Ok(r) => vec![r],
             Err(e) => {
-                eprintln!("Error: {e}");
+                eprintln!("Error: {}", escape_controls(&e.to_string()));
                 process::exit(crate::exit_code::RULE_ERROR);
             }
         }
@@ -117,6 +124,25 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
     let mut all_results = results;
     if let Some(sr) = schema_results {
         merge_schema_results(&mut all_results, sr);
+    }
+
+    // 3b. Placeholders the pipelines leave for match time.
+    let pipeline_paths: Vec<PathBuf> = if pipeline_paths.is_empty() {
+        config.pipelines.iter().map(PathBuf::from).collect()
+    } else {
+        pipeline_paths
+    };
+    if !pipeline_paths.is_empty() {
+        let pipelines = crate::load_pipelines(&pipeline_paths);
+        for result in &mut all_results {
+            let Ok(text) = std::fs::read_to_string(&result.path) else {
+                continue;
+            };
+            let found = rsigma_eval::lint::unresolved_placeholders(&text, &pipelines);
+            result
+                .warnings
+                .extend(lint::finalize_external_warnings(&text, found, &config));
+        }
     }
 
     // 4. Tally findings. The numeric summary is needed by both the human
@@ -210,13 +236,16 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
             if verbose {
                 println!(
                     "{} {}",
-                    p.bold(&result.path.display().to_string()),
+                    p.bold(&escape_controls(&result.path.display().to_string())),
                     p.green("OK"),
                 );
             }
         } else if has_failures {
             // File header
-            println!("{}", p.bold(&result.path.display().to_string()));
+            println!(
+                "{}",
+                p.bold(&escape_controls(&result.path.display().to_string()))
+            );
             for w in &result.warnings {
                 render_lint_warning(w, &p);
             }
@@ -224,7 +253,10 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         } else {
             // Only info/hint — show if verbose
             if verbose {
-                println!("{}", p.bold(&result.path.display().to_string()));
+                println!(
+                    "{}",
+                    p.bold(&escape_controls(&result.path.display().to_string()))
+                );
                 for w in &result.warnings {
                     render_lint_warning(w, &p);
                 }
@@ -303,7 +335,7 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
         if fixable == 0 {
             println!("{}", p.dim("No auto-fixable issues found."));
         } else {
-            let result = crate::fix::apply_fixes(&all_results);
+            let result = crate::fix::apply_fixes(&all_results, &path);
             println!(
                 "\n{}",
                 p.green_bold(&format!(
@@ -311,6 +343,16 @@ pub(crate) fn cmd_lint(args: LintArgs, ctx: OutputCtx) -> LintCounts {
                     result.applied, result.files_modified,
                 ))
             );
+            if result.files_skipped > 0 {
+                println!(
+                    "{}",
+                    p.yellow(&format!(
+                        "Skipped {} file(s) that resolve outside {}.",
+                        result.files_skipped,
+                        escape_controls(&path.display().to_string()),
+                    ))
+                );
+            }
             if result.failed > 0 {
                 println!(
                     "{}",
@@ -337,13 +379,22 @@ fn render_lint_warning(w: &lint::LintWarning, p: &Painter) {
         lint::Severity::Info => (p.blue("info"), p.blue(&format!("[{}]", w.rule))),
         lint::Severity::Hint => (p.dim("hint"), p.dim(&format!("[{}]", w.rule))),
     };
-    println!("  {}{}: {}", severity_label, rule_bracket, w.message);
+    println!(
+        "  {}{}: {}",
+        severity_label,
+        rule_bracket,
+        escape_controls(&w.message)
+    );
     let location = if let Some(span) = &w.span {
         format!("{} (line {})", w.path, span.start_line + 1)
     } else {
         w.path.clone()
     };
-    println!("    {} {}", p.cyan("-->"), p.cyan(&location));
+    println!(
+        "    {} {}",
+        p.cyan("-->"),
+        p.cyan(&escape_controls(&location))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -397,13 +448,8 @@ fn resolve_default_schema() -> String {
 
     // Download
     eprintln!("Downloading schema from {SCHEMA_URL}...");
-    match ureq::get(SCHEMA_URL).call() {
-        Ok(response) => {
-            let body = response.into_body().read_to_string().unwrap_or_else(|e| {
-                eprintln!("Error reading schema response: {e}");
-                process::exit(crate::exit_code::CONFIG_ERROR);
-            });
-
+    match download_schema() {
+        Ok(body) => {
             // Cache it
             if let Err(e) = std::fs::create_dir_all(&cache_dir) {
                 eprintln!("Warning: could not create cache dir: {e}");
@@ -428,6 +474,29 @@ fn resolve_default_schema() -> String {
     }
 }
 
+/// Download the official schema under the egress policy, or, in a build
+/// without one, directly from the fixed URL without following redirects.
+fn download_schema() -> Result<String, String> {
+    #[cfg(feature = "ocsf")]
+    {
+        crate::fetch::get_text(SCHEMA_URL)
+    }
+    #[cfg(not(feature = "ocsf"))]
+    {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .build()
+            .into();
+        agent
+            .get(SCHEMA_URL)
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_body()
+            .read_to_string()
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Run JSON schema validation on all YAML files at `path`.
 fn run_schema_validation(path: &std::path::Path, schema_arg: &str) -> Vec<FileLintResult> {
     let schema_json_str = resolve_schema(schema_arg);
@@ -447,24 +516,12 @@ fn run_schema_validation(path: &std::path::Path, schema_arg: &str) -> Vec<FileLi
     let mut results = Vec::new();
 
     if path.is_dir() {
-        fn walk_schema(
-            dir: &std::path::Path,
-            validator: &jsonschema::Validator,
-            results: &mut Vec<FileLintResult>,
-        ) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    walk_schema(&p, validator, results);
-                } else if matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
-                    results.push(validate_file_against_schema(&p, validator));
-                }
+        // Skipped entries are reported by the built-in lint pass.
+        if let Ok(walk) = rsigma_parser::walk::walk_files(path, &crate::walk_options()) {
+            for file in walk.files {
+                results.push(validate_file_against_schema(&file.path, &validator));
             }
         }
-        walk_schema(path, &validator, &mut results);
     } else {
         results.push(validate_file_against_schema(path, &validator));
     }
@@ -497,9 +554,10 @@ fn validate_file_against_schema(
     };
 
     for doc in yaml_serde::Deserializer::from_str(&content) {
-        let yaml_value: yaml_serde::Value = match yaml_serde::Value::deserialize(doc) {
-            Ok(v) => v,
-            Err(_) => continue,
+        // The lint pass reports the syntax error; the document iterator
+        // repeats it forever, so stop here.
+        let Ok(yaml_value) = yaml_serde::Value::deserialize(doc) else {
+            break;
         };
 
         // Skip action fragments
@@ -597,12 +655,22 @@ fn build_lint_config(
                 process::exit(crate::exit_code::CONFIG_ERROR);
             }
         }
-    } else if let Some(found) = LintConfig::find_in_ancestors(path) {
+    } else if let Some(found) = crate::config::discovered_lint_config(path) {
         match LintConfig::load(&found) {
-            Ok(c) => {
+            Ok(mut c) => {
                 if ctx.show_progress() {
                     eprintln!("Loaded lint config: {}", found.display());
                 }
+                c.pipelines.retain(|spec| {
+                    let network = crate::fetch::is_network_path(spec);
+                    if network {
+                        eprintln!(
+                            "warning: ignoring pipeline '{spec}' from lint config {}; a network path is read only from --lint-config or --pipeline",
+                            found.display()
+                        );
+                    }
+                    !network
+                });
                 c
             }
             Err(e) => {

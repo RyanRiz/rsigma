@@ -2,7 +2,7 @@
 
 #![cfg(feature = "taxii-sync")]
 
-mod common;
+use crate::common;
 
 use std::fs;
 
@@ -378,4 +378,325 @@ fn basic_auth_accepts_user_and_password_together() {
         .assert()
         .code(3)
         .stderr(predicate::str::contains("invalid --limit"));
+}
+
+#[test]
+fn sync_loads_the_rest_of_a_store_with_a_corrupt_file() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_objects(&server, &[minimal_indicator()]).await;
+        let store_dir = tempdir().expect("tempdir");
+        let objects = store_dir.path().join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let corrupt = objects.join("indicator__00000000-0000-4000-8000-000000000000.json");
+        fs::write(&corrupt, "{not json").unwrap();
+
+        rsigma()
+            .args([
+                "taxii",
+                "sync",
+                "--server",
+                &server.uri(),
+                "--api-root",
+                &api_root_url(&server),
+                "--collection",
+                "col1",
+                "--store",
+                store_dir.path().to_str().unwrap(),
+                "--allow-insecure-http",
+                "--no-preflight",
+                "--disable-capability-check",
+                "--output-format",
+                "json",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"objects_added\":1"))
+            .stderr(predicate::str::contains("warning: skipped store file"))
+            .stderr(predicate::str::contains(
+                "indicator__00000000-0000-4000-8000-000000000000.json",
+            ));
+
+        let store = FsStore::open(store_dir.path()).expect("reopen store");
+        assert_eq!(store.load_report().skipped.len(), 1);
+        assert!(
+            store
+                .get(&StixId::parse("indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f").unwrap())
+                .unwrap()
+                .is_some()
+        );
+    });
+}
+
+fn sync_command(server: &str, store: &std::path::Path) -> assert_cmd::Command {
+    let mut cmd = rsigma();
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        cmd.env_remove(name);
+    }
+    cmd.args([
+        "taxii",
+        "sync",
+        "--server",
+        server,
+        "--api-root",
+        &format!("{}/api1/", server.trim_end_matches('/')),
+        "--collection",
+        "col1",
+        "--store",
+        store.to_str().unwrap(),
+        "--allow-insecure-http",
+        "--no-preflight",
+        "--disable-capability-check",
+        "--output-format",
+        "json",
+    ]);
+    cmd
+}
+
+#[test]
+fn sync_refuses_a_link_local_server() {
+    let store_dir = tempdir().expect("tempdir");
+    sync_command("http://169.254.169.254", store_dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("destination address rejected"));
+}
+
+#[test]
+fn sync_goes_through_a_configured_proxy() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let proxy = MockServer::start().await;
+        mount_objects(&proxy, &[minimal_indicator()]).await;
+        let store_dir = tempdir().expect("tempdir");
+
+        sync_command("http://taxii.rsigma-test.invalid", store_dir.path())
+            .env("HTTP_PROXY", proxy.uri())
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"objects_added\":1"));
+
+        let requests = proxy.received_requests().await.expect("recorded");
+        assert!(!requests.is_empty());
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.host_str() == Some("taxii.rsigma-test.invalid")),
+            "{:?}",
+            requests
+                .iter()
+                .map(|r| r.url.to_string())
+                .collect::<Vec<_>>()
+        );
+    });
+}
+
+#[test]
+fn sync_refuses_a_metadata_host_even_through_a_proxy() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let proxy = MockServer::start().await;
+        mount_objects(&proxy, &[minimal_indicator()]).await;
+        let store_dir = tempdir().expect("tempdir");
+
+        sync_command("http://metadata.google.internal", store_dir.path())
+            .env("HTTP_PROXY", proxy.uri())
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("destination address rejected"));
+
+        assert!(
+            proxy
+                .received_requests()
+                .await
+                .expect("recorded")
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn sync_keeps_custom_and_extension_properties() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../rstix/tests/fixtures/store/custom-properties.json"
+    ))
+    .expect("fixture");
+    let objects: Vec<serde_json::Value> = fixture["objects"]
+        .as_array()
+        .expect("objects")
+        .iter()
+        .map(|object| {
+            let mut object = object.clone();
+            let map = object.as_object_mut().expect("object");
+            map.remove("object_marking_refs");
+            map.remove("granular_markings");
+            object
+        })
+        .collect();
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        mount_objects(&server, &objects).await;
+        let store_dir = tempdir().expect("tempdir");
+        let api = api_root_url(&server);
+        rsigma()
+            .args([
+                "taxii",
+                "sync",
+                "--server",
+                &server.uri(),
+                "--api-root",
+                &api,
+                "--collection",
+                "col1",
+                "--store",
+                store_dir.path().to_str().unwrap(),
+                "--allow-custom",
+                "--allow-invalid",
+                "--allow-insecure-http",
+                "--no-preflight",
+                "--disable-capability-check",
+                "--output-format",
+                "json",
+            ])
+            .assert()
+            .success();
+
+        let store = FsStore::open_with_parse_options(
+            store_dir.path(),
+            rstix::model::ParseOptions::default().allow_custom(true),
+        )
+        .expect("reopen store");
+        for wire in &objects {
+            let id = StixId::parse(wire["id"].as_str().unwrap()).unwrap();
+            let stored = store.get(&id).expect("get").expect("stored");
+            assert_eq!(&serde_json::to_value(&stored).unwrap(), wire, "{id}");
+        }
+    });
+}
+
+fn sync_args<'a>(server_uri: &'a str, api: &'a str, store: &'a str) -> Vec<&'a str> {
+    vec![
+        "taxii",
+        "sync",
+        "--server",
+        server_uri,
+        "--api-root",
+        api,
+        "--collection",
+        "col1",
+        "--store",
+        store,
+        "--allow-insecure-http",
+        "--no-preflight",
+        "--disable-capability-check",
+        "--output-format",
+        "json",
+    ]
+}
+
+#[test]
+fn sync_fails_past_max_pages_and_keeps_the_pages_imported() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("{API_ROOT}collections/col1/objects/")))
+            .respond_with(taxii_json(
+                200,
+                serde_json::json!({ "more": true, "next": "again", "objects": [minimal_indicator()] }),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        let store_dir = tempdir().expect("tempdir");
+        let server_uri = server.uri();
+        let api = api_root_url(&server);
+        let mut args = sync_args(&server_uri, &api, store_dir.path().to_str().unwrap());
+        args.extend(["--max-pages", "1"]);
+        rsigma()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("limit of 1 pages"));
+
+        let store = FsStore::open(store_dir.path()).expect("reopen store");
+        assert!(
+            store
+                .get(&StixId::parse("indicator--8e2e2d2b-17d4-4cbf-938f-98ee46b3cd3f").unwrap())
+                .expect("get")
+                .is_some()
+        );
+    });
+}
+
+#[test]
+fn sync_rejects_a_page_larger_than_twice_the_limit() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        let objects: Vec<_> = (0..3)
+            .map(|n| {
+                let mut indicator = minimal_indicator();
+                indicator["id"] =
+                    serde_json::json!(format!("indicator--00000000-0000-4000-8000-{n:012x}"));
+                indicator
+            })
+            .collect();
+        mount_objects(&server, &objects).await;
+
+        let store_dir = tempdir().expect("tempdir");
+        let server_uri = server.uri();
+        let api = api_root_url(&server);
+        let mut args = sync_args(&server_uri, &api, store_dir.path().to_str().unwrap());
+        args.extend(["--limit", "1"]);
+        rsigma()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "TAXII page has 3 objects, more than twice the requested limit of 1",
+            ));
+        assert_eq!(
+            fs::read_dir(store_dir.path().join("objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+    });
+}
+
+#[test]
+fn sync_rejects_zero_max_pages_or_max_objects() {
+    for flag in ["--max-pages", "--max-objects"] {
+        rsigma()
+            .args([
+                "taxii",
+                "sync",
+                "--server",
+                "https://taxii.example",
+                "--collection",
+                "col1",
+                "--store",
+                "unused",
+                flag,
+                "0",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "invalid --max-pages or --max-objects: must be greater than zero",
+            ));
+    }
 }

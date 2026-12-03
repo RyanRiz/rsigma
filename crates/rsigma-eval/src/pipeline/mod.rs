@@ -38,6 +38,7 @@
 pub mod builtin;
 pub mod conditions;
 pub mod finalizers;
+mod modifiers;
 mod parsing;
 pub mod sources;
 pub mod state;
@@ -58,12 +59,15 @@ pub use conditions::{
     StateOperator, ValueMatch, eval_condition_expr,
 };
 pub use finalizers::Finalizer;
+pub use modifiers::ApplyModifiers;
 pub use parsing::{
-    parse_pipeline, parse_pipeline_file, parse_sources, parse_sources_dir, parse_sources_file,
-    parse_transformation_items, validate_source_refs,
+    MAX_PIPELINE_FILE_BYTES, parse_pipeline, parse_pipeline_file, parse_sources, parse_sources_dir,
+    parse_sources_dir_with, parse_sources_file, parse_transformation_items, validate_source_refs,
 };
 pub use state::PipelineState;
-pub use transformations::{MAX_PLACEHOLDER_COMBINATIONS, Transformation};
+pub use transformations::{
+    MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE, Transformation,
+};
 
 // =============================================================================
 // Pipeline types
@@ -78,6 +82,9 @@ pub struct Pipeline {
     pub priority: i32,
     /// Pipeline variables used for placeholder expansion.
     pub vars: HashMap<String, Vec<String>>,
+    /// When the transformations see the effect of value modifiers
+    /// (`apply_modifiers:`). Default: [`ApplyModifiers::Last`].
+    pub apply_modifiers: ApplyModifiers,
     /// Ordered list of transformations with their conditions.
     pub transformations: Vec<TransformationItem>,
     /// Finalizers (stored for YAML compat; eval-mode ignores them).
@@ -114,6 +121,9 @@ impl Pipeline {
     pub fn apply(&self, rule: &mut SigmaRule, state: &mut PipelineState) -> Result<()> {
         state.reset_rule();
         state.track_detection_items = uses_detection_item_applied(&self.transformations);
+        if self.apply_modifiers == ApplyModifiers::First {
+            modifiers::apply_to_rule(rule);
+        }
 
         for item in &self.transformations {
             if !self.check_rule_conditions(rule, state, item) {
@@ -177,6 +187,10 @@ impl Pipeline {
     ///
     /// Detection-specific transforms (value replacements, detection item
     /// manipulation, etc.) are silently skipped.
+    ///
+    /// This does not resolve `rsigma.window` or `rsigma.gap` attributes into
+    /// the rule's window; [`apply_pipelines_to_correlation`] does, or call
+    /// [`CorrelationRule::apply_window_attributes`] once every pipeline has run.
     pub fn apply_to_correlation(
         &self,
         corr: &mut CorrelationRule,
@@ -604,6 +618,10 @@ pub fn transform_collection(
 ///
 /// As with [`apply_pipelines`], sort with [`merge_pipelines`] first to run them
 /// by `priority`.
+///
+/// A `set_custom_attribute` of `rsigma.window` or `rsigma.gap` changes the
+/// rule's window. The window is resolved once all pipelines have run, so one
+/// item can set the mode and a later one the gap.
 pub fn apply_pipelines_to_correlation(
     pipelines: &[Pipeline],
     corr: &mut CorrelationRule,
@@ -618,5 +636,7 @@ pub fn apply_pipelines_to_correlation(
         merged.applied_items.extend(state.applied_items);
         merged.vars.extend(state.vars);
     }
+    corr.apply_window_attributes()
+        .map_err(|e| EvalError::Pipeline(format!("{e} (correlation: {})", corr.title)))?;
     Ok(merged)
 }

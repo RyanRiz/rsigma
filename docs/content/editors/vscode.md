@@ -14,7 +14,7 @@ The extension also runs as-is in [Cursor](https://cursor.sh/) and any other VS C
 |------------|--------|
 | Diagnostics | All {{ rsigma.lint.rules }} lint rules, plus YAML and condition-expression parse errors, plus per-rule compile errors. Three layers run on every save and after a 150 ms debounce on every change. |
 | Code actions | One-click quick-fixes for the {{ rsigma.lint.autofix }} lint rules with a `Safe` fix. Cursor over a squiggle, press `Cmd+.`/`Ctrl+.`, pick the suggestion. |
-| Completions | Modifier names after `|`, MITRE ATT&CK tags inside `tags:`, valid `status`, `level`, `product`, `category`, and `service` values, top-level keys, selection names referenced from `condition:`. |
+| Completions | Modifier names after `\|`, MITRE ATT&CK tags inside `tags:`, valid `status`, `level`, `product`, `category`, and `service` values, top-level keys, selection names referenced from `condition:`. |
 | Hover | Modifier documentation, MITRE ATT&CK tactic and technique descriptions (with link-out to attack.mitre.org). |
 | Document symbols | Hierarchical outline of `title`, `logsource`, `detection`, `correlation`, used by VS Code's Outline view and breadcrumb. |
 | Formatting | Whole-document and selection formatting with rsigma's canonical layout. Comments, anchors, tags, and directives are kept, and the semantic guard refuses any change to what a rule means. |
@@ -57,7 +57,7 @@ The extension activates on any `.yml` or `.yaml` workspace; you do not have to m
 | `rsigma.serverPath` | `rsigma-lsp` | Path to the `rsigma-lsp` binary. Resolved against `$PATH` if not absolute. Override this if you keep `rsigma-lsp` in a non-standard location. Set it in user settings, or remote settings for a remote window; VS Code ignores it in a workspace or folder `.vscode/settings.json`, so a cloned repository cannot choose which program the extension runs. The value is not carried by Settings Sync. {{ added "0.27.0" }} |
 | `rsigma.trace.server` | `off` | LSP wire-trace level: `off`, `messages`, or `verbose`. Set to `verbose` only when filing a bug; it prints every JSON-RPC frame to the `rsigma` output channel. |
 
-The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any ancestor directory of your rules.
+The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any directory between it and your rules. The language server reads a lint config only from inside an open workspace folder. {{ added "unreleased" }} The pipeline files that config's `pipelines:` list names must lie inside the same workspace folder (relative paths resolve against it) and be regular files of at most 1 MiB; any other entry is skipped and logged. {{ added "unreleased" }}
 
 ## Recommended workspace settings
 

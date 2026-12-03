@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::Args;
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::config::{ConvertGroupPartial, manifest_path};
 use crate::exit_code::{CONFIG_ERROR, FINDINGS, RULE_ERROR};
-use crate::fsutil::atomic_write;
+use crate::fsutil::{ProjectTarget, artifacts, atomic_write};
 use crate::output::{OutputCtx, Tabular, render_report};
 use crate::ruleset::build::{ManifestDocument, manifest_documents};
 
@@ -42,6 +42,24 @@ pub(crate) struct BackendBuildArgs {
     /// differs from what a build would write.
     #[arg(long)]
     pub check: bool,
+
+    /// Let groups that delegate to sigma-cli use a target, format, pipeline,
+    /// or option set by a project config file (`./rsigma.yaml`, `.rsigmarc`).
+    #[arg(long)]
+    pub allow_delegation: bool,
+
+    /// Let an output or manifest path a project config file names replace
+    /// an existing file that rsigma has no record of writing, such as one
+    /// committed to the checkout. Config key (operator layers only):
+    /// `global.allow_project_overwrite`.
+    #[arg(long)]
+    pub overwrite_untracked: bool,
+}
+
+/// What the operator allowed, from flags and operator config layers.
+struct BuildPolicy {
+    allow_delegation: bool,
+    allow_overwrite: bool,
 }
 
 /// Manifest written next to each group's query output.
@@ -130,6 +148,9 @@ struct GroupOutput {
     queries: usize,
     manifest: Manifest,
     output: PathBuf,
+    /// The project directory `output` came from, which both files must stay
+    /// inside.
+    output_root: Option<PathBuf>,
     query_text: String,
 }
 
@@ -158,6 +179,15 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
         process::exit(CONFIG_ERROR);
     }
     let specs = config.rulesets.clone().unwrap_or_default();
+    let policy = BuildPolicy {
+        allow_delegation: args.allow_delegation || convert.allow_delegation.unwrap_or(false),
+        allow_overwrite: args.overwrite_untracked
+            || config
+                .global
+                .as_ref()
+                .and_then(|g| g.allow_project_overwrite)
+                .unwrap_or(false),
+    };
 
     let selected: BTreeSet<String> = if args.groups.is_empty() {
         groups.keys().cloned().collect()
@@ -184,7 +214,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
     for name in selected {
         let group = &groups[&name];
         let effective = convert.effective(group);
-        match build_group(&name, &effective, &specs, &ctx) {
+        match build_group(&name, &effective, &specs, &ctx, &policy) {
             GroupResult::Converted(output) => {
                 let status = if args.check {
                     let drifted = check_group(&output);
@@ -200,7 +230,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                         "drifted".to_string()
                     }
                 } else {
-                    match write_group(&output) {
+                    match write_group(&output, &policy) {
                         Ok(written) => {
                             if written {
                                 "written".to_string()
@@ -235,7 +265,7 @@ pub(crate) fn cmd_build(args: BackendBuildArgs, ctx: OutputCtx) {
                             path,
                         });
                     }
-                } else if let Err(error) = write_group(&output) {
+                } else if let Err(error) = write_group(&output, &policy) {
                     eprintln!("error: group '{name}': {error}");
                     config_failed = true;
                 }
@@ -315,6 +345,7 @@ fn build_group(
     group: &ConvertGroupPartial,
     specs: &BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
     ctx: &OutputCtx,
+    policy: &BuildPolicy,
 ) -> GroupResult {
     let Some(ruleset_name) = group.ruleset.as_deref() else {
         return GroupResult::ConfigFailed("no ruleset is set".to_string());
@@ -346,7 +377,7 @@ fn build_group(
     let resolved = match rsigma_parser::ruleset::resolve_ruleset(
         ruleset_name,
         spec,
-        &rsigma_parser::ruleset::ResolveOptions::default(),
+        &crate::resolve_options(),
     ) {
         Ok(resolved) => {
             crate::report_load_diagnostics(&resolved.collection);
@@ -433,6 +464,7 @@ fn build_group(
             queries: converted.queries,
             manifest,
             output: output.clone(),
+            output_root: group.output_root.clone(),
             query_text: converted.text,
         };
         return if failed_rules > 0 {
@@ -446,6 +478,10 @@ fn build_group(
         } else {
             GroupResult::Converted(group_output)
         };
+    }
+
+    if let Some(message) = refused_delegation(group, policy.allow_delegation) {
+        return GroupResult::ConfigFailed(message);
     }
 
     // Delegated targets are materialized so sigma-cli reads a stable tree.
@@ -479,6 +515,9 @@ fn build_group(
             });
         }
     };
+    for warning in &delegated.warnings {
+        eprintln!("{warning}");
+    }
     if !delegated.stderr.is_empty() {
         eprint!("{}", delegated.stderr);
     }
@@ -508,8 +547,55 @@ fn build_group(
         queries,
         manifest,
         output: output.clone(),
+        output_root: group.output_root.clone(),
         query_text: delegated.raw,
     })
+}
+
+/// Every configured group a build would refuse to hand to sigma-cli, as
+/// `(group, message)` in group name order. `allowed` is the operator's
+/// `--allow-delegation`, which `config validate` and `config show` lack.
+pub(crate) fn refused_delegations(
+    config: &crate::config::RsigmaConfigPartial,
+    allowed: bool,
+) -> Vec<(String, String)> {
+    let Some(convert) = config.convert.as_ref() else {
+        return Vec::new();
+    };
+    let allowed = allowed || convert.allow_delegation.unwrap_or(false);
+    convert
+        .groups
+        .iter()
+        .flatten()
+        .filter_map(|(name, group)| {
+            let effective = convert.effective(group);
+            let target = effective.target.as_deref()?;
+            let options: HashMap<String, String> = effective
+                .options
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if try_native_backend(target, &options).is_some() {
+                return None;
+            }
+            refused_delegation(&effective, allowed).map(|message| (name.clone(), message))
+        })
+        .collect()
+}
+
+/// Why `group`, which delegates to sigma-cli, may not run: sigma-cli would
+/// receive a target, format, pipeline, or option from a project config file
+/// and the operator has not allowed that. `None` when it may run.
+pub(crate) fn refused_delegation(group: &ConvertGroupPartial, allowed: bool) -> Option<String> {
+    let keys = group.delegated_project_values();
+    if allowed || keys.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "refusing to run sigma-cli: its {} come from a project config file; allow it with convert.allow_delegation: true in --config, the user or system config, RSIGMA_CONVERT__ALLOW_DELEGATION=true, or --allow-delegation",
+        keys.join(", ")
+    ))
 }
 
 /// Conversion outcomes indexed for matching back to ruleset documents.
@@ -602,26 +688,228 @@ fn check_group(output: &GroupOutput) -> Vec<String> {
 }
 
 /// Write the query output and manifest. Returns whether anything changed.
-fn write_group(output: &GroupOutput) -> Result<bool, String> {
+fn write_group(output: &GroupOutput, policy: &BuildPolicy) -> Result<bool, String> {
     let manifest = manifest_path(&output.output);
     let contents = manifest_contents(&output.manifest);
-    let mut changed = false;
-    for (path, text) in [
-        (&output.output, output.query_text.as_str()),
-        (&manifest, contents.as_str()),
-    ] {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    write_files(
+        &[
+            (&output.output, output.query_text.as_str()),
+            (&manifest, contents.as_str()),
+        ],
+        output.output_root.as_deref(),
+        policy.allow_overwrite,
+    )
+}
+
+/// Write each `(path, text)` whose file does not already hold it. Returns
+/// whether anything changed.
+///
+/// Paths from a project file (with `root`) go through a [`ProjectTarget`]:
+/// they cannot leave `root` or reach version-control metadata, and a
+/// symlink at the path itself is replaced rather than followed. An existing
+/// file is replaced only when the [`artifacts`] registry shows rsigma wrote
+/// it and it is unchanged since, or `allow_overwrite` is set; a manifest in
+/// the checkout proves nothing, since the checkout can hold any file. Every
+/// file is checked before any is written, so a refusal leaves the group's
+/// files as they were. Each file written, or found already holding its
+/// text, is recorded.
+fn write_files(
+    files: &[(&Path, &str)],
+    root: Option<&Path>,
+    allow_overwrite: bool,
+) -> Result<bool, String> {
+    let Some(root) = root else {
+        let mut changed = false;
+        for (path, text) in files {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+            if fs::read(path).is_ok_and(|existing| existing == text.as_bytes()) {
+                continue;
+            }
+            atomic_write(path, text)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            changed = true;
         }
-        if fs::read(path).is_ok_and(|existing| existing == text.as_bytes()) {
+        return Ok(changed);
+    };
+    let mut pending = Vec::new();
+    for (path, text) in files {
+        let target = ProjectTarget::open(path, root)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        if target
+            .read_sibling(target.name(), text.len() as u64)
+            .is_some_and(|existing| existing == text.as_bytes())
+        {
+            artifacts::record(&target.real_path(), &artifacts::digest(text.as_bytes()));
             continue;
         }
-        atomic_write(path, text)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-        changed = true;
+        target.check_replace(allow_overwrite, Some("--overwrite-untracked"), |_| false)?;
+        pending.push((path, target, text));
     }
-    Ok(changed)
+    for (path, target, text) in &pending {
+        target
+            .replace(text.as_bytes())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        artifacts::record(&target.real_path(), &artifacts::digest(text.as_bytes()));
+    }
+    Ok(!pending.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Merge;
+
+    fn write_if_changed(
+        path: &Path,
+        text: &str,
+        root: Option<&Path>,
+        allow_overwrite: bool,
+    ) -> Result<bool, String> {
+        write_files(&[(path, text)], root, allow_overwrite)
+    }
+
+    #[test]
+    fn a_rooted_write_creates_missing_directories_and_skips_unchanged_files() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build/deep/q.txt");
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(!write_if_changed(&path, "q", Some(dir.path()), false).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "q2");
+    }
+
+    #[test]
+    fn a_rooted_write_refuses_a_path_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let error = write_if_changed(&root.join("../q.txt"), "q", Some(&root), false).unwrap_err();
+        assert!(error.contains("resolves outside"), "{error}");
+        assert!(!dir.path().join("q.txt").exists());
+    }
+
+    #[test]
+    fn a_rooted_write_refuses_to_replace_a_file_no_build_wrote() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "mine").unwrap();
+        let error = write_if_changed(&path, "q", Some(dir.path()), false).unwrap_err();
+        assert!(error.starts_with("refusing to replace"), "{error}");
+        assert!(error.contains("pass --overwrite-untracked"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        assert!(write_if_changed(&path, "q", Some(dir.path()), true).unwrap());
+        assert!(write_if_changed(&path, "q2", Some(dir.path()), false).unwrap());
+    }
+
+    #[test]
+    fn handwritten_manifest_does_not_unlock_replace() {
+        let state = tempfile::tempdir().unwrap();
+        artifacts::use_test_registry(state.path());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("main.rs");
+        fs::write(&source, "fn main() {}\n").unwrap();
+        fs::write(
+            manifest_path(&source),
+            r#"{"manifest_version":1,"group":"old_name","output":"main.rs","rules":[]}"#,
+        )
+        .unwrap();
+        let notes = dir.path().join("notes.manifest.json");
+        fs::write(
+            &notes,
+            r#"{"manifest_version":1,"group":"g","output":"x","rules":[]}"#,
+        )
+        .unwrap();
+        for path in [&source, &manifest_path(&source), &notes] {
+            let error = write_if_changed(path, "q", Some(dir.path()), false).unwrap_err();
+            assert!(error.starts_with("refusing to replace"), "{error}");
+        }
+        assert_eq!(fs::read_to_string(&source).unwrap(), "fn main() {}\n");
+
+        let error = write_files(
+            &[(&dir.path().join("fresh.txt"), "q"), (&source, "q")],
+            Some(dir.path()),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("main.rs"), "{error}");
+        assert!(
+            !dir.path().join("fresh.txt").exists(),
+            "a refused group writes none of its files"
+        );
+    }
+
+    #[test]
+    fn a_rooted_write_never_touches_version_control_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        for target in [
+            ".git/config",
+            ".git/hooks/pre-commit",
+            "sub/../.git/x",
+            ".GIT/x",
+        ] {
+            let path = dir.path().join(target);
+            assert!(
+                write_if_changed(&path, "q", Some(dir.path()), true).is_err(),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rooted_write_refuses_a_directory_linked_outside_after_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("build")).unwrap();
+        let path = dir.path().join("build/q.txt");
+        assert!(write_if_changed(&path, "q", Some(dir.path()), false).is_err());
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+
+        assert!(write_if_changed(&path, "q", None, false).unwrap());
+        assert!(outside.path().join("q.txt").is_file());
+    }
+
+    fn delegated_group(yaml: &str) -> ConvertGroupPartial {
+        let mut group: ConvertGroupPartial = yaml_serde::from_str(yaml).unwrap();
+        group.mark_project_values();
+        group
+    }
+
+    #[test]
+    fn delegation_is_refused_for_project_values_unless_allowed() {
+        let group = delegated_group("ruleset: r\ntarget: splunk\noutput: build/q.txt\n");
+        let message = refused_delegation(&group, false).unwrap();
+        assert!(
+            message.contains("its target come from a project config file"),
+            "{message}"
+        );
+        assert!(refused_delegation(&group, true).is_none());
+
+        let operator: ConvertGroupPartial =
+            yaml_serde::from_str("ruleset: r\ntarget: splunk\noutput: build/q.txt\n").unwrap();
+        assert!(refused_delegation(&operator, false).is_none());
+        let project_defaults = delegated_group("pipelines: [evil.yml]\noptions:\n  k: v\n");
+        let merged = project_defaults.merge(operator);
+        let message = refused_delegation(&merged, false).unwrap();
+        assert!(
+            message.contains("its pipelines, options.k come from"),
+            "{message}"
+        );
+    }
 }

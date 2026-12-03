@@ -7,13 +7,17 @@
 //! - `kind` is not `detection`, `correlation`, or `incident`,
 //! - a templated field (`url`, a header value, `body`) references the wrong
 //!   namespace for the declared `kind`, or is malformed,
-//! - `url` is empty, the `method` is invalid, `retry.attempts` is zero, a
-//!   duration fails to parse, or `scope` fails to compile.
+//! - `id` or `url` is empty, the `method` is invalid, `retry.attempts`,
+//!   `queue_size`, or `timeout` is zero, a duration fails to parse, or
+//!   `scope` fails to compile,
+//! - a header name (configured or custom signing) is not a valid HTTP header
+//!   name or repeats another one regardless of case.
 //!
 //! Core logic (template render, classification, rate limiting) lives in
 //! [`super::sink`]; the queue, retry/backoff, and DLQ routing are the shared
 //! `crate::io::delivery` layer, not re-implemented here.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,8 +33,8 @@ use zeroize::Zeroizing;
 
 use crate::enrichment::{
     EnricherKind, HttpEnricherClient, Scope, TemplateError, build_default_http_client,
-    validate_incident_template, validate_template_namespace, validate_url_tenant_position,
-    validate_webhook_body_template,
+    validate_header_names, validate_incident_template, validate_template_namespace,
+    validate_url_tenant_position, validate_webhook_body_template,
 };
 use crate::io::DeliveryConfig;
 use crate::metrics::MetricsHook;
@@ -316,20 +320,20 @@ pub enum WebhookConfigError {
         webhook_id: String,
         kind: &'static str,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// A templated field had a malformed `${...}` reference.
     MalformedTemplate {
         webhook_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `${detection.ocsf}` / `${correlation.ocsf}` appeared outside the body,
     /// or in the body but not as a whole JSON value.
     MisplacedOcsf {
         webhook_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `ocsf_version` was unknown, or set on a webhook whose body does not insert a finding.
     InvalidOcsfVersion { webhook_id: String, message: String },
@@ -481,6 +485,12 @@ fn build_one(
         webhook_id: cfg.id.clone(),
         kind: cfg.kind.clone(),
     })?;
+    if cfg.id.trim().is_empty() {
+        return Err(WebhookConfigError::MissingField {
+            webhook_id: cfg.id.clone(),
+            field: "id",
+        });
+    }
     if cfg.url.trim().is_empty() {
         return Err(WebhookConfigError::MissingField {
             webhook_id: cfg.id.clone(),
@@ -494,9 +504,15 @@ fn build_one(
         field: "url",
         message,
     })?;
+    validate_header_names(cfg.headers.keys().map(String::as_str)).map_err(|message| {
+        WebhookConfigError::InvalidField {
+            webhook_id: cfg.id.clone(),
+            field: "headers",
+            message,
+        }
+    })?;
     for (name, value) in &cfg.headers {
-        let field: &'static str = Box::leak(format!("headers.{name}").into_boxed_str());
-        check_template(value, kind, &cfg.id, field)?;
+        check_template(value, kind, &cfg.id, format!("headers.{name}"))?;
     }
     if let Some(body) = &cfg.body {
         match kind.as_enricher_kind() {
@@ -575,8 +591,16 @@ fn build_one(
         });
     }
 
+    let queue_depth = cfg.queue_size.unwrap_or(DEFAULT_WEBHOOK_QUEUE_SIZE);
+    if queue_depth == 0 {
+        return Err(WebhookConfigError::InvalidField {
+            webhook_id: cfg.id.clone(),
+            field: "queue_size",
+            message: "queue_size must be at least 1".to_string(),
+        });
+    }
     let delivery = DeliveryConfig {
-        queue_depth: cfg.queue_size.unwrap_or(DEFAULT_WEBHOOK_QUEUE_SIZE),
+        queue_depth,
         // One rendered body per result; multi-result digest posts are out of
         // scope. The shared worker still owns the queue and retry schedule.
         batch_max: 1,
@@ -587,6 +611,13 @@ fn build_one(
     };
 
     let timeout = cfg.timeout.unwrap_or(DEFAULT_WEBHOOK_TIMEOUT);
+    if timeout.is_zero() {
+        return Err(WebhookConfigError::InvalidField {
+            webhook_id: cfg.id.clone(),
+            field: "timeout",
+            message: "timeout must be greater than zero".to_string(),
+        });
+    }
     let headers: Vec<(String, String)> = cfg
         .headers
         .iter()
@@ -640,8 +671,8 @@ fn build_one(
 ///
 /// The CA bundle is trusted in addition to the system roots; a client cert and
 /// key together enable mutual TLS. Egress filtering (SSRF defense) is preserved
-/// the same way as for the default client: the resolver and redirect policy
-/// from `egress_client_builder`, plus a per-request URL check.
+/// the same way as for the default client: the clients of `EgressClient`,
+/// and a destination check before each request and redirect hop.
 fn build_tls_client(
     id: &str,
     tls: &WebhookTlsConfig,
@@ -661,35 +692,51 @@ fn build_tls_client(
     }
 
     ensure_crypto_provider();
-    let policy = crate::egress::default_egress_policy();
-    let mut builder = crate::egress::egress_client_builder(policy);
+    let ca = match &tls.ca {
+        Some(ca_path) => {
+            let pem = std::fs::read(ca_path)
+                .map_err(|e| err(format!("failed to read tls.ca '{ca_path}': {e}")))?;
+            Some(
+                reqwest::Certificate::from_pem(&pem)
+                    .map_err(|e| err(format!("invalid tls.ca PEM: {e}")))?,
+            )
+        }
+        None => None,
+    };
 
-    if let Some(ca_path) = &tls.ca {
-        let pem = std::fs::read(ca_path)
-            .map_err(|e| err(format!("failed to read tls.ca '{ca_path}': {e}")))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
-            .map_err(|e| err(format!("invalid tls.ca PEM: {e}")))?;
-        builder = builder.add_root_certificate(cert);
-    }
+    let identity = match (&tls.client_cert, &tls.client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert = std::fs::read(cert_path)
+                .map_err(|e| err(format!("failed to read tls.client_cert '{cert_path}': {e}")))?;
+            let key = std::fs::read(key_path)
+                .map_err(|e| err(format!("failed to read tls.client_key '{key_path}': {e}")))?;
+            // reqwest's rustls identity wants a single PEM buffer of cert + key.
+            let mut pem = cert;
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            Some(
+                reqwest::Identity::from_pem(&pem)
+                    .map_err(|e| err(format!("invalid client identity PEM: {e}")))?,
+            )
+        }
+        _ => None,
+    };
 
-    if let (Some(cert_path), Some(key_path)) = (&tls.client_cert, &tls.client_key) {
-        let cert = std::fs::read(cert_path)
-            .map_err(|e| err(format!("failed to read tls.client_cert '{cert_path}': {e}")))?;
-        let key = std::fs::read(key_path)
-            .map_err(|e| err(format!("failed to read tls.client_key '{key_path}': {e}")))?;
-        // reqwest's rustls identity wants a single PEM buffer of cert + key.
-        let mut pem = cert;
-        pem.push(b'\n');
-        pem.extend_from_slice(&key);
-        let identity = reqwest::Identity::from_pem(&pem)
-            .map_err(|e| err(format!("invalid client identity PEM: {e}")))?;
-        builder = builder.identity(identity);
-    }
-
-    builder
-        .build()
-        .map(|c| HttpEnricherClient::with_egress_policy(c, policy))
-        .map_err(|e| err(format!("TLS client build failed: {e}")))
+    crate::egress::EgressClient::build(
+        crate::egress::default_egress_policy(),
+        &crate::egress::ProxyRoutes::from_env(),
+        |mut builder| {
+            if let Some(ca) = &ca {
+                builder = builder.add_root_certificate(ca.clone());
+            }
+            if let Some(identity) = &identity {
+                builder = builder.identity(identity.clone());
+            }
+            builder
+        },
+    )
+    .map(HttpEnricherClient::with_egress)
+    .map_err(|e| err(format!("TLS client build failed: {e}")))
 }
 
 /// Pin the process-default rustls `CryptoProvider` when more than one is in the
@@ -710,7 +757,7 @@ fn check_template(
     text: &str,
     kind: WebhookKind,
     id: &str,
-    field: &'static str,
+    field: impl Into<Cow<'static, str>>,
 ) -> Result<(), WebhookConfigError> {
     let checked = match kind.as_enricher_kind() {
         Some(ek) => validate_template_namespace(text, ek, id, field),
@@ -884,6 +931,18 @@ fn build_custom_scheme(
     };
     if cfg.signature_header.trim().is_empty() {
         return Err(err("custom.signature_header must not be empty".to_string()));
+    }
+    let signing_headers = std::iter::once(cfg.signature_header.as_str())
+        .chain(cfg.timestamp_header.as_deref())
+        .chain(cfg.id_header.as_deref());
+    validate_header_names(signing_headers).map_err(|message| err(format!("custom: {message}")))?;
+    if cfg
+        .value_format
+        .contains(|c: char| c.is_ascii_control() && c != '\t')
+    {
+        return Err(err(
+            "custom.value_format must not contain control characters".to_string(),
+        ));
     }
     validate_signing_tokens(
         id,
@@ -1533,6 +1592,57 @@ webhooks:
                 err.to_string().contains(&format!("unknown field `{key}`")),
                 "{key}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn settings_that_would_fail_every_delivery_are_rejected_at_load() {
+        let hook =
+            "webhooks:\n  - id: soc\n    kind: detection\n    url: https://example.test/hook\n";
+        let cases = [
+            (
+                "webhooks:\n  - id: ' '\n    kind: detection\n    url: https://example.test/hook\n"
+                    .to_string(),
+                "missing required field 'id'",
+            ),
+            (
+                format!("{hook}    headers:\n      'Bad Name': x\n"),
+                "invalid header name 'Bad Name'",
+            ),
+            (
+                format!("{hook}    headers:\n      X-Team: a\n      x-team: b\n"),
+                "is configured more than once",
+            ),
+            (
+                format!("{hook}    queue_size: 0\n"),
+                "queue_size must be at least 1",
+            ),
+            (
+                format!("{hook}    timeout: 0s\n"),
+                "timeout must be greater than zero",
+            ),
+            (
+                format!(
+                    "{hook}    signing:\n      secret_env: RSIGMA_UNUSED\n      scheme: custom\n      custom:\n        signature_header: 'X Sig'\n        value_format: '{{signature}}'\n        signed_payload: '{{body}}'\n"
+                ),
+                "invalid header name 'X Sig'",
+            ),
+            (
+                format!(
+                    "{hook}    signing:\n      secret_env: RSIGMA_UNUSED\n      scheme: custom\n      custom:\n        signature_header: X-Sig\n        timestamp_header: x-sig\n        value_format: '{{signature}}'\n        signed_payload: '{{body}}'\n"
+                ),
+                "is configured more than once",
+            ),
+            (
+                format!(
+                    "{hook}    signing:\n      secret_env: RSIGMA_UNUSED\n      scheme: custom\n      custom:\n        signature_header: X-Sig\n        value_format: \"{{signature}}\\r\\nX-Other: 1\"\n        signed_payload: '{{body}}'\n"
+                ),
+                "must not contain control characters",
+            ),
+        ];
+        for (yaml, expected) in cases {
+            let msg = build_err(&yaml).to_string();
+            assert!(msg.contains(expected), "{expected}: {msg}");
         }
     }
 

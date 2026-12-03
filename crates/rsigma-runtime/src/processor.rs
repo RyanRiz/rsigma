@@ -1,17 +1,19 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::Utc;
 use parking_lot::{Mutex, RwLock};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use rayon::prelude::*;
 use rsigma_eval::{
-    Event, FieldObserver, JsonEvent, ProcessResult, ProcessResultExt, RuleFieldSet, SchemaObserver,
-    TenantId, tenant_at,
+    EvaluationResult, Event, FieldObserver, JsonEvent, ProcessResult, ProcessResultExt,
+    RuleFieldSet, SchemaObserver, TenantId, tenant_at,
 };
 
 use crate::engine::RuntimeEngine;
-use crate::input::{EventInputDecoded, InputFormat, parse_line};
+use crate::input::{EventInputDecoded, InputFormat, parse_line_counted};
 use crate::metrics::MetricsHook;
 use crate::ruleset::RuleSource;
 use crate::tap::{TapPayload, TapRegistry, TapStage};
@@ -50,6 +52,40 @@ pub struct BatchProcessOutcome {
     pub parse_error_indices: Vec<usize>,
 }
 
+/// The monotonic time idle references are taken and measured against.
+fn idle_now() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + tests::IDLE_CLOCK_SHIFT.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    Instant::now()
+}
+
+/// Reference point for advancing a tenant's absence clock while input is idle.
+struct IdleRef {
+    /// Engine clock when the reference was taken.
+    base_secs: i64,
+    /// When the reference was taken.
+    at: Instant,
+    /// The tenant has no event-time clock, or its latest event took the
+    /// wall-clock timestamp fallback, so it follows the wall clock.
+    wall: bool,
+    /// Newest engine clock seen since the reference was taken, including
+    /// what idle ticks advanced it to. A batch that leaves the clock at or
+    /// below it carried no newer event time, so the reference stays.
+    clock_seen: i64,
+}
+
+impl IdleRef {
+    fn new(base_secs: i64, at: Instant, wall: bool) -> Self {
+        IdleRef {
+            base_secs,
+            at,
+            wall,
+            clock_seen: base_secs,
+        }
+    }
+}
+
 /// Thread-safe handle to the engine, swappable atomically for hot-reload.
 ///
 /// Uses `ArcSwap<RwLock<RuntimeEngine>>` so that:
@@ -85,6 +121,15 @@ pub struct LogProcessor {
     /// Tenants whose match counts get their own metric label. Any other
     /// tenant counts under `other`.
     tenant_allowlist: ArcSwap<Vec<rsigma_eval::TenantId>>,
+    /// Per-tenant reference point for advancing absence clocks while input is
+    /// idle.
+    idle: Mutex<HashMap<Option<rsigma_eval::TenantId>, IdleRef>>,
+    /// Identities of the loaded rules, kept beside the engine so a lookup
+    /// never waits on a batch holding the engine lock.
+    rule_identities: ArcSwap<crate::engine::RuleIdentities>,
+    /// Runtime placeholder budget run-outs of the engines this processor
+    /// swapped out, so the total keeps counting across reloads.
+    retired_budget_exceeded: std::sync::atomic::AtomicU64,
 }
 
 impl LogProcessor {
@@ -98,7 +143,9 @@ impl LogProcessor {
                 stats.correlation_rules,
             );
         }
+        let rule_identities = ArcSwap::new(engine.rule_identities());
         LogProcessor {
+            rule_identities,
             engine: Arc::new(ArcSwap::from_pointee(RwLock::new(engine))),
             processing_order: Mutex::new(()),
             metrics,
@@ -106,6 +153,8 @@ impl LogProcessor {
             schema_observer: ArcSwap::new(Arc::new(None)),
             event_tap: ArcSwap::new(Arc::new(None)),
             tenant_allowlist: ArcSwap::new(Arc::new(Vec::new())),
+            idle: Mutex::new(HashMap::new()),
+            retired_budget_exceeded: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -170,7 +219,26 @@ impl LogProcessor {
     /// snapshot). New batches see the replacement on their next call to
     /// `process_batch_lines`.
     pub fn swap_engine(&self, new_engine: RuntimeEngine) {
+        self.reset_idle(&new_engine);
+        self.metrics
+            .set_correlation_absence_pending(new_engine.absence_pending() as u64);
+        self.rule_identities.store(new_engine.rule_identities());
+        let retired = self
+            .engine
+            .load()
+            .read()
+            .runtime_placeholder_budget_exceeded_total();
+        self.retired_budget_exceeded
+            .fetch_add(retired, std::sync::atomic::Ordering::Relaxed);
         self.engine.store(Arc::new(RwLock::new(new_engine)));
+    }
+
+    /// Whether a loaded detection or correlation rule carries `rule_id` (its
+    /// id, or its title when it has none) on its results and evaluates
+    /// `tenant`'s events: some ruleset holding it is unbound or bound to
+    /// `tenant`. With no tenant, any loaded rule counts.
+    pub fn knows_rule(&self, tenant: Option<&TenantId>, rule_id: &str) -> bool {
+        self.rule_identities.load().evaluates(tenant, rule_id)
     }
 
     /// Load a snapshot of the current engine, for example to inspect its
@@ -188,6 +256,189 @@ impl LogProcessor {
     /// True for detection-only and routed engines with no correlation rules.
     pub fn allows_concurrent_detection(&self) -> bool {
         self.engine.load().read().allows_concurrent_detection()
+    }
+
+    /// Whether the current engine has an absence correlation.
+    pub fn has_absence_correlations(&self) -> bool {
+        self.engine.load().read().has_absence_correlations()
+    }
+
+    /// Record the idle reference for each tenant a batch carried.
+    fn refresh_idle(&self, engine: &RuntimeEngine, tenants: &[Option<TenantId>]) {
+        if !engine.has_absence_correlations() {
+            return;
+        }
+        let wall = Utc::now().timestamp();
+        let now = idle_now();
+        let mut idle = self.idle.lock();
+        let mut refreshed = std::collections::HashSet::new();
+        for tenant in tenants {
+            if !refreshed.insert(tenant) {
+                continue;
+            }
+            let clock = engine.clock(tenant.as_ref());
+            let follows_wall = clock.is_none() || engine.follows_wall_clock(tenant.as_ref());
+            match (idle.get(tenant), clock) {
+                (Some(reference), _) if reference.wall && follows_wall => continue,
+                // Events at or behind the time the reference already reached
+                // neither restart it nor move a wall reference to event time.
+                (Some(reference), Some(clock))
+                    if !follows_wall
+                        && clock <= reference.clock_seen
+                        && (!reference.wall || clock <= wall) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            idle.insert(
+                tenant.clone(),
+                IdleRef::new(clock.unwrap_or(wall), now, follows_wall),
+            );
+        }
+    }
+
+    /// Reset every idle reference to now, so downtime does not count.
+    fn reset_idle(&self, engine: &RuntimeEngine) {
+        let wall = Utc::now().timestamp();
+        let now = idle_now();
+        let mut idle = self.idle.lock();
+        let previous = std::mem::take(&mut *idle);
+        for tenant in engine.absence_tenants() {
+            let clock = engine.clock(tenant.as_ref());
+            let follows_wall = clock.is_none()
+                || engine.follows_wall_clock(tenant.as_ref())
+                || previous
+                    .get(&tenant)
+                    .is_some_and(|reference| reference.wall);
+            idle.insert(
+                tenant,
+                IdleRef::new(clock.unwrap_or(wall), now, follows_wall),
+            );
+        }
+    }
+
+    /// The metric label for a tenant: its name when allowlisted, else `other`.
+    fn tenant_label(&self, tenant: &TenantId) -> String {
+        let allowlist = self.tenant_allowlist.load();
+        if allowlist.iter().any(|allowed| allowed == tenant) {
+            tenant.as_str().to_string()
+        } else {
+            "other".to_string()
+        }
+    }
+
+    /// Report absence metrics after a batch, a tick, or finalize. Results
+    /// produced outside a batch also count toward the match counters.
+    fn report_absence_metrics(&self, engine: &mut RuntimeEngine, extra: &[EvaluationResult]) {
+        self.metrics
+            .set_correlation_absence_pending(engine.absence_pending() as u64);
+        let counters = engine.take_absence_counters();
+        if counters.fired > 0 {
+            self.metrics.on_correlation_absence_fired(counters.fired);
+        }
+        if counters.cancelled > 0 {
+            self.metrics
+                .on_correlation_absence_cancelled(counters.cancelled);
+        }
+        if counters.refused_global_cap > 0 {
+            self.metrics
+                .on_correlation_absence_refused("global_cap", counters.refused_global_cap);
+        }
+        if counters.refused_tenant_quota > 0 {
+            self.metrics
+                .on_correlation_absence_refused("tenant_quota", counters.refused_tenant_quota);
+        }
+        if counters.refused_group_cap > 0 {
+            self.metrics
+                .on_correlation_absence_refused("group_cap", counters.refused_group_cap);
+        }
+        if counters.evicted_global_cap > 0 {
+            self.metrics
+                .on_correlation_absence_evicted("global_cap", counters.evicted_global_cap);
+        }
+        if counters.late_negatives > 0 {
+            self.metrics
+                .on_correlation_absence_late_negatives(counters.late_negatives);
+        }
+        if !extra.is_empty() {
+            let correlations = extra
+                .iter()
+                .filter(|result| result.is_correlation())
+                .count();
+            if correlations > 0 {
+                self.metrics.on_correlation_matches(correlations as u64);
+            }
+            for result in extra.iter().filter(|result| result.is_correlation()) {
+                let level = result
+                    .header
+                    .level
+                    .as_ref()
+                    .map_or("unknown", |level| level.as_str());
+                if let Some(body) = result.as_correlation() {
+                    self.metrics.on_correlation_match_detail(
+                        &result.header.rule_title,
+                        level,
+                        body.correlation_type.as_str(),
+                    );
+                }
+                if let Some(tenant) = &result.header.tenant_id {
+                    self.metrics.on_tenant_match(&self.tenant_label(tenant));
+                }
+                if let Some(ruleset) = &result.header.ruleset {
+                    self.metrics.on_ruleset_match(ruleset, "correlation");
+                }
+            }
+        }
+    }
+
+    /// Advance every tenant with absence state by the real time since its last
+    /// batch, firing deadlines that pass.
+    pub fn advance_idle(&self) -> Vec<EvaluationResult> {
+        self.advance_idle_at(idle_now(), Utc::now().timestamp())
+    }
+
+    /// Like [`advance_idle`](Self::advance_idle) with an injected clock, for
+    /// deterministic tests.
+    pub(crate) fn advance_idle_at(&self, now: Instant, wall_secs: i64) -> Vec<EvaluationResult> {
+        let _order_guard = self.processing_order.lock();
+        let engine_guard = self.engine.load();
+        let mut engine = engine_guard.write();
+        let tenants = engine.absence_tenants();
+        let mut results = Vec::new();
+        let mut idle = self.idle.lock();
+        for tenant in tenants {
+            let clock = engine.clock(tenant.as_ref());
+            let reference = idle.entry(tenant.clone()).or_insert_with(|| {
+                IdleRef::new(
+                    clock.unwrap_or(wall_secs),
+                    now,
+                    clock.is_none() || engine.follows_wall_clock(tenant.as_ref()),
+                )
+            });
+            let target = if reference.wall {
+                wall_secs
+            } else {
+                let elapsed = now.saturating_duration_since(reference.at).as_secs() as i64;
+                reference.base_secs.saturating_add(elapsed)
+            };
+            results.extend(engine.advance_clock(tenant.as_ref(), target));
+            let advanced = engine.clock(tenant.as_ref()).unwrap_or(target);
+            reference.clock_seen = reference.clock_seen.max(advanced);
+        }
+        drop(idle);
+        self.report_absence_metrics(&mut engine, &results);
+        results
+    }
+
+    /// Fire every pending absence obligation in the current engine.
+    pub fn finalize(&self) -> Vec<EvaluationResult> {
+        let _order_guard = self.processing_order.lock();
+        let engine_guard = self.engine.load();
+        let mut engine = engine_guard.write();
+        let results = engine.finalize();
+        self.report_absence_metrics(&mut engine, &results);
+        results
     }
 
     /// Whether the current engine attaches the matched event to detections.
@@ -226,7 +477,7 @@ impl LogProcessor {
         // Phase 1: Parse JSON and apply event filters, tracking line origin.
         let mut parsed: Vec<(usize, Vec<serde_json::Value>)> = Vec::with_capacity(batch.len());
         for (line_idx, line) in batch.iter().enumerate() {
-            match serde_json::from_str::<serde_json::Value>(line) {
+            match rsigma_eval::event::parse_json(line) {
                 Ok(value) => {
                     let payloads = event_filter(value);
                     if !payloads.is_empty() {
@@ -259,6 +510,10 @@ impl LogProcessor {
         let start = Instant::now();
         let batch_results = engine.process_batch(&event_refs);
         let skipped = engine.take_ruleset_skipped();
+        let future_skipped = engine.take_future_skipped();
+        let quota_evictions = engine.take_tenant_quota_evictions();
+        let cap_evictions = engine.take_correlation_cap_evictions();
+        let truncated = engine.take_correlation_window_truncations();
         let elapsed = start.elapsed().as_secs_f64();
         let per_event_latency = elapsed / event_refs.len() as f64;
 
@@ -266,6 +521,20 @@ impl LogProcessor {
         let stats = engine.stats();
         self.metrics
             .set_correlation_state_entries(stats.state_entries as u64);
+        if future_skipped > 0 {
+            self.metrics.on_correlation_future_skipped(future_skipped);
+        }
+        self.refresh_idle(&engine, &[None]);
+        self.report_absence_metrics(&mut engine, &[]);
+        for _ in 0..quota_evictions {
+            self.metrics.on_tenant_quota_eviction("correlation_state");
+        }
+        if cap_evictions > 0 {
+            self.metrics.on_correlation_cap_evictions(cap_evictions);
+        }
+        if truncated > 0 {
+            self.metrics.on_correlation_window_truncated(truncated);
+        }
 
         // Phase 3: Merge results per input line and update metrics
         let mut line_results = empty_results(batch.len());
@@ -282,8 +551,11 @@ impl LogProcessor {
                 let level_str = r.header.level.as_ref().map_or("unknown", |l| l.as_str());
                 let title = &r.header.rule_title;
                 match &r.body {
-                    rsigma_eval::ResultBody::Detection(_) => {
+                    rsigma_eval::ResultBody::Detection(body) => {
                         self.metrics.on_detection_match_detail(title, level_str);
+                        if body.evaluation.is_some() {
+                            self.metrics.on_undecided_detection(title);
+                        }
                     }
                     rsigma_eval::ResultBody::Correlation(body) => {
                         self.metrics.on_correlation_match_detail(
@@ -353,23 +625,58 @@ impl LogProcessor {
         format: &InputFormat,
         event_filter: Option<&EventFilter>,
     ) -> BatchProcessOutcome {
-        if !tenants.is_empty() && tenants.len() != batch.len() {
-            debug_assert!(
-                false,
-                "tenants must be empty or parallel to the batch: {} tenants for {} lines",
-                tenants.len(),
-                batch.len()
-            );
-            tracing::error!(
-                tenants = tenants.len(),
-                lines = batch.len(),
-                "tenant slice length mismatch; returning empty results"
-            );
-            return BatchProcessOutcome {
-                results: empty_results(batch.len()),
-                parse_error_indices: Vec::new(),
-            };
+        self.process_batch_with_formats_detailed_for_tenants(
+            batch,
+            tenants,
+            &[],
+            format,
+            event_filter,
+        )
+    }
+
+    /// Like
+    /// [`process_batch_with_format_detailed_for_tenants`](Self::process_batch_with_format_detailed_for_tenants),
+    /// with a per-line format: a line whose entry in `formats` is `Some`
+    /// decodes with that format instead of `format`, the way the daemon
+    /// decodes OTLP records as JSON whatever the configured input format.
+    ///
+    /// `tenants` and `formats` are each empty or exactly parallel to `batch`;
+    /// any other length logs and returns empty results. The raw-stage tap only
+    /// sees lines that `format` decodes the same way, so a raw fixture replays
+    /// with the configured input format.
+    pub fn process_batch_with_formats_detailed_for_tenants(
+        &self,
+        batch: &[String],
+        tenants: &[Option<TenantId>],
+        formats: &[Option<InputFormat>],
+        format: &InputFormat,
+        event_filter: Option<&EventFilter>,
+    ) -> BatchProcessOutcome {
+        for (name, len) in [("tenant", tenants.len()), ("format", formats.len())] {
+            if len != 0 && len != batch.len() {
+                debug_assert!(
+                    false,
+                    "{name} slice must be empty or parallel to the batch: {len} for {} lines",
+                    batch.len()
+                );
+                tracing::error!(
+                    slice = name,
+                    len,
+                    lines = batch.len(),
+                    "per-line slice length mismatch; returning empty results"
+                );
+                return BatchProcessOutcome {
+                    results: empty_results(batch.len()),
+                    parse_error_indices: Vec::new(),
+                };
+            }
         }
+        let format_at = |index: usize| -> &InputFormat {
+            formats
+                .get(index)
+                .and_then(Option::as_ref)
+                .unwrap_or(format)
+        };
 
         let mut engine_guard = self.engine.load();
         let mut concurrent = engine_guard.read().allows_concurrent_detection();
@@ -407,7 +714,7 @@ impl LogProcessor {
         // indexed parallel collect retains input order.
         if tap_has_raw && let Some(sessions) = tap_sessions.as_ref() {
             for (line_idx, line) in batch.iter().enumerate() {
-                if line.trim().is_empty() {
+                if line.trim().is_empty() || !replays_as(format, format_at(line_idx)) {
                     continue;
                 }
                 let tenant = tenant_at(tenants, line_idx);
@@ -418,13 +725,18 @@ impl LogProcessor {
         }
 
         let parse_start = Instant::now();
-        let parsed_lines: Vec<Option<EventInputDecoded>> =
+        let parsed_lines: Vec<Option<(EventInputDecoded, usize)>> =
             if batch.iter().map(String::len).sum::<usize>() < PARALLEL_PARSE_BYTES {
-                batch.iter().map(|line| parse_line(line, format)).collect()
+                batch
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
+                    .collect()
             } else {
                 batch
                     .par_iter()
-                    .map(|line| parse_line(line, format))
+                    .enumerate()
+                    .map(|(index, line)| parse_line_counted(line, format_at(index)))
                     .collect()
             };
         self.metrics
@@ -438,7 +750,7 @@ impl LogProcessor {
         let mut parse_error_indices = Vec::new();
 
         for (line_idx, (line, decoded)) in batch.iter().zip(parsed_lines).enumerate() {
-            let Some(decoded) = decoded else {
+            let Some((decoded, dropped)) = decoded else {
                 if !line.trim().is_empty() {
                     self.metrics.on_parse_error();
                     parse_error_indices.push(line_idx);
@@ -446,6 +758,12 @@ impl LogProcessor {
                 }
                 continue;
             };
+            if dropped > 0 {
+                self.metrics.on_input_duplicate_fields(
+                    kv_format_label(format_at(line_idx)),
+                    dropped as u64,
+                );
+            }
 
             // For JSON events with an event filter, apply the filter which
             // may produce multiple payloads (e.g. `.records[]`).
@@ -522,21 +840,58 @@ impl LogProcessor {
         };
 
         let start = Instant::now();
-        let (batch_results, state_entries, skipped, quota_evictions, untenanted) = if concurrent {
+        let (
+            batch_results,
+            state_entries,
+            skipped,
+            quota_evictions,
+            cap_evictions,
+            untenanted,
+            future_skipped,
+        ) = if concurrent {
             let engine = engine_guard.read();
             let results = engine
                 .process_batch_shared_for_tenants(&event_refs, &event_tenants)
                 .expect("concurrent path requires shared detection");
             let state_entries = engine.stats().state_entries as u64;
-            (results, state_entries, engine.take_ruleset_skipped(), 0, 0)
+            (
+                results,
+                state_entries,
+                engine.take_ruleset_skipped(),
+                0,
+                0,
+                0,
+                0,
+            )
         } else {
             let mut engine = engine_guard.write();
             let results = engine.process_batch_for_tenants(&event_refs, &event_tenants);
             let state_entries = engine.stats().state_entries as u64;
             let skipped = engine.take_ruleset_skipped();
             let quota = engine.take_tenant_quota_evictions();
+            let cap = engine.take_correlation_cap_evictions();
+            let truncated = engine.take_correlation_window_truncations();
+            if truncated > 0 {
+                self.metrics.on_correlation_window_truncated(truncated);
+            }
             let untenanted = engine.take_untenanted_skipped();
-            (results, state_entries, skipped, quota, untenanted)
+            let future = engine.take_future_skipped();
+            let idle_tenants: &[Option<TenantId>] = if event_tenants.is_empty() {
+                &[None]
+            } else {
+                &event_tenants
+            };
+            self.refresh_idle(&engine, idle_tenants);
+            self.report_absence_metrics(&mut engine, &[]);
+            (
+                results,
+                state_entries,
+                skipped,
+                quota,
+                cap,
+                untenanted,
+                future,
+            )
         };
         let elapsed = start.elapsed().as_secs_f64();
         self.metrics
@@ -547,9 +902,15 @@ impl LogProcessor {
         for _ in 0..quota_evictions {
             self.metrics.on_tenant_quota_eviction("correlation_state");
         }
+        if cap_evictions > 0 {
+            self.metrics.on_correlation_cap_evictions(cap_evictions);
+        }
         for _ in 0..untenanted {
             self.metrics
                 .on_tenant_rejected("engine", "untenanted_event");
+        }
+        if future_skipped > 0 {
+            self.metrics.on_correlation_future_skipped(future_skipped);
         }
 
         // Merge results per input line and update metrics.
@@ -562,14 +923,7 @@ impl LogProcessor {
                 r.header.tenant_id = tenant.clone();
             }
             if let Some(tenant) = &tenant {
-                let label = {
-                    let allowlist = self.tenant_allowlist.load();
-                    if allowlist.iter().any(|allowed| allowed == tenant) {
-                        tenant.as_str().to_string()
-                    } else {
-                        "other".to_string()
-                    }
-                };
+                let label = self.tenant_label(tenant);
                 for _ in &result {
                     self.metrics.on_tenant_match(&label);
                 }
@@ -585,8 +939,11 @@ impl LogProcessor {
                 let level_str = r.header.level.as_ref().map_or("unknown", |l| l.as_str());
                 let title = &r.header.rule_title;
                 match &r.body {
-                    rsigma_eval::ResultBody::Detection(_) => {
+                    rsigma_eval::ResultBody::Detection(body) => {
                         self.metrics.on_detection_match_detail(title, level_str);
+                        if body.evaluation.is_some() {
+                            self.metrics.on_undecided_detection(title);
+                        }
                     }
                     rsigma_eval::ResultBody::Correlation(body) => {
                         self.metrics.on_correlation_match_detail(
@@ -639,9 +996,11 @@ impl LogProcessor {
 
     /// Rebuild rules from cached source values.
     ///
-    /// Sources with a cached value are not fetched. A failure leaves the
-    /// current engine in place. The replacement engine stays on a fresh fetch
-    /// for the next full reload.
+    /// Sources with a cached value are not fetched, and an optional source
+    /// with none keeps the value the running rules use (see
+    /// [`resolve_all_cache_first_with_previous`](crate::sources::resolve_all_cache_first_with_previous)).
+    /// A failure leaves the current engine in place. The replacement engine
+    /// stays on a fresh fetch for the next full reload.
     pub fn rebuild_from_sources(&self) -> Result<crate::engine::EngineStats, String> {
         let (new_engine, stats) =
             self.prepare_reload_with(crate::engine::SourceFetch::CacheFirst)?;
@@ -677,14 +1036,18 @@ impl LogProcessor {
         let snapshot = self.engine.load();
         let old = snapshot.read();
         let rules_path = old.rules_path().to_path_buf();
-        let pipelines = old.pipelines().to_vec();
+        let pipelines = old.configured_pipelines().to_vec();
         let pipeline_paths = old.pipeline_paths().to_vec();
         let corr_config = old.corr_config().clone();
         let include_event = old.include_event();
         let resolver = old.source_resolver().cloned();
         let external_sources = old.external_sources().to_vec();
+        let resolved_sources = old.resolved_sources();
         let allow_remote_include = old.allow_remote_include();
         let strict_rules = old.strict_rules();
+        let runtime_placeholders = old.runtime_placeholder_policy();
+        let runtime_placeholder_budget = old.runtime_placeholder_budget();
+        let follow_external_links = old.follow_external_links();
         let bloom_prefilter = old.bloom_prefilter();
         let bloom_max_bytes = old.bloom_max_bytes();
         let match_detail = old.match_detail();
@@ -709,6 +1072,9 @@ impl LogProcessor {
         new_engine.set_pipeline_paths(pipeline_paths);
         new_engine.set_allow_remote_include(allow_remote_include);
         new_engine.set_strict_rules(strict_rules);
+        new_engine.set_runtime_placeholder_policy(runtime_placeholders);
+        new_engine.set_runtime_placeholder_budget(runtime_placeholder_budget);
+        new_engine.set_follow_external_links(follow_external_links);
         new_engine.set_match_detail(match_detail);
         new_engine.set_bloom_prefilter(bloom_prefilter);
         if let Some(budget) = bloom_max_bytes {
@@ -721,6 +1087,7 @@ impl LogProcessor {
         }
         new_engine.set_source_fetch(fetch);
         new_engine.set_external_sources(external_sources);
+        new_engine.set_resolved_sources(resolved_sources);
         // Carry the schema-routing spec so hot-reload rebuilds the router
         // instead of silently dropping back to a single engine.
         new_engine.set_routing(routing);
@@ -801,7 +1168,11 @@ impl LogProcessor {
         let _order_guard = self.processing_order.lock();
         let guard = self.engine.load();
         let mut engine = guard.write();
-        engine.import_state_detailed(snapshot)
+        let imported = engine.import_state_detailed(snapshot);
+        if imported.is_some() {
+            self.reset_idle(&engine);
+        }
+        imported
     }
 
     /// Return summary statistics about the current engine.
@@ -852,6 +1223,36 @@ impl LogProcessor {
             .collect()
     }
 
+    /// Like [`rule_metadata_batch`](Self::rule_metadata_batch), resolving each
+    /// key only against the rulesets that evaluate events of `tenant`, so one
+    /// tenant's incident is documented from its own rules.
+    pub fn rule_metadata_batch_for_tenant<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+        tenant: Option<&rsigma_eval::TenantId>,
+    ) -> std::collections::BTreeMap<String, rsigma_eval::RuleMetadataLookup> {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        keys.into_iter()
+            .map(|key| {
+                (
+                    key.to_string(),
+                    engine.rule_metadata_for_tenant(key, tenant),
+                )
+            })
+            .collect()
+    }
+
+    /// Runtime placeholder matches that ran out of budget since the
+    /// processor was created, across reloads.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        self.retired_budget_exceeded
+            .load(std::sync::atomic::Ordering::Relaxed)
+            + engine.runtime_placeholder_budget_exceeded_total()
+    }
+
     /// Total rule candidates pruned by logsource on the current engine.
     pub fn logsource_pruned_total(&self) -> u64 {
         let snapshot = self.engine.load();
@@ -864,6 +1265,22 @@ impl LogProcessor {
         let snapshot = self.engine.load();
         let engine = snapshot.read();
         engine.logsource_absent_total()
+    }
+
+    /// Fields the cross-rule AC index left without an automaton on the
+    /// current engine. Always zero without the `daachorse-index` feature.
+    pub fn cross_rule_ac_unindexed_fields(&self) -> usize {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        engine.cross_rule_ac_unindexed_fields()
+    }
+
+    /// Total events evaluated without their schema's implied logsource
+    /// because the classification was ambiguous (fail-open).
+    pub fn logsource_ambiguous_total(&self) -> u64 {
+        let snapshot = self.engine.load();
+        let engine = snapshot.read();
+        engine.logsource_ambiguous_total()
     }
 
     /// Static per-schema logsource pruning summary on the current engine.
@@ -889,8 +1306,33 @@ fn empty_results(count: usize) -> Vec<ProcessResult> {
     (0..count).map(|_| ProcessResult::new()).collect()
 }
 
+/// The `format` label of a key-value event decoded with `format`. Auto-detect
+/// yields a key-value event only on its syslog path.
+fn kv_format_label(format: &InputFormat) -> &'static str {
+    match format {
+        #[cfg(feature = "logfmt")]
+        InputFormat::Logfmt => "logfmt",
+        #[cfg(feature = "cef")]
+        InputFormat::Cef => "cef",
+        _ => "syslog",
+    }
+}
+
+/// Whether a line decoded as `actual` decodes the same way under the
+/// configured format `configured`, so replaying it with that format is exact.
+fn replays_as(configured: &InputFormat, actual: &InputFormat) -> bool {
+    configured == actual
+        || (matches!(configured, InputFormat::Auto(_)) && *actual == InputFormat::Json)
+}
+
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Added to the idle clock on this thread, to simulate elapsed time.
+        pub(super) static IDLE_CLOCK_SHIFT: std::cell::Cell<std::time::Duration> =
+            const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    }
+
     use super::*;
     use crate::metrics::NoopMetrics;
     use rsigma_eval::CorrelationConfig;
@@ -909,6 +1351,67 @@ mod tests {
         // Leak the tempdir so the path stays valid
         std::mem::forget(dir);
         LogProcessor::new(engine, Arc::new(NoopMetrics))
+    }
+
+    #[test]
+    fn budget_run_outs_count_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rule.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Pair
+logsource:
+    category: test
+detection:
+    selection:
+        CommandLine|contains|expand: '%users%@%hosts%'
+    condition: selection
+"#,
+        )
+        .unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Allow);
+        engine.load_rules().unwrap();
+        engine.set_runtime_placeholder_budget(10);
+
+        struct UndecidedMetrics(std::sync::Mutex<Vec<String>>);
+        impl MetricsHook for UndecidedMetrics {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_undecided_detection(&self, rule_title: &str) {
+                self.0.lock().unwrap().push(rule_title.to_string());
+            }
+        }
+        let metrics = Arc::new(UndecidedMetrics(std::sync::Mutex::new(Vec::new())));
+        let proc = LogProcessor::new(engine, metrics.clone());
+        let line = serde_json::json!({
+            "CommandLine": "u1@h2",
+            "users": (0..32).map(|i| format!("u{i}")).collect::<Vec<_>>(),
+            "hosts": (0..32).map(|i| format!("h{i}")).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let results = proc.process_batch_lines(std::slice::from_ref(&line), &identity_filter);
+        assert_eq!(results[0].detection_count(), 1, "an undecided rule fires");
+        assert_eq!(
+            results[0][0].as_detection().unwrap().evaluation,
+            Some(rsigma_eval::Evaluation::UndecidedBudget)
+        );
+        assert_eq!(*metrics.0.lock().unwrap(), ["Pair"]);
+        assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 1);
+        proc.reload_rules().unwrap();
+        proc.process_batch_lines(&[line], &identity_filter);
+        assert_eq!(proc.runtime_placeholder_budget_exceeded_total(), 2);
+        assert_eq!(metrics.0.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -937,6 +1440,65 @@ detection:
             results[1].detection_count() == 0,
             "EventID=2 should not match"
         );
+    }
+
+    #[test]
+    fn a_format_hint_overrides_the_configured_format_per_line() {
+        let proc = make_processor(
+            r#"
+title: Field Rule
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+"#,
+        );
+        let tap = TapRegistry::new(8, 2, std::time::Duration::from_secs(30));
+        proc.set_event_tap(Some(tap.clone()));
+        let mut raw = tap.register(TapStage::Raw, None).expect("raw session");
+
+        let batch = vec![
+            r#"{"EventID": 1}"#.to_string(),
+            r#"{"EventID": 1}"#.to_string(),
+        ];
+        let formats = [Some(InputFormat::Json), None];
+        let outcome = proc.process_batch_with_formats_detailed_for_tenants(
+            &batch,
+            &[],
+            &formats,
+            &InputFormat::Plain,
+            None,
+        );
+        assert_eq!(
+            outcome.results[0].detection_count(),
+            1,
+            "the hinted line decodes as JSON"
+        );
+        assert_eq!(
+            outcome.results[1].detection_count(),
+            0,
+            "the unhinted line decodes as plain text"
+        );
+
+        // Only the line plain decoding reproduces reaches the raw tap.
+        let Ok(TapPayload::Raw(line)) = raw.rx.try_recv() else {
+            panic!("the unhinted line is tapped");
+        };
+        assert_eq!(line, batch[1]);
+        assert!(raw.rx.try_recv().is_err(), "the hinted line is not tapped");
+    }
+
+    #[test]
+    fn json_hinted_lines_reach_the_raw_tap_under_auto() {
+        assert!(replays_as(
+            &InputFormat::Auto(crate::input::SyslogConfig::default()),
+            &InputFormat::Json
+        ));
+        assert!(replays_as(&InputFormat::Json, &InputFormat::Json));
+        assert!(!replays_as(&InputFormat::Plain, &InputFormat::Json));
     }
 
     #[test]
@@ -984,6 +1546,244 @@ correlation:
 "#,
         );
         assert!(!proc.allows_concurrent_detection());
+    }
+
+    #[test]
+    fn future_timestamps_are_reported_to_the_metrics_hook() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct FutureMetrics(AtomicU64);
+
+        impl MetricsHook for FutureMetrics {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_correlation_future_skipped(&self, count: u64) {
+                self.0.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Base
+id: base-rule
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-rule
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        gte: 1
+"#,
+        )
+        .unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(FutureMetrics::default());
+        let proc = LogProcessor::new(engine, metrics.clone());
+
+        let future = r#"{"EventID": 1, "User": "a", "@timestamp": "9999-01-01T00:00:00Z"}"#;
+        let current = r#"{"EventID": 1, "User": "a", "@timestamp": "2024-01-01T00:00:00Z"}"#;
+        let results =
+            proc.process_batch_lines(&[future.to_string(), current.to_string()], &identity_filter);
+        assert_eq!(results[0].correlation_count(), 0);
+        assert_eq!(results[1].correlation_count(), 1);
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        proc.process_batch_with_format(&[future.to_string()], &InputFormat::Json, None);
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn correlation_cap_evictions_are_reported_to_the_metrics_hook() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct CapMetrics(AtomicU64);
+
+        impl MetricsHook for CapMetrics {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_correlation_cap_evictions(&self, count: u64) {
+                self.0.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Base
+id: base-rule
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-rule
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        gte: 5
+"#,
+        )
+        .unwrap();
+        let config = CorrelationConfig {
+            max_state_entries: 2,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = RuntimeEngine::new(rule_path, vec![], config, false);
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(CapMetrics::default());
+        let proc = LogProcessor::new(engine, metrics.clone());
+
+        let lines: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|user| {
+                format!(
+                    r#"{{"EventID": 1, "User": "{user}", "@timestamp": "2024-01-01T00:00:00Z"}}"#
+                )
+            })
+            .collect();
+        proc.process_batch_lines(&lines, &identity_filter);
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 1);
+
+        let lines: Vec<String> = ["d", "e"]
+            .iter()
+            .map(|user| {
+                format!(
+                    r#"{{"EventID": 1, "User": "{user}", "@timestamp": "2024-01-01T00:00:00Z"}}"#
+                )
+            })
+            .collect();
+        proc.process_batch_with_format(&lines, &InputFormat::Json, None);
+        assert_eq!(metrics.0.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn window_truncations_and_duplicate_fields_reach_the_metrics_hook() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Counts {
+            truncated: AtomicU64,
+            duplicates: AtomicU64,
+        }
+
+        impl MetricsHook for Counts {
+            fn on_parse_error(&self) {}
+            fn on_events_processed(&self, _: u64) {}
+            fn on_detection_matches(&self, _: u64) {}
+            fn on_correlation_matches(&self, _: u64) {}
+            fn observe_processing_latency(&self, _: f64) {}
+            fn on_input_queue_depth_change(&self, _: i64) {}
+            fn on_back_pressure(&self) {}
+            fn observe_batch_size(&self, _: u64) {}
+            fn on_output_queue_depth_change(&self, _: i64) {}
+            fn observe_pipeline_latency(&self, _: f64) {}
+            fn set_correlation_state_entries(&self, _: u64) {}
+            fn on_correlation_window_truncated(&self, count: u64) {
+                self.truncated.fetch_add(count, Ordering::Relaxed);
+            }
+            fn on_input_duplicate_fields(&self, format: &'static str, count: u64) {
+                assert_eq!(format, "syslog");
+                self.duplicates.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(
+            &rule_path,
+            r#"
+title: Base
+id: base-rule
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+---
+title: Corr
+rsigma.max_group_entries: '2'
+correlation:
+    type: value_count
+    rules:
+        - base-rule
+    group-by:
+        - Host
+    timespan: 1h
+    condition:
+        field: User
+        gte: 5
+"#,
+        )
+        .unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(Counts::default());
+        let proc = LogProcessor::new(engine, metrics.clone());
+
+        let lines: Vec<String> = ["a", "b", "a", "c", "d"]
+            .iter()
+            .map(|user| {
+                format!(
+                    r#"{{"EventID": 1, "Host": "h", "User": "{user}", "@timestamp": "2024-01-01T00:00:00Z"}}"#
+                )
+            })
+            .collect();
+        proc.process_batch_lines(&lines[..3], &identity_filter);
+        assert_eq!(metrics.truncated.load(Ordering::Relaxed), 0);
+        proc.process_batch_with_format(&lines[3..], &InputFormat::Json, None);
+        assert_eq!(metrics.truncated.load(Ordering::Relaxed), 2);
+
+        let syslog = r#"<165>1 2024-01-15T10:30:00Z h app - - [x k="1" k="2"][x k="3"] msg"#;
+        proc.process_batch_with_format(
+            &[syslog.to_string()],
+            &InputFormat::Syslog(Default::default()),
+            None,
+        );
+        assert_eq!(metrics.duplicates.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -1104,6 +1904,8 @@ detection:
         );
         engine.set_bloom_prefilter(true);
         engine.set_bloom_max_bytes(2 * 1024 * 1024);
+        engine.set_runtime_placeholder_policy(crate::RuntimePlaceholderPolicy::Reject);
+        engine.set_runtime_placeholder_budget(1234);
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(true);
         engine.load_rules().unwrap();
@@ -1121,6 +1923,16 @@ detection:
             reloaded.bloom_max_bytes(),
             Some(2 * 1024 * 1024),
             "bloom_max_bytes must survive reload_rules"
+        );
+        assert_eq!(
+            reloaded.runtime_placeholder_policy(),
+            crate::RuntimePlaceholderPolicy::Reject,
+            "the runtime placeholder policy must survive reload_rules"
+        );
+        assert_eq!(
+            reloaded.runtime_placeholder_budget(),
+            1234,
+            "the runtime placeholder budget must survive reload_rules"
         );
         #[cfg(feature = "daachorse-index")]
         assert!(
@@ -1978,6 +2790,7 @@ transformations:
             on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
         engine.load_rules().unwrap();
         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
@@ -2129,6 +2942,77 @@ transformations:
     }
 
     #[test]
+    fn reload_updates_catalog() {
+        use crate::RulesetBinding;
+        use rsigma_eval::TenantId;
+
+        let rule = |id: &str| {
+            format!(
+                "title: Rule {id}\nid: {id}\nlogsource:\n    category: test\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "shared"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("a/rule.yml"), rule("a-rule")).unwrap();
+        std::fs::write(dir.path().join("b/rule.yml"), rule("both")).unwrap();
+        std::fs::write(dir.path().join("shared/rule.yml"), rule("shared-rule")).unwrap();
+        let tenant = |id: &str| TenantId::new(id).unwrap();
+        let binding = |name: &str, tenants: Vec<TenantId>| RulesetBinding {
+            name: name.to_string(),
+            spec: rsigma_parser::ruleset::RulesetSpec {
+                sources: vec![dir.path().join(name)],
+                ..Default::default()
+            },
+            pipelines: Vec::new(),
+            when_schemas: Vec::new(),
+            tenants,
+        };
+        let bindings = vec![
+            binding("a", vec![tenant("a")]),
+            binding("b", vec![tenant("b")]),
+            binding("shared", Vec::new()),
+        ];
+        let mut engine =
+            RuntimeEngine::with_rulesets(bindings, CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+        let (a, b, c) = (tenant("a"), tenant("b"), tenant("c"));
+
+        assert!(proc.knows_rule(Some(&a), "a-rule"));
+        assert!(!proc.knows_rule(Some(&b), "a-rule"));
+        assert!(proc.knows_rule(None, "a-rule"));
+        assert!(!proc.knows_rule(Some(&a), "both"));
+        for t in [&a, &b, &c] {
+            assert!(proc.knows_rule(Some(t), "shared-rule"));
+        }
+        assert!(!proc.knows_rule(None, "missing"));
+
+        std::fs::write(
+            dir.path().join("a/rule.yml"),
+            format!("{}---\n{}", rule("both"), rule("a-new")),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("shared/rule.yml"), rule("a-rule")).unwrap();
+        proc.reload_rules().unwrap();
+
+        assert!(proc.knows_rule(Some(&a), "both"));
+        assert!(proc.knows_rule(Some(&b), "both"));
+        assert!(!proc.knows_rule(Some(&c), "both"));
+        assert!(proc.knows_rule(Some(&a), "a-new"));
+        assert!(!proc.knows_rule(Some(&b), "a-new"));
+        assert!(
+            proc.knows_rule(Some(&c), "a-rule"),
+            "an unbound ruleset now holds it"
+        );
+        assert!(
+            !proc.knows_rule(Some(&a), "shared-rule"),
+            "gone after reload"
+        );
+    }
+
+    #[test]
     fn tenants_are_stamped_per_input_line() {
         use rsigma_eval::TenantId;
 
@@ -2202,5 +3086,368 @@ detection:
                 .iter()
                 .all(|r| r.header.tenant_id.as_ref() == Some(&a))
         );
+    }
+
+    const ABSENCE_RULES: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: login-without-mfa
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule and not mfa-rule
+"#;
+
+    #[derive(Default)]
+    struct CollectingMetrics {
+        pending: std::sync::atomic::AtomicU64,
+        fired: std::sync::atomic::AtomicU64,
+        cancelled: std::sync::atomic::AtomicU64,
+        matches: std::sync::atomic::AtomicU64,
+        evicted: std::sync::atomic::AtomicU64,
+        tenant_matches: Mutex<Vec<String>>,
+    }
+
+    impl crate::metrics::MetricsHook for CollectingMetrics {
+        fn on_parse_error(&self) {}
+        fn on_events_processed(&self, _count: u64) {}
+        fn on_detection_matches(&self, _count: u64) {}
+        fn on_correlation_matches(&self, count: u64) {
+            self.matches
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn observe_processing_latency(&self, _seconds: f64) {}
+        fn on_input_queue_depth_change(&self, _delta: i64) {}
+        fn on_back_pressure(&self) {}
+        fn observe_batch_size(&self, _size: u64) {}
+        fn on_output_queue_depth_change(&self, _delta: i64) {}
+        fn observe_pipeline_latency(&self, _seconds: f64) {}
+        fn set_correlation_state_entries(&self, _count: u64) {}
+        fn set_correlation_absence_pending(&self, count: u64) {
+            self.pending
+                .store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_correlation_absence_fired(&self, count: u64) {
+            self.fired
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_correlation_absence_cancelled(&self, count: u64) {
+            self.cancelled
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_correlation_absence_evicted(&self, reason: &'static str, count: u64) {
+            assert_eq!(reason, "global_cap");
+            self.evicted
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_tenant_match(&self, tenant: &str) {
+            self.tenant_matches.lock().push(tenant.to_string());
+        }
+    }
+
+    fn make_processor_with_metrics(
+        rules_yaml: &str,
+        metrics: Arc<CollectingMetrics>,
+    ) -> LogProcessor {
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("test.yml");
+        std::fs::write(&rule_path, rules_yaml).unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        std::mem::forget(dir);
+        LogProcessor::new(engine, metrics)
+    }
+
+    fn login_batch(ts: i64) -> Vec<String> {
+        vec![format!(
+            r#"{{"@timestamp": {ts}, "EventType": "login", "User": "alice"}}"#
+        )]
+    }
+
+    #[test]
+    fn idle_advance_fires_an_absence_deadline() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let now = Instant::now();
+
+        let early = proc.advance_idle_at(now + std::time::Duration::from_secs(60), 1_060);
+        assert!(early.is_empty(), "not strictly past fire_at");
+        let fired = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 1_061);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].header.rule_title, "Login without MFA");
+    }
+
+    /// Feed a batch stamped at the obligation's own time every 500 ms of
+    /// shifted time, with a tick every second, and return the shifted second
+    /// at which the absence fired.
+    fn stale_batches_fire_at(proc: &LogProcessor, timespan: u64) -> Option<u64> {
+        let stale =
+            vec![r#"{"@timestamp": 1000, "EventType": "other", "User": "bob"}"#.to_string()];
+        for half_second in 1..=(6 * timespan) {
+            IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::from_millis(half_second * 500)));
+            proc.process_batch_with_format(&stale, &InputFormat::Json, None);
+            if half_second % 2 == 0 && !proc.advance_idle().is_empty() {
+                IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
+                return Some(half_second / 2);
+            }
+        }
+        IDLE_CLOCK_SHIFT.with(|s| s.set(std::time::Duration::ZERO));
+        None
+    }
+
+    #[test]
+    fn stale_batches_do_not_freeze_absence() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let fired = stale_batches_fire_at(&proc, 60);
+        assert!(
+            fired.is_some_and(|second| second <= 62),
+            "fired at {fired:?}, deadline passes 61s after the login"
+        );
+    }
+
+    #[test]
+    fn stale_timestamped_batches_do_not_demote_a_wall_clock_tenant() {
+        let proc = make_processor(ABSENCE_RULES);
+        let login = vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&login, &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp();
+        let stale =
+            vec![r#"{"@timestamp": 1000, "EventType": "other", "User": "bob"}"#.to_string()];
+        proc.process_batch_with_format(&stale, &InputFormat::Json, None);
+        let fired = proc.advance_idle_at(idle_now(), wall + 61);
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn a_busy_tenant_is_not_advanced_past_its_event_time() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        proc.process_batch_with_format(&login_batch(1005), &InputFormat::Json, None);
+        let now = Instant::now();
+        let fired = proc.advance_idle_at(now + std::time::Duration::from_secs(1), 2_000);
+        assert!(fired.is_empty());
+        let snapshot = proc.engine_snapshot();
+        let engine = snapshot.read();
+        assert_eq!(engine.clock(None), Some(1006));
+    }
+
+    #[test]
+    fn a_fallback_only_tenant_advances_to_the_wall_clock() {
+        let proc = make_processor(ABSENCE_RULES);
+        let batch = vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()];
+        proc.process_batch_with_format(&batch, &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp() + 61;
+        let fired = proc.advance_idle_at(Instant::now(), wall);
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn ticks_closer_than_a_second_still_advance_the_clock() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let now = Instant::now();
+        let mut fired = Vec::new();
+        for tick in 1..=110 {
+            let at = now + std::time::Duration::from_millis(tick * 600);
+            fired.extend(proc.advance_idle_at(at, 0));
+        }
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn steady_events_without_timestamps_do_not_hold_the_clock_back() {
+        let proc = make_processor(ABSENCE_RULES);
+        let login = vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()];
+        let other = vec![r#"{"EventType": "other", "User": "bob"}"#.to_string()];
+        proc.process_batch_with_format(&login, &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp();
+        assert!(proc.advance_idle_at(Instant::now(), wall).is_empty());
+        proc.process_batch_with_format(&other, &InputFormat::Json, None);
+        let fired = proc.advance_idle_at(Instant::now(), wall + 61);
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn restoring_state_does_not_count_downtime() {
+        let source = make_processor(ABSENCE_RULES);
+        source.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let snapshot = source.export_state().unwrap();
+
+        let restored = make_processor(ABSENCE_RULES);
+        restored.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let aged = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(restored.import_state(&snapshot));
+        let now = Instant::now();
+        let fired = restored.advance_idle_at(now, 10_000);
+        assert!(
+            fired.is_empty(),
+            "the clock must stay at the restored value"
+        );
+        let fired = restored.advance_idle_at(aged + std::time::Duration::from_secs(61), 10_061);
+        assert!(
+            fired.is_empty(),
+            "the reference taken before the restore must be replaced"
+        );
+        let fired = restored.advance_idle_at(now + std::time::Duration::from_secs(61), 10_061);
+        assert_eq!(fired.len(), 1);
+    }
+
+    #[test]
+    fn a_reload_restarts_the_idle_reference() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        let aged = Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        proc.reload_rules().unwrap();
+        let reloaded = Instant::now();
+        assert!(
+            proc.advance_idle_at(aged + std::time::Duration::from_secs(61), 0)
+                .is_empty()
+        );
+        let fired = proc.advance_idle_at(reloaded + std::time::Duration::from_secs(61), 0);
+        assert_eq!(fired.len(), 1);
+    }
+
+    fn fallback_login() -> Vec<String> {
+        vec![r#"{"EventType": "login", "User": "alice"}"#.to_string()]
+    }
+
+    fn fallback_noise() -> Vec<String> {
+        vec![r#"{"EventType": "other", "User": "bob"}"#.to_string()]
+    }
+
+    /// Busy fallback batches, each followed by a tick less than a second after
+    /// the batch, then report whether the obligation fired at `wall`.
+    fn busy_fallback_ticks_fire(proc: &LogProcessor, wall: i64) -> usize {
+        let mut fired = 0;
+        for _ in 0..3 {
+            proc.process_batch_with_format(&fallback_noise(), &InputFormat::Json, None);
+            fired += proc.advance_idle_at(Instant::now(), wall).len();
+        }
+        fired
+    }
+
+    #[test]
+    fn a_restored_fallback_tenant_keeps_following_the_wall_clock() {
+        let source = make_processor(ABSENCE_RULES);
+        source.process_batch_with_format(&fallback_login(), &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp();
+        assert!(source.advance_idle_at(Instant::now(), wall).is_empty());
+        let snapshot = source.export_state().unwrap();
+
+        let restored = make_processor(ABSENCE_RULES);
+        assert!(restored.import_state(&snapshot));
+        assert_eq!(busy_fallback_ticks_fire(&restored, wall + 61), 1);
+    }
+
+    #[test]
+    fn a_fallback_tenant_keeps_following_the_wall_clock_across_a_reload() {
+        let proc = make_processor(ABSENCE_RULES);
+        proc.process_batch_with_format(&fallback_login(), &InputFormat::Json, None);
+        let wall = chrono::Utc::now().timestamp();
+        assert!(proc.advance_idle_at(Instant::now(), wall).is_empty());
+        proc.reload_rules().unwrap();
+        assert_eq!(busy_fallback_ticks_fire(&proc, wall + 61), 1);
+    }
+
+    #[test]
+    fn swapping_in_an_engine_without_absence_rules_clears_the_pending_gauge() {
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = make_processor_with_metrics(ABSENCE_RULES, metrics.clone());
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        assert_eq!(metrics.pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("plain.yml");
+        std::fs::write(&rule_path, ABSENCE_RULES.split("---").next().unwrap()).unwrap();
+        let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
+        engine.load_rules().unwrap();
+        proc.swap_engine(engine);
+        assert_eq!(metrics.pending.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn idle_results_count_toward_tenant_matches() {
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = make_processor_with_metrics(ABSENCE_RULES, metrics.clone());
+        let acme = TenantId::new("acme").unwrap();
+        proc.set_tenant_allowlist(vec![acme.clone()]);
+        proc.process_batch_with_format_detailed_for_tenants(
+            &login_batch(1000),
+            &[Some(acme.clone())],
+            &InputFormat::Json,
+            None,
+        );
+        metrics.tenant_matches.lock().clear();
+        let now = Instant::now();
+        let fired = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 0);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(*metrics.tenant_matches.lock(), ["acme"]);
+    }
+
+    #[test]
+    fn absence_cap_evictions_land_on_the_hook() {
+        let mut rules = String::new();
+        for (id, action) in [("a", "a"), ("b", "b"), ("c", "c"), ("d", "d")] {
+            rules.push_str(&format!(
+                "title: {id}\nid: {id}\nlogsource:\n    category: test\ndetection:\n    selection:\n        Action: {action}\n    condition: selection\n---\n"
+            ));
+        }
+        rules.push_str(
+            "title: Slow\ncorrelation:\n    type: temporal\n    rules: [a, b]\n    group-by: [User]\n    timespan: 1h\n    condition: a and not b\n---\n\
+             title: Fast\ncorrelation:\n    type: temporal\n    rules: [c, d]\n    group-by: [User]\n    timespan: 60s\n    condition: c and not d\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let rule_path = dir.path().join("rules.yml");
+        std::fs::write(&rule_path, rules).unwrap();
+        let config = CorrelationConfig {
+            max_absence_entries: 1,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = RuntimeEngine::new(rule_path, vec![], config, false);
+        engine.load_rules().unwrap();
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = LogProcessor::new(engine, metrics.clone());
+        let lines = [
+            r#"{"@timestamp": 1000, "Action": "a", "User": "alice"}"#.to_string(),
+            r#"{"@timestamp": 1000, "Action": "c", "User": "bob"}"#.to_string(),
+        ];
+        proc.process_batch_with_format(&lines, &InputFormat::Json, None);
+        assert_eq!(metrics.evicted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(metrics.pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn absence_metrics_land_on_the_hook() {
+        let metrics = Arc::new(CollectingMetrics::default());
+        let proc = make_processor_with_metrics(ABSENCE_RULES, metrics.clone());
+        proc.process_batch_with_format(&login_batch(1000), &InputFormat::Json, None);
+        assert_eq!(metrics.pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let now = Instant::now();
+        let _ = proc.advance_idle_at(now + std::time::Duration::from_secs(61), 1_061);
+        assert_eq!(metrics.fired.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(metrics.matches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(metrics.pending.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

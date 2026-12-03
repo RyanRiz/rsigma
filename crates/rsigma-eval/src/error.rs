@@ -63,6 +63,44 @@ pub enum EvalError {
     /// A HIR cache (de)serialization error.
     #[error("HIR cache error: {0}")]
     HirCache(String),
+
+    /// A rule, or a filter rule injected into one, fills `expand`
+    /// placeholders from event fields at match time while the engine rejects
+    /// runtime placeholders (see `Engine::set_reject_runtime_placeholders`).
+    #[error(
+        "rule '{rule}' fills {} from event fields at match time; define them with a value_placeholders pipeline, since runtime placeholders are rejected",
+        format_placeholders(placeholders)
+    )]
+    RuntimePlaceholder {
+        /// Title of the rule, or of the filter rule, that uses them.
+        rule: String,
+        /// The unresolved placeholder names, sorted.
+        placeholders: Vec<String>,
+    },
+
+    /// More filter rules apply to one rule than
+    /// [`MAX_FILTERS_PER_RULE`](crate::MAX_FILTERS_PER_RULE) allows.
+    #[error(
+        "rule '{rule}' has more than {limit} filters: filter '{filter}' is one too many",
+        limit = crate::MAX_FILTERS_PER_RULE
+    )]
+    TooManyFilters {
+        /// Id of the rule, or its title when it has none.
+        rule: String,
+        /// Id of the first filter over the limit, or its title when it has
+        /// none.
+        filter: String,
+    },
+}
+
+/// Format placeholder names as they appear in a rule: `%a%, %b%` for `a` and
+/// `b`.
+pub fn format_placeholders<S: AsRef<str>>(names: &[S]) -> String {
+    names
+        .iter()
+        .map(|name| format!("%{}%", name.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl From<rsigma_ir::CacheError> for EvalError {

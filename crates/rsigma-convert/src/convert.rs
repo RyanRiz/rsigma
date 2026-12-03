@@ -6,6 +6,7 @@ use rsigma_parser::{CorrelationRule, SigmaCollection};
 use crate::backend::Backend;
 use crate::error::{ConvertError, Result};
 use crate::output::{ConversionOutput, ConversionResult};
+use crate::state::ConversionScope;
 
 /// Convert a collection of Sigma rules using the given backend and pipelines.
 ///
@@ -19,6 +20,12 @@ use crate::output::{ConversionOutput, ConversionResult};
 /// This mapping is injected into the correlation pipeline state under
 /// `_rule_tables` so that temporal correlations can generate multi-table
 /// `UNION ALL` queries when referenced rules target different tables.
+///
+/// Every emitted detection rule is converted through
+/// [`Backend::convert_rule_in_scope`] with one [`ConversionScope`] for the
+/// whole collection, so the named objects its queries create, such as
+/// PostgreSQL views and helper functions, stay apart from those of the
+/// collection's other rules.
 pub fn convert_collection(
     backend: &dyn Backend,
     collection: &SigmaCollection,
@@ -33,6 +40,7 @@ pub fn convert_collection(
     let mut rule_table_map: HashMap<String, String> = HashMap::new();
     let mut rule_schema_map: HashMap<String, String> = HashMap::new();
     let mut rule_query_map: HashMap<String, String> = HashMap::new();
+    let mut scope = ConversionScope::new();
 
     for mut rule in rsigma_eval::apply_filters(collection) {
         let emit_standalone = !backend.supports_correlation()
@@ -81,17 +89,48 @@ pub fn convert_collection(
             rule_schema_map.insert(rule.title.clone(), schema.to_string());
         }
 
-        match backend.convert_rule(&rule, output_format, &pipeline_state) {
+        if let Ok(ir) = crate::condition_ir::lower_rule_for_conversion(&rule)
+            && let Some(error) =
+                crate::placeholders::unresolved_placeholder_error(&ir, &collection.filters)
+        {
+            output.errors.push((rule.title.clone(), error));
+            continue;
+        }
+
+        // Only a rule whose queries are emitted creates objects in the target.
+        let converted = if emit_standalone {
+            backend.convert_rule_in_scope(&rule, output_format, &pipeline_state, &mut scope)
+        } else {
+            backend.convert_rule(&rule, output_format, &pipeline_state)
+        };
+        let source = if backend.supports_correlation() && !collection.correlations.is_empty() {
+            backend.correlation_source_query(&rule, output_format, &pipeline_state)
+        } else {
+            Ok(None)
+        };
+        let source = match (source, &converted) {
+            (Ok(Some(q)), _) => Some(q),
+            (Ok(None), Ok(queries)) => queries.first().cloned(),
+            (Ok(None), Err(_)) => None,
+            (Err(e), Ok(_)) => {
+                output.errors.push((rule.title.clone(), e));
+                None
+            }
+            // The rule's own error is reported below.
+            (Err(_), Err(_)) => None,
+        };
+        if let Some(q) = &source {
+            if let Some(id) = &rule.id {
+                rule_query_map.insert(id.clone(), q.clone());
+            }
+            if let Some(name) = &rule.name {
+                rule_query_map.insert(name.clone(), q.clone());
+            }
+            rule_query_map.insert(rule.title.clone(), q.clone());
+        }
+
+        match converted {
             Ok(queries) => {
-                if let Some(q) = queries.first() {
-                    if let Some(id) = &rule.id {
-                        rule_query_map.insert(id.clone(), q.clone());
-                    }
-                    if let Some(name) = &rule.name {
-                        rule_query_map.insert(name.clone(), q.clone());
-                    }
-                    rule_query_map.insert(rule.title.clone(), q.clone());
-                }
                 if emit_standalone {
                     output.queries.push(ConversionResult {
                         rule_title: rule.title.clone(),
@@ -254,6 +293,11 @@ filter:
 
     fn test_queries(yaml: &str, pipelines: &[rsigma_eval::Pipeline]) -> Vec<String> {
         let collection = parse_sigma_yaml(yaml).unwrap();
+        assert!(
+            collection.diagnostics.is_empty(),
+            "{:?}",
+            collection.diagnostics
+        );
         let output = convert_collection(
             &TextQueryTestBackend::new(),
             &collection,
@@ -337,9 +381,10 @@ correlation:
         let yaml = FILTERED
             .replace("    rules: [whoami]", "    rules: any")
             .replace(
-                "title: Exclude admins\n",
-                "title: Exclude admins\nlogsource:\n    product: linux\n",
+                "title: Exclude admins\nlogsource:\n    category: process_creation\n    product: windows\n",
+                "title: Exclude admins\nlogsource:\n    category: process_creation\n    product: linux\n",
             );
+        assert!(yaml.contains("product: linux"));
         assert_eq!(
             test_queries(&yaml, &[]),
             [
@@ -436,6 +481,45 @@ correlation:
             .map(|result| result.rule_title.as_str())
             .collect();
         assert_eq!(titles, ["Base", "Count"]);
+    }
+
+    #[test]
+    fn postgres_correlation_embeds_every_column_of_the_rule_in_any_format() {
+        let yaml = r#"
+title: Base
+name: base
+logsource:
+    category: test
+detection:
+    selection:
+        EventID: 1
+    condition: selection
+fields:
+    - EventID
+---
+title: Count
+correlation:
+    type: value_count
+    rules: [base]
+    group-by: [User]
+    timespan: 1m
+    condition:
+        gte: 2
+        field: Host
+"#;
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        for format in ["default", "view", "timescaledb", "continuous_aggregate"] {
+            let output =
+                convert_collection(&PostgresBackend::new(), &collection, &[], format).unwrap();
+            assert!(output.errors.is_empty(), "{format}: {:?}", output.errors);
+            let query = &output.queries[0].queries[0];
+            assert!(
+                query.starts_with(
+                    "WITH combined_events AS (SELECT * FROM security_events WHERE \"EventID\" = 1) "
+                ),
+                "{format}: {query}"
+            );
+        }
     }
 
     #[test]

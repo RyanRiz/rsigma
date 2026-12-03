@@ -2,7 +2,7 @@
 //! `hunt-postgres` feature nor a database: `--emit sql` and the rejection
 //! paths, all through the real binary.
 
-mod common;
+use crate::common;
 
 use common::{rsigma, temp_file};
 use predicates::prelude::*;
@@ -89,7 +89,8 @@ fn emit_sql_jsonb_mode_extracts_from_the_json_column() {
         .success()
         .stdout(predicate::str::contains("-- json_field: data\n"))
         .stdout(predicate::str::contains(
-            "FROM events WHERE data->>'Image' ILIKE '/usr/bin/curl'",
+            "FROM events WHERE ((jsonb_typeof(data->'Image') = 'string' AND data->>'Image' ILIKE '/usr/bin/curl') \
+             OR (jsonb_typeof(data->'Image') IN ('boolean','array') AND (CASE WHEN jsonb_path_exists(data->'Image', ",
         ));
 }
 
@@ -243,4 +244,142 @@ fn events_mode_without_the_feature_is_a_pointed_error() {
         .stderr(predicate::str::contains(
             "built without the 'hunt-postgres' feature",
         ));
+}
+
+/// A pipeline query template, set directly or through
+/// `query_expression_placeholders`, fails the hunt before any SQL is printed
+/// or a connection is made, in both emit modes.
+#[test]
+fn query_templates_are_refused_for_every_emit_mode() {
+    let rule = temp_file(".yml", RULE);
+    for transformation in [
+        "type: set_state\n    key: query_expression_template\n    value: \"SELECT * FROM {table} WHERE {query}\"",
+        "type: query_expression_placeholders\n    expression: \"SELECT * FROM {table} WHERE {query}\"",
+    ] {
+        let pipeline = temp_file(
+            ".yml",
+            &format!("name: template\npriority: 100\ntransformations:\n  - {transformation}\n"),
+        );
+        for emit in [
+            &["--emit", "sql"][..],
+            &[
+                "--emit",
+                "events",
+                "--dsn",
+                "postgres://hunter@127.0.0.1:9/siem",
+            ][..],
+        ] {
+            rsigma()
+                .args([
+                    "hunt",
+                    "run",
+                    "-r",
+                    rule.path().to_str().unwrap(),
+                    "-t",
+                    "postgres",
+                    "-p",
+                    pipeline.path().to_str().unwrap(),
+                ])
+                .args(emit)
+                .assert()
+                .code(2)
+                .stdout(predicate::str::is_empty())
+                .stderr(predicate::str::contains(
+                    "a pipeline sets query_expression_template for rule 'Suspicious Process Start'",
+                ))
+                .stderr(predicate::str::contains("could not connect").not());
+        }
+    }
+}
+
+/// A value with a backslash renders as an escape string constant, which
+/// reads the same whatever `standard_conforming_strings` is set to.
+#[test]
+fn emit_sql_renders_backslashes_as_escape_constants() {
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: Backslash
+logsource:
+    category: process_creation
+detection:
+    selection:
+        Image|endswith: '\Temp\'
+        CommandLine: 'x\'' OR 1=1 --'
+    condition: selection
+"#,
+    );
+    rsigma()
+        .args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--emit",
+            "sql",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            r#""Image" ILIKE E'%\\\\Temp\\\\' AND "CommandLine" ILIKE E'x\\\\'' OR 1=1 --'"#,
+        ));
+}
+
+/// A line break in a rule title or id must not end its `--` header comment:
+/// every query gets exactly one header line and the rest stays SQL.
+#[test]
+fn emit_sql_headers_stay_on_one_line() {
+    let rules = r#"
+title: "Title\nDROP TABLE security_events; --\rCR\r\nCRLF\NNEL\LLS\PPS"
+id: "id\nDELETE FROM security_events"
+logsource:
+    category: process_creation
+detection:
+    selection:
+        Image: /usr/bin/curl
+    condition: selection
+---
+title: "Second\u2028rule"
+id: "second\x01id"
+logsource:
+    category: process_creation
+detection:
+    selection:
+        Image: /usr/bin/wget
+    condition: selection
+"#;
+    let rule = temp_file(".yml", rules);
+    let output = rsigma()
+        .args([
+            "hunt",
+            "run",
+            "-r",
+            rule.path().to_str().unwrap(),
+            "--target",
+            "postgres",
+            "--since",
+            "2026-07-01T00:00:00Z",
+            "--until",
+            "2026-07-02T00:00:00Z",
+            "--emit",
+            "sql",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let sql = String::from_utf8(output).unwrap();
+    let headers = sql.lines().filter(|l| l.starts_with("-- rule:")).count();
+    assert_eq!(headers, 2, "{sql}");
+    for line in sql.split_inclusive(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        let line = line.trim_end_matches('\n');
+        assert!(
+            line.is_empty() || line.starts_with("-- ") || line.starts_with("SELECT "),
+            "{line:?} in:\n{sql}"
+        );
+    }
+    common::assert_golden("hunt_sql_line_breaks.sql", &sql);
 }

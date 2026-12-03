@@ -67,6 +67,8 @@ rsigma engine eval -r rules/ -p crates/rsigma-eval/pipelines/udm_events.yml -e @
 
 The argument is first checked against [builtin pipelines](#builtin-pipelines). If no match, it is treated as a file path. Multiple pipelines are sorted by `priority` and applied in sequence.
 
+A pipeline file must be a regular file (a symlink to one is fine) of at most 1 MiB. A FIFO, a device such as `/dev/zero`, or a directory fails with `not a regular file`, and a larger file with `pipeline file larger than 1 MiB`, without being read. {{ added "unreleased" }}
+
 Shipped path-only YAML under [`crates/rsigma-eval/pipelines/`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-eval/pipelines) includes [`gcp_audit.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/gcp_audit.yml), [`cim_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/cim_events.yml), [`ocsf_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/ocsf_events.yml), and [`falcon_windows.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/falcon_windows.yml). Pass the file path; those names are not in `builtin_names()`. See [Canonicalizing Pipelines](../reference/canonicalizing-pipelines.md) and [Builtin Pipelines](../reference/builtin-pipelines.md). {{ added "0.27.0" }} The same directory also ships [`udm_events.yml`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/pipelines/udm_events.yml) (Google SecOps UDM nested JSON for eval). {{ added "0.28.0" }}
 
 ## Builtin pipelines
@@ -100,7 +102,7 @@ Pipelines compose 26 transformation types. The most common ones in practice are:
 | `field_name_prefix_mapping` | Rename fields by prefix. |
 | `field_name_prefix`/`field_name_suffix` | Add a static prefix or suffix to every field name. |
 | `field_name_transform` | Case conversion (`lower`, `upper`, `snake_case`, `title`). |
-| `add_condition` | Inject extra detection conditions (e.g. `EventID: 1` or `EventID: [12, 13, 14]` for OR-linked values); `field_refs` injects field-to-field comparisons (`evt.pid: thread.pid`) instead of literals. `name` names the added detection (it must not collide with an existing one) and `template: true` substitutes `$category`, `$product`, and `$service` in string values. {{ added "0.24.0" }} |
+| `add_condition` | Inject extra detection conditions (e.g. `EventID: 1` or `EventID: [12, 13, 14]` for OR-linked values). Keys take modifiers like rule detection keys, so `IpAddress\|cidr: 10.0.0.0/8` matches the network and an unknown modifier fails when the pipeline loads; `field_refs` injects field-to-field comparisons (`evt.pid: thread.pid`) instead of literals. `name` names the added detection (it must not collide with an existing one) and `template: true` substitutes `$category`, `$product`, and `$service` in string values. {{ added "0.24.0" }} The added condition becomes one more operand of the rule's top-level `and`, first with `prepend: true` and last otherwise, so many `add_condition` steps do not nest the rule condition. {{ added "unreleased" }} |
 | `drop_detection_item` | Remove matching detection items. |
 | `change_logsource` | Modify `category`, `product`, `service`. |
 | `replace_string` | Regex string replacement in values. `skip_special: true` leaves wildcards untouched and `interpret_special: true` parses wildcards in the replaced text. {{ added "0.24.0" }} |
@@ -108,9 +110,11 @@ Pipelines compose 26 transformation types. The most common ones in practice are:
 | `set_value` | Replace detection item values. `force_type: str` or `force_type: num` converts the value first. {{ added "0.24.0" }} |
 | `set_state` | Store backend-relevant key/value pairs (`table`, `schema`, `index`) using `key` and `val` (`value` remains an alias). {{ added "0.24.0" }} |
 | `set_custom_attribute` | Set per-rule attributes that engines and backends read (`rsigma.*`, `postgres.*`). |
-| `value_placeholders` | Expand Sigma `%name%` placeholders in `|expand` detection values (used with pipeline `vars:` and dynamic sources). |
+| `value_placeholders` | Expand Sigma `%name%` placeholders in `\|expand` detection values (used with pipeline `vars:` and dynamic sources). |
 | `query_expression_placeholders` | Backend query template envelope (used by `rsigma-convert`). Its `mapping`, `include`, and `exclude` parameters are rejected because no backend renders placeholders as query expressions. {{ added "0.24.0" }} |
 | `nest` | Apply a group of transformations conditionally. |
+
+`replace_string`, `map_string`, and `case` rewrite string values only: like pySigma, they leave `re`, `cidr`, and `fieldref` values unchanged, since those are a regular expression, a network, and a field name rather than text.
 
 The full list with every field is in the [`rsigma-eval` README](https://github.com/timescale/rsigma/blob/main/crates/rsigma-eval/README.md#transformations-26-types). All transformations support the same three-tier condition system below.
 
@@ -202,6 +206,10 @@ Conditions follow pySigma's semantics: {{ added "0.24.0" }}
 
 Field-name transformations also rewrite `|fieldref` targets and the rule's `fields` list. Placeholder transformations only process values carrying the `|expand` modifier. `value_placeholders` expands the Cartesian product when a value contains several multi-value variables and fails if any variable is unresolved; set `allow_unresolved: true` on that transformation only when rsigma's runtime event-field substitution should handle the remainder. `wildcard_placeholders` replaces every handled placeholder with `*`, regardless of whether the variable is defined. Both placeholder transformations accept mutually exclusive `include` and `exclude` lists that select placeholder names to process. A placeholder that a filter leaves out stays a placeholder for a later transformation or, in `engine eval` and `engine daemon`, for runtime event-field substitution. Values without `|expand` are never expanded. As in the `expand` modifier, a backslash escapes `%`, so `\%name%` is literal text and `\\%name%` is a backslash followed by a placeholder. {{ added "0.24.0" }}
 
+A placeholder left for runtime substitution takes its value from the event when it matches, and an event that lacks the field, or holds `null` or an object in it, does not match the item; see [Placeholders and `expand`](../reference/modifiers.md#placeholders-and-expand). A match whose placeholders hold more values than the rule's [step budget](../reference/modifiers.md#runtime-placeholder-budget) lets it read is undecided and reported: a rule left undecided fires with `"evaluation": "undecided_budget"`, and a filter left undecided does not suppress the detection. {{ added "unreleased" }} `engine eval` and `engine daemon` warn about such rules when they load them, `--runtime-placeholders reject` refuses them, and `rule lint -p` reports the items the pipelines leave unresolved. {{ added "unreleased" }}
+
+Pipelines apply to filter rules too: a filter is merged into each rule it targets before the pipelines run, so field mappings and placeholder transformations reach the filter's fields in `engine eval`, `engine daemon`, and `backend convert` alike. {{ added "unreleased" }}
+
 ### Differences from pySigma
 
 rsigma accepts a few things pySigma rejects, and rejects a few things it cannot honor: {{ added "0.24.0" }}
@@ -210,11 +218,45 @@ rsigma accepts a few things pySigma rejects, and rejects a few things it cannot 
 - An invalid `*_cond_op` value is an error instead of being treated as `and`.
 - A `type: include` transformation item is accepted as an alternative to the bare `include:` directive.
 - `cond` on `match_string` and `is_null` defaults to `any`, and `is_null` also accepts `negate`.
-- Placeholder expansion and one-to-many field mappings stop with an error past 4096 values or branches, because rsigma evaluates the expanded rule against every event.
+- Placeholder expansion and one-to-many field mappings stop with an error past 4096 values or branches, because rsigma evaluates the expanded rule against every event. Across one rule, placeholder expansion stops past 65,536 values and one field-name transformation past 16,384 branches. {{ added "unreleased" }}
 - A `nest` transformation shares the pipeline state of its parent pipeline. Like pySigma, it applies each inner item under that item's own conditions and ignores detection-item and field-name conditions on the `nest` item itself.
 - `processing_state` ordered comparisons (`gt`, `gte`, `lt`, `lte`) between values of different types are false instead of an error, and booleans never equal numbers.
 - `regex` is a no-op because rsigma already matches strings case-insensitively, so `method: plain` (case-sensitive matching) is rejected. `field_name_transform` rejects `apply_keyword: true`, since keyword detections have no field name to transform.
 - `\\%name%` in an `|expand` value is a backslash followed by a placeholder, following the Sigma escaping rules; pySigma treats the percent as escaped.
+- Value transformations see a value before its modifiers apply, unless the pipeline sets `apply_modifiers: first`. See [When modifiers apply](#when-modifiers-apply). {{ added "unreleased" }}
+
+## When modifiers apply
+
+rsigma keeps a value's modifiers on its detection item and applies them when it compiles or converts the rule, so a value transformation sees the raw value. pySigma applies them when it parses the rule, so its transformations see the modified value: `*foo*` for `contains: foo`, and `Zm9v` for `base64: foo`. The same rule and pipeline can then match different events: {{ added "unreleased" }}
+
+| Rule | Transformation | rsigma | pySigma |
+|------|----------------|--------|---------|
+| `F\|contains: foo` | `replace_string` with `regex: '^f'` and `replacement: b` | `F` contains `boo` | `F` contains `foo`, since `^f` does not match `*foo*` |
+| `F\|contains: foo` | `set_value` with `value: bar` | `F` contains `bar` | `F` equals `bar` |
+| `F\|base64: foo` | `replace_string` with `regex: Zm` and `replacement: XX` | `F` equals `Zm9v` | `F` equals `XX9v` |
+
+A pipeline that sets `apply_modifiers: first` behaves like pySigma. Before its transformations run, `contains`, `startswith`, and `endswith` become `*` wildcards in the values, and `base64`, `base64offset`, `wide`, `utf16`, `utf16be`, and `windash` encode them. The item keeps `all`, `cased`, and `neq`. The default, `apply_modifiers: last`, leaves the modifiers on the item.
+
+```yaml
+name: Exact image paths
+apply_modifiers: first
+transformations:
+  - type: set_value
+    value: 'C:\Windows\System32\cmd.exe'
+    field_name_conditions:
+      - type: include_fields
+        fields: [Image]
+```
+
+With this pipeline, `Image|endswith: '\cmd.exe'` becomes an exact match on the full path, as it does in pySigma. Without `apply_modifiers: first`, it would match any image path ending in `C:\Windows\System32\cmd.exe`.
+
+The rewrite has these limits:
+
+- It covers every rule the pipeline is applied to, whatever the conditions on its transformations. It can't be undone, so pipelines that run later also see the modified values.
+- Items with any other modifier, such as `re`, `cidr`, `fieldref`, `expand`, `exists`, or a numeric comparison, keep their modifiers and raw values. So do values without a field name: they match anywhere in the event, so `*foo` there is a different match from `endswith: foo`.
+- `base64offset` and `windash` produce several variants of each value, and each variant becomes a separate value that transformations see on its own. pySigma keeps the variants together, and its string transformations skip them. With `all`, each original value becomes its own item, ANDed with the others, because the variants of one value are alternatives. An item that also has `neq` keeps its modifiers, since `neq` negates the whole item and the split would change its meaning.
+- Without transformations that change values, the rewritten rule matches the same events as the original. Converted queries can look different, because backends render a rewritten value as they would a value written with wildcards: LynxDB renders `*foo*` as the anchored regex `^.*foo.*$`, and `contains: foo` as the regex `foo`.
+- pySigma rejects the `apply_modifiers` key, so a pipeline that sets it no longer loads in pySigma.
 
 ## Chaining pipelines
 
@@ -293,6 +335,8 @@ Transformations can write per-rule attributes that the engine and backends read.
 | `rsigma.timestamp_field` | `engine daemon`, `engine eval` | Prepend a field name to the timestamp extraction priority list. |
 | `rsigma.suppress` | correlation engine | Per-rule suppression window override. |
 | `rsigma.action` | correlation engine | `alert` or `reset` after a correlation fires. |
+| `rsigma.window` | correlation engine, backends | `sliding`, `tumbling`, or `session` window for one correlation. {{ added "unreleased" }} |
+| `rsigma.gap` | correlation engine, backends | Session gap for one correlation, set alongside `rsigma.window: session`. {{ added "unreleased" }} |
 | `rsigma.include_event` | detection engine | Embed the full event JSON in detection output for this rule. |
 | `rsigma.correlation_event_mode` | correlation engine | `none`, `full`, `refs` for one rule. |
 | `rsigma.max_correlation_events` | correlation engine | Per-window event cap for one rule. |
@@ -494,8 +538,8 @@ The daemon's hot-reload mechanism extends to dynamic sources. The triggers:
 | `POST /api/v1/reload` | Same as a full reload. |
 | `POST /api/v1/sources/resolve` | Re-resolves every dynamic source. The body is ignored. Rules reload only when a referenced value changes. |
 | `POST /api/v1/sources/resolve/{source_id}` | Re-resolves that source. |
-| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates one source's cache so the next read fetches fresh. |
-| NATS message on `rsigma.control.resolve` | Same as `POST /api/v1/sources/resolve`. |
+| `DELETE /api/v1/sources/cache/{source_id}` | Invalidates one source's cache and re-resolves it. A rebuild in between keeps the value the running rules use. {{ added "unreleased" }} |
+| NATS message on `rsigma.control.resolve` | Same as `POST /api/v1/sources/resolve`. The daemon subscribes on the server of a `nats://` input, with its `--nats-*` settings. {{ added "unreleased" }} |
 
 ### Security model
 
@@ -510,6 +554,9 @@ Dynamic pipelines can run external commands and reach out over HTTP, so the daem
 | HTTP fetch timeout | 30s | Per source via `timeout`. |
 | Refresh interval minimum | 1s (clamped silently with a warning) | Cannot be lowered. |
 | NATS message size cap | 10 MB | Cannot be raised. |
+| CSV payload shape | 100,000 rows, 256 columns, 256-byte column names | Cannot be raised. {{ added "unreleased" }} |
+| YAML values after alias expansion | 1,000,000 | Cannot be raised. {{ added "unreleased" }} |
+| Parsed CSV or YAML text | 4 times the payload size cap | Through `max_body_size` or `max_stdout`. {{ added "unreleased" }} |
 | Remote `include` directives | Disabled by default | `--allow-remote-include` on the daemon. |
 
 See [Security Hardening reference](../reference/security.md) for the full picture.

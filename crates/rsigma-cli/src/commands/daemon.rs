@@ -20,7 +20,7 @@ use rsigma_runtime::{PipelineRef, RulesetBinding};
 #[derive(Args, Debug)]
 pub(crate) struct DaemonArgs {
     /// Path to a YAML config file. Overrides config-file discovery
-    /// (./rsigma.yaml, ~/.config/rsigma/config.yaml, /etc/rsigma/config.yaml).
+    /// (./rsigma.yaml, ~/.config/rsigma/config.yaml, the system config).
     /// CLI flags still take precedence over config-file values.
     #[arg(long = "config", value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -29,6 +29,12 @@ pub(crate) struct DaemonArgs {
     /// starting the daemon. CLI flags override these values at runtime.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+
+    /// Start even when config discovery skipped the system or user config
+    /// file because another account could have written it. Without this
+    /// flag the daemon refuses to run without the operator's own settings.
+    #[arg(long = "allow-skipped-config")]
+    pub allow_skipped_config: bool,
 
     /// Path to a Sigma rule file or directory of rules.
     /// Required unless supplied via `daemon.rules` in the config file.
@@ -85,6 +91,38 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "api-token-env", value_name = "ENV_VAR")]
     pub api_token_env: Option<String>,
 
+    /// Accept this `Host` header value (a host name or `host:port`) on a TCP
+    /// API listener, in addition to `localhost`, `127.0.0.1`, `::1`, and a
+    /// specific bind IP. Repeatable. `*` accepts every host and needs every
+    /// route except `/healthz` and `/readyz` to require a token or client
+    /// certificate. Without it, such a non-loopback listener accepts every
+    /// host; one with `anonymous_permissions` accepts only the hosts above.
+    /// Requests whose `Origin` names another site are refused either way.
+    /// Config key: `daemon.api.allowed_hosts`.
+    #[arg(long = "api-allowed-host", value_name = "HOST")]
+    pub api_allowed_hosts: Vec<String>,
+
+    /// Open connections the API serves at once. Further clients wait until a
+    /// connection closes. Config key: `daemon.api.max_connections`.
+    #[arg(
+        long = "api-max-connections",
+        value_name = "N",
+        default_value_t = config::defaults::API_MAX_CONNECTIONS,
+        value_parser = at_least_one()
+    )]
+    pub api_max_connections: usize,
+
+    /// How long the API waits for a client's first bytes, each request head
+    /// (including the next request on an idle keep-alive connection), and
+    /// each chunk of a request body before closing the connection (e.g.
+    /// `30s`). Config key: `daemon.api.read_timeout`.
+    #[arg(
+        long = "api-read-timeout",
+        value_name = "DURATION",
+        default_value = config::defaults::API_READ_TIMEOUT
+    )]
+    pub api_read_timeout: String,
+
     /// Suppression window for correlation alerts (e.g. 5m, 1h, 30s)
     #[arg(long = "suppress")]
     pub suppress: Option<String>,
@@ -112,15 +150,31 @@ pub(crate) struct DaemonArgs {
 
     /// Hard cap on correlation state entries across all correlations and
     /// group keys. When reached, the stalest entries are evicted down to
-    /// 90% capacity and a warning is logged.
+    /// 90% capacity and a warning is logged. Absence groups with a pending
+    /// deadline do not count; `--max-absence-entries` bounds them.
     #[arg(long = "max-state-entries", default_value_t = config::defaults::MAX_STATE_ENTRIES)]
     pub max_state_entries: usize,
 
+    /// Hard cap on absence groups with a pending obligation or an armed
+    /// deadman. A hit that would make a group pending at the cap is refused
+    /// and counted. Must not exceed `--max-state-entries`; left at its
+    /// default, it follows a lower `--max-state-entries`.
+    #[arg(long = "max-absence-entries", default_value_t = config::defaults::MAX_ABSENCE_ENTRIES)]
+    pub max_absence_entries: usize,
+
     /// Cap on retained entries within a single correlation group's window
     /// state. Bounds within-window growth of chatty groups; oldest entries
-    /// are dropped (session windows keep their span anchor). Unset = unbounded.
+    /// are dropped (session windows keep their span anchor). Unset = 10000,
+    /// raised for count conditions with a larger threshold.
     #[arg(long = "max-group-entries")]
     pub max_group_entries: Option<usize>,
+
+    /// How far an event timestamp may be ahead of the wall clock (e.g. 5m,
+    /// 1h). Events further ahead are skipped for correlation and counted in
+    /// rsigma_correlation_future_events_skipped_total; a smaller lead is
+    /// clamped to the wall clock.
+    #[arg(long = "max-future-skew", default_value = config::defaults::MAX_FUTURE_SKEW)]
+    pub max_future_skew: String,
 
     /// Enable logical multi-tenancy. Startup-only; requires bearer-token auth
     /// and a tenant binding on every input source.
@@ -178,6 +232,14 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "buffer-size", default_value_t = config::defaults::BUFFER_SIZE,
           value_parser = at_least_one())]
     pub buffer_size: usize,
+
+    /// Most log records one OTLP request (`POST /v1/logs` or gRPC) may carry.
+    /// A request with more is refused before it is decoded, with HTTP 413 or
+    /// gRPC `RESOURCE_EXHAUSTED`.
+    #[cfg(feature = "daemon-otlp")]
+    #[arg(long = "otlp-max-records", default_value_t = config::defaults::OTLP_MAX_RECORDS,
+          value_parser = at_least_one())]
+    pub otlp_max_records: usize,
 
     /// Maximum events to process per engine lock acquisition.
     /// Enables parallel detection and amortizes mutex overhead under load.
@@ -256,46 +318,9 @@ pub(crate) struct DaemonArgs {
     #[arg(long = "syslog-strip-bom", default_value_t = true, action = clap::ArgAction::Set)]
     pub syslog_strip_bom: bool,
 
-    /// NATS credentials file (.creds) for JWT + NKey authentication.
-    /// Also reads from NATS_CREDS environment variable.
     #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-creds", env = "NATS_CREDS")]
-    pub nats_creds: Option<PathBuf>,
-
-    /// NATS authentication token. Also reads from NATS_TOKEN.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-token", env = "NATS_TOKEN", conflicts_with = "nats_creds")]
-    pub nats_token: Option<String>,
-
-    /// NATS username (requires --nats-password). Also reads from NATS_USER.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-user", env = "NATS_USER", requires = "nats_password", conflicts_with_all = ["nats_creds", "nats_token"])]
-    pub nats_user: Option<String>,
-
-    /// NATS password (requires --nats-user). Also reads from NATS_PASSWORD.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-password", env = "NATS_PASSWORD", requires = "nats_user")]
-    pub nats_password: Option<String>,
-
-    /// NATS NKey seed for authentication. Also reads from NATS_NKEY.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-nkey", env = "NATS_NKEY", conflicts_with_all = ["nats_creds", "nats_token", "nats_user"])]
-    pub nats_nkey: Option<String>,
-
-    /// TLS client certificate for mutual TLS with NATS.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-tls-cert", requires = "nats_tls_key")]
-    pub nats_tls_cert: Option<PathBuf>,
-
-    /// TLS client private key for mutual TLS with NATS.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-tls-key", requires = "nats_tls_cert")]
-    pub nats_tls_key: Option<PathBuf>,
-
-    /// Require TLS for NATS connections.
-    #[cfg(feature = "daemon-nats")]
-    #[arg(long = "nats-require-tls")]
-    pub nats_require_tls: bool,
+    #[command(flatten)]
+    pub nats: NatsConnectArgs,
 
     /// Replay from a specific JetStream sequence number.
     #[cfg(feature = "daemon-nats")]
@@ -350,6 +375,25 @@ pub(crate) struct DaemonArgs {
     /// a load in which every rule fails is refused.
     #[arg(long = "strict-rules")]
     pub strict_rules: bool,
+
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time, which an event without those fields never
+    /// matches: `allow` loads them silently, `warn` (the default) logs one
+    /// warning per rule on every load, and `reject` refuses the load as for a
+    /// compile error (at startup the daemon exits; on reload the current
+    /// rules stay active).
+    #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = ["allow", "warn", "reject"], default_value = config::defaults::RUNTIME_PLACEHOLDERS)]
+    pub runtime_placeholders: String,
+
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons. A comparison that runs out is undecided: a
+    /// rule left undecided fires with `evaluation: undecided_budget`
+    /// (counted in `rsigma_eval_undecided_total`), and a filter left
+    /// undecided does not suppress the detection; each evaluation that ran
+    /// out counts in `rsigma_runtime_placeholder_budget_exceeded_total` and
+    /// is logged, naming the rule, on the 1st, 2nd, 4th, 8th, and so on.
+    #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
+    pub runtime_placeholder_budget: u64,
 
     /// HTTP egress policy applied to dynamic-source and enrichment HTTP clients.
     ///
@@ -697,6 +741,18 @@ pub(crate) struct DaemonArgs {
     )]
     pub tls_min_version: String,
 
+    /// How long a client may take to complete the TLS handshake before the
+    /// connection is closed (e.g. `10s`). Handshakes run off the accept path,
+    /// so a stalled client never delays others. Config key:
+    /// `daemon.api.tls.handshake_timeout`.
+    #[cfg(feature = "daemon-tls")]
+    #[arg(
+        long = "tls-handshake-timeout",
+        value_name = "DURATION",
+        default_value = config::defaults::TLS_HANDSHAKE_TIMEOUT
+    )]
+    pub tls_handshake_timeout: String,
+
     /// Allow the daemon to bind a non-loopback `--api-addr` without TLS.
     ///
     /// By default the daemon refuses to start on a public address
@@ -719,18 +775,63 @@ pub(crate) struct DaemonArgs {
     pub allow_unauthenticated: bool,
 }
 
-/// Helper struct grouping NATS connection / auth flags so `cmd_daemon` does
-/// not balloon back to 30+ positional parameters once we destructure the args.
+/// NATS authentication and TLS flags, shared by every command that opens a
+/// NATS connection: the daemon's input, sinks, dynamic sources, and control
+/// subject, and the dynamic sources `pipeline resolve` and
+/// `rule validate --resolve-sources` resolve.
 #[cfg(feature = "daemon-nats")]
-pub(crate) struct NatsAuthArgs {
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct NatsConnectArgs {
+    /// NATS credentials file (.creds) for JWT + NKey authentication.
+    /// Also reads from NATS_CREDS environment variable.
+    #[arg(long = "nats-creds", env = "NATS_CREDS")]
     pub nats_creds: Option<PathBuf>,
+
+    /// NATS authentication token. Also reads from NATS_TOKEN.
+    #[arg(long = "nats-token", env = "NATS_TOKEN", conflicts_with = "nats_creds")]
     pub nats_token: Option<String>,
+
+    /// NATS username (requires --nats-password). Also reads from NATS_USER.
+    #[arg(long = "nats-user", env = "NATS_USER", requires = "nats_password", conflicts_with_all = ["nats_creds", "nats_token"])]
     pub nats_user: Option<String>,
+
+    /// NATS password (requires --nats-user). Also reads from NATS_PASSWORD.
+    #[arg(long = "nats-password", env = "NATS_PASSWORD", requires = "nats_user")]
     pub nats_password: Option<String>,
+
+    /// NATS NKey seed for authentication. Also reads from NATS_NKEY.
+    #[arg(long = "nats-nkey", env = "NATS_NKEY", conflicts_with_all = ["nats_creds", "nats_token", "nats_user"])]
     pub nats_nkey: Option<String>,
+
+    /// TLS client certificate for mutual TLS with NATS. Also requires TLS.
+    #[arg(long = "nats-tls-cert", requires = "nats_tls_key")]
     pub nats_tls_cert: Option<PathBuf>,
+
+    /// TLS client private key for mutual TLS with NATS.
+    #[arg(long = "nats-tls-key", requires = "nats_tls_cert")]
     pub nats_tls_key: Option<PathBuf>,
+
+    /// Require TLS for NATS connections.
+    #[arg(long = "nats-require-tls")]
     pub nats_require_tls: bool,
+}
+
+#[cfg(feature = "daemon-nats")]
+impl NatsConnectArgs {
+    /// The connection settings these flags describe, without a URL.
+    pub(crate) fn connect_config(self) -> rsigma_runtime::NatsConnectConfig {
+        rsigma_runtime::NatsConnectConfig {
+            credentials_file: self.nats_creds,
+            token: self.nats_token,
+            username: self.nats_user,
+            password: self.nats_password,
+            nkey: self.nats_nkey,
+            tls_client_cert: self.nats_tls_cert,
+            tls_client_key: self.nats_tls_key,
+            require_tls: self.nats_require_tls,
+            ..Default::default()
+        }
+    }
 }
 
 /// Entry point for `rsigma engine daemon` (and the deprecated `rsigma daemon`).
@@ -747,6 +848,11 @@ pub(crate) fn cmd_daemon(
         config::print_dry_run("daemon", &base);
         return;
     }
+    config::refuse_skipped_operator_config(
+        args.config.as_deref(),
+        args.allow_skipped_config,
+        "engine daemon",
+    );
     // Resolve the config-file-only tap / tail tuning keys (and the
     // `--enable-*` flags) before `base` is moved into `apply_daemon_config`.
     let tap = resolve_tap_settings(&base, args.enable_tap);
@@ -807,6 +913,7 @@ pub(crate) fn cmd_daemon(
     let DaemonArgs {
         config,
         dry_run: _,
+        allow_skipped_config: _,
         rules: rules_opt,
         rulesets: _,
         ruleset_entries,
@@ -817,6 +924,9 @@ pub(crate) fn cmd_daemon(
         pretty,
         api_addr,
         api_token_env: _,
+        api_allowed_hosts,
+        api_max_connections,
+        api_read_timeout,
         suppress,
         action,
         emit_detections,
@@ -824,7 +934,9 @@ pub(crate) fn cmd_daemon(
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        max_future_skew,
         tenancy: _cli_tenancy,
         max_tenant_state: _cli_max_tenant_state,
         timestamp_fields,
@@ -835,6 +947,8 @@ pub(crate) fn cmd_daemon(
         output,
         buffer_size,
         batch_size,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_max_records,
         worker_threads,
         detect_threads,
         detect_inflight,
@@ -849,21 +963,7 @@ pub(crate) fn cmd_daemon(
         syslog_tz,
         syslog_strip_bom,
         #[cfg(feature = "daemon-nats")]
-        nats_creds,
-        #[cfg(feature = "daemon-nats")]
-        nats_token,
-        #[cfg(feature = "daemon-nats")]
-        nats_user,
-        #[cfg(feature = "daemon-nats")]
-        nats_password,
-        #[cfg(feature = "daemon-nats")]
-        nats_nkey,
-        #[cfg(feature = "daemon-nats")]
-        nats_tls_cert,
-        #[cfg(feature = "daemon-nats")]
-        nats_tls_key,
-        #[cfg(feature = "daemon-nats")]
-        nats_require_tls,
+            nats: nats_auth,
         #[cfg(feature = "daemon-nats")]
         replay_from_sequence,
         #[cfg(feature = "daemon-nats")]
@@ -877,6 +977,8 @@ pub(crate) fn cmd_daemon(
         consumer_group,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         egress_policy,
         bloom_prefilter,
         match_detail,
@@ -918,6 +1020,8 @@ pub(crate) fn cmd_daemon(
         tls_client_ca,
         #[cfg(feature = "daemon-tls")]
         tls_min_version,
+        #[cfg(feature = "daemon-tls")]
+        tls_handshake_timeout,
         allow_plaintext,
         allow_unauthenticated,
     } = args;
@@ -940,18 +1044,6 @@ pub(crate) fn cmd_daemon(
         })
     } else {
         rules_opt.unwrap_or_default()
-    };
-
-    #[cfg(feature = "daemon-nats")]
-    let nats_auth = NatsAuthArgs {
-        nats_creds,
-        nats_token,
-        nats_user,
-        nats_password,
-        nats_nkey,
-        nats_tls_cert,
-        nats_tls_key,
-        nats_require_tls,
     };
 
     #[cfg(feature = "daemon-nats")]
@@ -994,10 +1086,16 @@ pub(crate) fn cmd_daemon(
         key_password: tls_key_password,
         client_ca: tls_client_ca,
         min_version: tls_min_version,
+        handshake_timeout: tls_handshake_timeout,
     };
 
     if let Err(e) = check_queue_sizes(buffer_size, batch_size, batch_max) {
         eprintln!("{e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    }
+    #[cfg(feature = "daemon-otlp")]
+    if otlp_max_records == 0 {
+        eprintln!("Invalid daemon.input.otlp_max_records 0: must be at least 1");
         process::exit(exit_code::CONFIG_ERROR);
     }
     let threads = daemon::server::ThreadSizing {
@@ -1032,6 +1130,11 @@ pub(crate) fn cmd_daemon(
         include_event,
         pretty,
         api_addr,
+        ApiListenerArgs {
+            allowed_hosts: api_allowed_hosts,
+            max_connections: api_max_connections,
+            read_timeout: api_read_timeout,
+        },
         suppress,
         action,
         emit_detections,
@@ -1039,7 +1142,9 @@ pub(crate) fn cmd_daemon(
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        max_future_skew,
         tenancy,
         input_tenant,
         nats_tenants,
@@ -1049,6 +1154,8 @@ pub(crate) fn cmd_daemon(
         state_save_interval,
         input,
         stdin_mode,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_max_records,
         output,
         buffer_size,
         batch_size,
@@ -1068,6 +1175,8 @@ pub(crate) fn cmd_daemon(
         consumer_group,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         egress_policy,
         bloom_prefilter,
         match_detail,
@@ -1115,7 +1224,8 @@ fn resolve_audit_settings(
     has_state_db: bool,
 ) -> daemon::audit::AuditSettings {
     use daemon::audit::{
-        AuditSettings, DEFAULT_MAX_AGE, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_ENTRIES,
+        AuditRateLimit, AuditSettings, DEFAULT_MAX_AGE, DEFAULT_MAX_BODY_BYTES,
+        DEFAULT_MAX_ENTRIES, DEFAULT_RATE_LIMIT_PER, DEFAULT_RATE_LIMIT_REQUESTS,
     };
 
     let partial = base
@@ -1145,12 +1255,29 @@ fn resolve_audit_settings(
         .and_then(|a| a.max_body_bytes)
         .unwrap_or(DEFAULT_MAX_BODY_BYTES as u64) as usize;
     let sink = partial.and_then(|a| a.sink.clone());
+    let rate_limit = partial.and_then(|a| a.rate_limit.as_ref());
+    let requests = rate_limit
+        .and_then(|r| r.requests)
+        .unwrap_or(DEFAULT_RATE_LIMIT_REQUESTS);
+    let per_str = rate_limit
+        .and_then(|r| r.per.clone())
+        .unwrap_or_else(|| DEFAULT_RATE_LIMIT_PER.to_string());
+    let per = humantime::parse_duration(&per_str).unwrap_or_else(|e| {
+        eprintln!("Invalid daemon.api.audit.rate_limit.per '{per_str}': {e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    });
+    if requests > 0 && per.is_zero() {
+        eprintln!("daemon.api.audit.rate_limit.per must be greater than zero");
+        process::exit(exit_code::CONFIG_ERROR);
+    }
+    let rate_limit = (requests > 0).then_some(AuditRateLimit { requests, per });
 
     AuditSettings {
         enabled,
         max_entries,
         max_age,
         max_body_bytes,
+        rate_limit,
         sink,
     }
 }
@@ -1345,6 +1472,22 @@ fn resolve_disposition_settings(
     let min_sample = d
         .and_then(|d| d.min_sample)
         .unwrap_or(config::defaults::DISPOSITIONS_MIN_SAMPLE);
+    let max_rules = d
+        .and_then(|d| d.max_rules)
+        .unwrap_or(config::defaults::DISPOSITIONS_MAX_RULES);
+    if max_rules == 0 {
+        eprintln!("daemon.dispositions.max_rules must be greater than zero");
+        process::exit(exit_code::CONFIG_ERROR);
+    }
+    let max_rules_total = d
+        .and_then(|d| d.max_rules_total)
+        .unwrap_or(config::defaults::DISPOSITIONS_MAX_RULES_TOTAL);
+    if max_rules_total < max_rules {
+        eprintln!(
+            "daemon.dispositions.max_rules_total ({max_rules_total}) must be at least daemon.dispositions.max_rules ({max_rules})"
+        );
+        process::exit(exit_code::CONFIG_ERROR);
+    }
 
     daemon::server::DispositionSettings {
         enabled,
@@ -1353,6 +1496,8 @@ fn resolve_disposition_settings(
             window,
             numerator,
             min_sample,
+            max_rules,
+            max_rules_total,
             ..Default::default()
         },
     }
@@ -1526,6 +1671,21 @@ fn apply_daemon_config(
         {
             args.allow_unauthenticated = v;
         }
+        if !explicit("api_allowed_hosts")
+            && let Some(v) = api.allowed_hosts
+        {
+            args.api_allowed_hosts = v;
+        }
+        if !explicit("api_max_connections")
+            && let Some(v) = api.max_connections
+        {
+            args.api_max_connections = v;
+        }
+        if !explicit("api_read_timeout")
+            && let Some(v) = api.read_timeout
+        {
+            args.api_read_timeout = v;
+        }
         #[cfg(feature = "daemon-tls")]
         if let Some(tls) = api.tls {
             if !explicit("tls_cert")
@@ -1547,6 +1707,11 @@ fn apply_daemon_config(
                 && let Some(v) = tls.min_version
             {
                 args.tls_min_version = v;
+            }
+            if !explicit("tls_handshake_timeout")
+                && let Some(v) = tls.handshake_timeout
+            {
+                args.tls_handshake_timeout = v;
             }
         }
     }
@@ -1586,6 +1751,12 @@ fn apply_daemon_config(
             && let Some(v) = input.batch_size
         {
             args.batch_size = v;
+        }
+        #[cfg(feature = "daemon-otlp")]
+        if !explicit("otlp_max_records")
+            && let Some(v) = input.otlp_max_records
+        {
+            args.otlp_max_records = v;
         }
         if !explicit("jq")
             && let Some(v) = input.jq
@@ -1683,10 +1854,20 @@ fn apply_daemon_config(
         {
             args.max_state_entries = v;
         }
+        if !explicit("max_absence_entries")
+            && let Some(v) = correlation.max_absence_entries
+        {
+            args.max_absence_entries = v;
+        }
         if !explicit("max_group_entries")
             && let Some(v) = correlation.max_group_entries
         {
             args.max_group_entries = Some(v);
+        }
+        if !explicit("max_future_skew")
+            && let Some(v) = correlation.max_future_skew
+        {
+            args.max_future_skew = v;
         }
         if !explicit("timestamp_fields")
             && let Some(v) = correlation.timestamp_fields
@@ -1777,6 +1958,20 @@ fn apply_daemon_config(
             && let Some(v) = engine.strict_rules
         {
             args.strict_rules = v;
+        }
+        if !explicit("runtime_placeholders")
+            && let Some(v) = engine.runtime_placeholders
+        {
+            args.runtime_placeholders = v;
+        }
+        if !explicit("runtime_placeholder_budget")
+            && let Some(v) = engine.runtime_placeholder_budget
+        {
+            if v == 0 {
+                eprintln!("runtime_placeholder_budget must be at least 1");
+                std::process::exit(crate::exit_code::CONFIG_ERROR);
+            }
+            args.runtime_placeholder_budget = v;
         }
         if !explicit("egress_policy")
             && let Some(v) = engine.egress_policy
@@ -1910,6 +2105,15 @@ pub(crate) struct TlsCliArgs {
     pub key_password: Option<String>,
     pub client_ca: Option<PathBuf>,
     pub min_version: String,
+    pub handshake_timeout: String,
+}
+
+/// API listener flags after the config overlay: extra allowed hosts, the
+/// connection cap, and the read timeout.
+pub(crate) struct ApiListenerArgs {
+    pub allowed_hosts: Vec<String>,
+    pub max_connections: usize,
+    pub read_timeout: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2032,7 +2236,7 @@ fn build_ruleset_bindings(
     }
 
     let classifier = if any_when {
-        let (signatures, _) = match schema_config {
+        let (signatures, routing) = match schema_config {
             Some(path) => match load_schema_config(path) {
                 Ok(value) => value,
                 Err(error) => {
@@ -2046,6 +2250,10 @@ fn build_ruleset_bindings(
             SchemaClassifier::builtin()
         } else {
             SchemaClassifier::with_user_signatures(signatures)
+        };
+        let classifier = match routing {
+            Some(routing) => classifier.with_aliases(&routing.aliases),
+            None => classifier,
         };
         Some(Arc::new(classifier))
     } else {
@@ -2066,6 +2274,7 @@ fn run_daemon(
     include_event: bool,
     pretty: bool,
     api_addr: String,
+    api_listener: ApiListenerArgs,
     suppress: Option<String>,
     action: Option<String>,
     emit_detections: bool,
@@ -2073,7 +2282,9 @@ fn run_daemon(
     correlation_event_mode: String,
     max_correlation_events: usize,
     max_state_entries: usize,
+    max_absence_entries: usize,
     max_group_entries: Option<usize>,
+    max_future_skew: String,
     tenancy: daemon::tenancy::TenancySettings,
     input_tenant: Option<rsigma_eval::TenantId>,
     nats_tenants: Vec<daemon::tenancy::NatsTenantBinding>,
@@ -2083,6 +2294,7 @@ fn run_daemon(
     state_save_interval: u64,
     input: String,
     stdin_mode: daemon::server::StdinMode,
+    #[cfg(feature = "daemon-otlp")] otlp_max_records: usize,
     output: Vec<String>,
     buffer_size: usize,
     batch_size: usize,
@@ -2094,11 +2306,13 @@ fn run_daemon(
     syslog_tz: String,
     syslog_strip_bom: bool,
     state_restore_mode: daemon::server::StateRestoreMode,
-    #[cfg(feature = "daemon-nats")] nats_auth: NatsAuthArgs,
+    #[cfg(feature = "daemon-nats")] nats_auth: NatsConnectArgs,
     #[cfg(feature = "daemon-nats")] replay_policy: rsigma_runtime::ReplayPolicy,
     #[cfg(feature = "daemon-nats")] consumer_group: Option<String>,
     allow_remote_include: bool,
     strict_rules: bool,
+    runtime_placeholders: String,
+    runtime_placeholder_budget: u64,
     egress_policy: String,
     bloom_prefilter: bool,
     match_detail: String,
@@ -2150,6 +2364,14 @@ fn run_daemon(
         }
     };
     let _ = rsigma_runtime::set_default_egress_policy(egress);
+    let runtime_placeholders: rsigma_runtime::RuntimePlaceholderPolicy =
+        match runtime_placeholders.parse() {
+            Ok(policy) => policy,
+            Err(error) => {
+                eprintln!("{error}");
+                process::exit(exit_code::CONFIG_ERROR);
+            }
+        };
 
     // Daemon installs its own JSON subscriber unconditionally so that operators
     // get consistent structured logs regardless of CLI invocation flags.
@@ -2162,8 +2384,8 @@ fn run_daemon(
         .with_writer(std::io::stderr)
         .init();
 
-    // reqwest honors these, and a proxy resolves hostnames itself, so only
-    // IP-literal URLs and redirect targets stay under the policy.
+    // Outbound clients route through these, and the proxy resolves each
+    // destination again after the local check.
     if egress_policy != "permissive" {
         let proxies: Vec<&str> = [
             "HTTPS_PROXY",
@@ -2180,7 +2402,7 @@ fn run_daemon(
             tracing::warn!(
                 proxies = %proxies.join(","),
                 egress_policy = %egress_policy,
-                "An HTTP proxy is configured: hostnames are resolved by the proxy, so the egress policy checks only IP-literal URLs and redirect targets; enforce the deny list on the proxy too"
+                "An HTTP proxy is configured: each proxied destination is checked against the egress policy as it resolves here before it is sent, but the proxy resolves it again; enforce the deny list on the proxy too"
             );
         }
     }
@@ -2201,7 +2423,9 @@ fn run_daemon(
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        &max_future_skew,
         timestamp_fields,
         &timestamp_fallback,
     );
@@ -2220,28 +2444,37 @@ fn run_daemon(
     );
     #[cfg(not(feature = "daemon-tls"))]
     let (tls_enabled, client_certs_required) = (false, false);
+    let authenticated = api_auth.is_some() || client_certs_required;
     enforce_listener_policy(
         &addr,
         ListenerSecurity {
             tls: tls_enabled,
-            authenticated: api_auth.is_some() || client_certs_required,
+            authenticated,
         },
         allow_plaintext,
         allow_unauthenticated,
     );
+    // Anonymous permissions leave routes open, so only a listener where
+    // every route but the probes needs credentials may skip Host checks.
+    let fully_authenticated = client_certs_required
+        || api_auth
+            .as_ref()
+            .is_some_and(daemon::auth::ApiAuth::requires_token_everywhere);
+    let api_listener = resolve_api_listener(
+        &addr,
+        api_listener,
+        fully_authenticated,
+        api_auth.is_some(),
+        #[cfg(feature = "daemon-tls")]
+        &tls_args.handshake_timeout,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    });
 
     #[cfg(feature = "daemon-nats")]
-    let nats_config = rsigma_runtime::NatsConnectConfig {
-        credentials_file: nats_auth.nats_creds,
-        token: nats_auth.nats_token,
-        username: nats_auth.nats_user,
-        password: nats_auth.nats_password,
-        nkey: nats_auth.nats_nkey,
-        tls_client_cert: nats_auth.nats_tls_cert,
-        tls_client_key: nats_auth.nats_tls_key,
-        require_tls: nats_auth.nats_require_tls,
-        ..Default::default()
-    };
+    let nats_config = nats_auth.connect_config();
 
     let file_pipeline_paths: Vec<PathBuf> = pipeline_paths
         .into_iter()
@@ -2249,11 +2482,14 @@ fn run_daemon(
         .collect();
 
     // Load external sources and build the daemon-wide registry.
-    let external_sources = rsigma_runtime::sources::registry::load_external_sources(&source_paths)
-        .unwrap_or_else(|e| {
-            eprintln!("Error loading external sources: {e}");
-            process::exit(exit_code::CONFIG_ERROR);
-        });
+    let external_sources = rsigma_runtime::sources::registry::load_external_sources_with(
+        &source_paths,
+        crate::follow_external_links(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("Error loading external sources: {e}");
+        process::exit(exit_code::CONFIG_ERROR);
+    });
 
     // Source declarations come exclusively from external `--source` files;
     // pipelines only reference them. The registry therefore holds only the
@@ -2289,11 +2525,17 @@ fn run_daemon(
         match_detail,
         pretty,
         api_addr: addr,
+        api_listener,
         event_filter,
         state_db,
         state_save_interval,
         input,
         stdin_mode,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_limits: rsigma_runtime::OtlpLimits {
+            max_records: otlp_max_records,
+            ..rsigma_runtime::OtlpLimits::default()
+        },
         output,
         buffer_size,
         batch_size,
@@ -2311,6 +2553,8 @@ fn run_daemon(
         state_restore_mode,
         allow_remote_include,
         strict_rules,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         observe_fields,
@@ -2454,6 +2698,81 @@ fn enforce_listener_policy(
              that can reach it can reload rules, change silences and dispositions, \
              and read detection state"
         );
+    }
+}
+
+/// Resolve the API listener protections: the `Host` guard for a TCP
+/// listener, the connection limits, and the TLS handshake timeout.
+/// `authenticated` holds when every route except `/healthz` and `/readyz`
+/// needs a token or a client certificate; `has_auth_block` when
+/// `daemon.api.auth` or `--api-token-env` configures tokens at all.
+fn resolve_api_listener(
+    addr: &daemon::listen::ListenAddr,
+    args: ApiListenerArgs,
+    authenticated: bool,
+    has_auth_block: bool,
+    #[cfg(feature = "daemon-tls")] tls_handshake_timeout: &str,
+) -> Result<daemon::server::ApiListenerSettings, String> {
+    let read_timeout = parse_positive_duration("daemon.api.read_timeout", &args.read_timeout)?;
+    if args.max_connections == 0 {
+        return Err("Invalid daemon.api.max_connections 0: must be at least 1".to_string());
+    }
+    let host_guard = match addr {
+        daemon::listen::ListenAddr::Tcp(bind) => {
+            let any_host = args
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim() == rsigma_runtime::http_guard::ANY_HOST);
+            if any_host && has_auth_block && !authenticated {
+                return Err(format!(
+                    "Invalid daemon.api.allowed_hosts: allowed host '{}' turns off Host validation and needs every route except /healthz and /readyz to require a token or client certificate, but daemon.api.auth.anonymous_permissions leaves some open",
+                    rsigma_runtime::http_guard::ANY_HOST
+                ));
+            }
+            let guard = rsigma_runtime::http_guard::guard_for_listener(
+                *bind,
+                &args.allowed_hosts,
+                authenticated,
+            )
+            .map_err(|e| format!("Invalid daemon.api.allowed_hosts: {e}"))?;
+            if let Some(hosts) = guard.hosts().filter(|_| !bind.ip().is_loopback())
+                && args.allowed_hosts.is_empty()
+            {
+                tracing::warn!(
+                    hosts = %hosts.join(","),
+                    "Only these Host headers are accepted on a non-loopback API address; \
+                     pass --api-allowed-host for the names clients use to reach it"
+                );
+            }
+            Some(guard)
+        }
+        #[cfg(unix)]
+        daemon::listen::ListenAddr::Unix(_) => {
+            if !args.allowed_hosts.is_empty() {
+                tracing::warn!("daemon.api.allowed_hosts has no effect on a unix:// API address");
+            }
+            None
+        }
+    };
+    Ok(daemon::server::ApiListenerSettings {
+        host_guard,
+        limits: rsigma_runtime::http_server::ServeLimits::new(args.max_connections, read_timeout),
+        #[cfg(feature = "daemon-tls")]
+        tls_handshake_timeout: parse_positive_duration(
+            "daemon.api.tls.handshake_timeout",
+            tls_handshake_timeout,
+        )?,
+    })
+}
+
+/// Parse a non-zero duration such as `30s` for the config key `key`.
+fn parse_positive_duration(key: &str, value: &str) -> Result<std::time::Duration, String> {
+    match humantime::parse_duration(value) {
+        Ok(d) if !d.is_zero() => Ok(d),
+        Ok(_) => Err(format!(
+            "Invalid {key} '{value}': must be greater than zero"
+        )),
+        Err(e) => Err(format!("Invalid {key} '{value}': {e}")),
     }
 }
 
@@ -2654,6 +2973,58 @@ mod tests {
         apply_daemon_config(&mut args, &matches, base);
         assert!(!args.emit_detections);
         assert!(args.no_detections);
+    }
+
+    #[test]
+    fn max_absence_entries_flag_beats_config_file() {
+        let (mut args, matches) = parse(&["daemon", "--max-absence-entries", "7"]);
+        let base = partial("daemon:\n  correlation:\n    max_absence_entries: 5\n");
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.max_absence_entries, 7);
+
+        let (mut args, matches) = parse(&["daemon"]);
+        let base = partial("daemon:\n  correlation:\n    max_absence_entries: 5\n");
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.max_absence_entries, 5);
+    }
+
+    #[test]
+    fn runtime_placeholder_budget_merges_from_engine_config() {
+        let (mut args, matches) = parse(&["daemon"]);
+        assert_eq!(
+            args.runtime_placeholder_budget,
+            rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+        );
+        apply_daemon_config(
+            &mut args,
+            &matches,
+            partial("daemon:\n  engine:\n    runtime_placeholder_budget: 900\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 900);
+        let (mut args, matches) = parse(&["daemon", "--runtime-placeholder-budget", "9"]);
+        apply_daemon_config(
+            &mut args,
+            &matches,
+            partial("daemon:\n  engine:\n    runtime_placeholder_budget: 900\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 9);
+    }
+
+    #[test]
+    fn runtime_placeholders_merges_like_strict_rules() {
+        let (mut args, matches) = parse(&["daemon"]);
+        assert_eq!(args.runtime_placeholders, "warn");
+        let base = partial(
+            "daemon:\n  engine:\n    runtime_placeholders: reject\n    strict_rules: true\n",
+        );
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.runtime_placeholders, "reject");
+        assert!(args.strict_rules);
+
+        let (mut args, matches) = parse(&["daemon", "--runtime-placeholders", "allow"]);
+        let base = partial("daemon:\n  engine:\n    runtime_placeholders: reject\n");
+        apply_daemon_config(&mut args, &matches, base);
+        assert_eq!(args.runtime_placeholders, "allow");
     }
 
     #[test]

@@ -58,6 +58,51 @@ level: high
     );
 }
 
+#[cfg(all(feature = "cef", feature = "logfmt"))]
+#[test]
+fn non_ascii_rule_matches_cef_and_quoted_logfmt() {
+    use rsigma_runtime::InputFormat;
+
+    let (proc, _dir) = build_processor(
+        r#"
+title: Non-ASCII Values
+status: test
+logsource:
+    category: test
+detection:
+    selection:
+        suser: 'José Müller'
+        msg|contains: 'échec de connexion 😀'
+    condition: selection
+level: high
+"#,
+    );
+
+    let cef = vec![
+        r"CEF:0|V|P|1|1|N|5|suser=José Müller msg=échec de connexion 😀 \= ok".to_string(),
+        "CEF:0|V|P|1|1|N|5|suser=Jose Muller msg=echec de connexion".to_string(),
+    ];
+    let results = proc.process_batch_with_format(&cef, &InputFormat::Cef, None);
+    assert_eq!(
+        results[0].detection_count(),
+        1,
+        "non-ASCII CEF line must match"
+    );
+    assert_eq!(results[1].detection_count(), 0);
+
+    let logfmt = vec![
+        r#"suser="José Müller" msg="échec de connexion 😀 \"quoted\"""#.to_string(),
+        r#"suser="Jose Muller" msg="echec de connexion""#.to_string(),
+    ];
+    let results = proc.process_batch_with_format(&logfmt, &InputFormat::Logfmt, None);
+    assert_eq!(
+        results[0].detection_count(),
+        1,
+        "non-ASCII quoted logfmt line must match"
+    );
+    assert_eq!(results[1].detection_count(), 0);
+}
+
 #[test]
 fn no_match_yields_empty_detections() {
     let (proc, _dir) = build_processor(
@@ -248,4 +293,59 @@ fn reload_keeps_strict_rules() {
     let err = proc.reload_rules().unwrap_err();
     assert!(err.contains("strict rule loading"), "{err}");
     assert_eq!(proc.stats().detection_rules, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_keeps_following_external_links() {
+    let dir = rules_dir(&[("good.yml", GOOD_RULE)]);
+    let outside = rules_dir(&[(
+        "outside.yml",
+        &GOOD_RULE.replace("title: ", "title: Outside "),
+    )]);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("vendor")).unwrap();
+
+    let mut confined = engine_for(&dir);
+    assert_eq!(confined.load_rules().unwrap().detection_rules, 1);
+
+    let mut engine = engine_for(&dir);
+    engine.set_follow_external_links(true);
+    assert_eq!(engine.load_rules().unwrap().detection_rules, 2);
+    let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+    proc.reload_rules().unwrap();
+    assert_eq!(proc.stats().detection_rules, 2);
+}
+
+#[test]
+fn reload_handles_long_correlation_chain_on_small_stack() {
+    // Each correlation references the one after it in the document.
+    let len = 100_000;
+    let mut chain = String::from(
+        "title: Base\nname: base\nlogsource:\n    category: test\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n",
+    );
+    for i in (0..len).rev() {
+        let target = if i == 0 {
+            "base".to_string()
+        } else {
+            format!("c{}", i - 1)
+        };
+        chain.push_str(&format!(
+            "---\ntitle: C{i}\nname: c{i}\ncorrelation:\n    type: event_count\n    rules: [{target}]\n    group-by: [Host]\n    timespan: 1m\n    condition:\n        gte: 1\n"
+        ));
+    }
+    let stats = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let dir = rules_dir(&[("rules.yml", GOOD_RULE)]);
+            let mut engine = engine_for(&dir);
+            engine.load_rules().unwrap();
+            let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+            std::fs::write(dir.path().join("rules.yml"), chain).unwrap();
+            proc.reload_rules().unwrap();
+            proc.stats()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(stats.correlation_rules, len);
 }

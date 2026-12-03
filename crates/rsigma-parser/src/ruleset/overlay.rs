@@ -14,6 +14,7 @@ use yaml_serde::Value;
 use crate::ads::{ADS_PREFIX, AdsContent, EXEMPT_KEY};
 use crate::ast::{Level, Status};
 use crate::exemplar::{EXEMPLARS_KEY, ExemplarRuleKind, exemplars_from_attrs};
+use crate::walk::SkipReason;
 
 use super::closure;
 use super::error::RulesetError;
@@ -83,6 +84,10 @@ pub trait OverlayLoader {
 pub struct FsOverlayLoader {
     /// Reject overlay paths outside this root.
     pub confine_to: Option<PathBuf>,
+    /// Follow links in overlay directories that resolve outside the
+    /// directory instead of rejecting them (see
+    /// [`ResolveOptions::follow_external_links`]).
+    pub follow_external_links: bool,
     files: Mutex<Vec<SourceFile>>,
 }
 
@@ -91,8 +96,15 @@ impl FsOverlayLoader {
     pub fn new(confine_to: Option<PathBuf>) -> Self {
         Self {
             confine_to,
+            follow_external_links: false,
             files: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Set [`follow_external_links`](Self::follow_external_links).
+    pub fn with_follow_external_links(mut self, follow: bool) -> Self {
+        self.follow_external_links = follow;
+        self
     }
 
     fn load_file(
@@ -157,17 +169,30 @@ impl FsOverlayLoader {
             source: e,
         })?;
         confine(&canonical, opts)?;
-        let mut paths = Vec::new();
-        let mut visited = HashSet::new();
-        crate::walk::collect_yaml_files(dir, dir, None, &mut paths, &mut visited).map_err(|e| {
-            RulesetError::Io {
+        let walk =
+            crate::walk::walk_files(dir, &opts.walk_options()).map_err(|e| RulesetError::Io {
                 ruleset: None,
                 path: dir.to_path_buf(),
-                source: std::io::Error::other(e.to_string()),
-            }
-        })?;
-        for path in paths {
-            self.load_file(&path, opts, out)?;
+                source: e,
+            })?;
+        if let Some(skipped) = walk.skipped.into_iter().next() {
+            return Err(match skipped.reason {
+                SkipReason::OutsideRoot => RulesetError::Confinement {
+                    ruleset: None,
+                    path: skipped.path,
+                },
+                _ => RulesetError::Io {
+                    ruleset: None,
+                    path: skipped.path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the link target cannot be resolved",
+                    ),
+                },
+            });
+        }
+        for file in walk.files {
+            self.load_file(&file.path, opts, out)?;
         }
         Ok(())
     }
@@ -185,6 +210,7 @@ impl OverlayLoader for FsOverlayLoader {
         }
         let opts = ResolveOptions {
             confine_to: self.confine_to.clone(),
+            follow_external_links: self.follow_external_links,
         };
         let mut out = Vec::new();
         if let Some(file) = &entry.file {
@@ -401,6 +427,10 @@ fn apply_to_candidate(
             apply_append(name, origin, &mut meta, patch, &mut appended_keys)?;
         }
     }
+    if let CandidateDoc::Correlation(rule) = &mut candidate.doc {
+        rule.apply_window_attributes()
+            .map_err(|e| overlay_error(name, origin, e))?;
+    }
     validate_touched(name, origin, &candidate.doc, &set_keys, &appended_keys)?;
     Ok((set_keys, appended_keys))
 }
@@ -615,22 +645,12 @@ fn overlay_error(name: &str, origin: &OverlayOrigin, detail: impl fmt::Display) 
 fn canonical_yaml_value(value: Value) -> Value {
     match value {
         Value::Mapping(map) => {
-            let mut entries: Vec<(String, Value)> = map
+            let mut entries: Vec<(Value, Value)> = map
                 .into_iter()
-                .map(|(key, value)| {
-                    let key = match key {
-                        Value::String(text) => text,
-                        other => format!("{other:?}"),
-                    };
-                    (key, canonical_yaml_value(value))
-                })
+                .map(|(key, value)| (key, canonical_yaml_value(value)))
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut sorted = yaml_serde::Mapping::new();
-            for (key, value) in entries {
-                sorted.insert(Value::String(key), value);
-            }
-            Value::Mapping(sorted)
+            entries.sort_by(|a, b| a.0.as_str().cmp(&b.0.as_str()));
+            Value::Mapping(entries.into_iter().collect())
         }
         Value::Sequence(items) => {
             Value::Sequence(items.into_iter().map(canonical_yaml_value).collect())
@@ -726,6 +746,7 @@ fn validate_expanded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WindowMode;
     use crate::ruleset::ResolvedRuleset;
     use crate::ruleset::source::RuleOrigin;
     use crate::ruleset::spec::RuleSelector;
@@ -1278,6 +1299,46 @@ mod tests {
         let error =
             resolve_with("test", &spec, vec![detection("base"), correlation("c")]).unwrap_err();
         assert!(error.to_string().contains("must use 'events'"), "{error}");
+    }
+
+    fn window_patch(attributes: &[(&str, &str)]) -> OverlayPatch {
+        OverlayPatch {
+            custom_attributes: Some(
+                attributes
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn window_attributes_set_the_correlation_window() {
+        let patch = window_patch(&[("rsigma.window", "session"), ("rsigma.gap", "1m")]);
+        let spec = spec_with_overlays(vec![inline("c", Some(patch), None)]);
+        let resolved =
+            resolve_with("test", &spec, vec![detection("base"), correlation("c")]).unwrap();
+        let corr = &resolved.collection.correlations[0];
+        assert_eq!(corr.window, WindowMode::Session);
+        assert_eq!(corr.gap.as_ref().map(|g| g.seconds), Some(60));
+
+        let emitted = crate::emit_correlation_yaml(corr);
+        let reparsed = crate::parse_sigma_yaml(&emitted).unwrap();
+        assert_eq!(
+            reparsed.correlations[0].window,
+            WindowMode::Session,
+            "{emitted}"
+        );
+    }
+
+    #[test]
+    fn window_attributes_without_a_session_gap_fail_the_overlay() {
+        let patch = window_patch(&[("rsigma.window", "session")]);
+        let spec = spec_with_overlays(vec![inline("c", Some(patch), None)]);
+        let error =
+            resolve_with("test", &spec, vec![detection("base"), correlation("c")]).unwrap_err();
+        assert!(error.to_string().contains("requires a gap"), "{error}");
     }
 
     #[test]

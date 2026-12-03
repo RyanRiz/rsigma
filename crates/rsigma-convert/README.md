@@ -15,7 +15,7 @@ The crate provides a generic conversion framework that any backend can plug into
 - **Condition tree walker** that recursively converts `ConditionExpr` nodes into query strings with selector/quantifier support.
 - **Orchestrator** via `convert_collection()`, which merges filters into the rules they target, applies pipelines, converts each rule, and collects results and errors. A backend without correlation support reports each correlation as an `UnsupportedCorrelation` error.
 - **Deferred expressions** through the `DeferredExpression` trait and `DeferredTextExpression` for backends that need post-query appendages (e.g. Splunk `| regex`, `| where`).
-- **Test backend** with `TextQueryTestBackend` and `MandatoryPipelineTestBackend` for backend-neutral foundation testing. Its output matches pySigma's `TextQueryTestBackend`: values are escaped and quoted the same way, the expression follows the value's wildcard shape, values of one field become `in` and `contains-all` lists, and CIDR matches render as `cidrmatch('Field', "cidr")`.
+- **Test backend** with `TextQueryTestBackend` and `MandatoryPipelineTestBackend` for backend-neutral foundation testing. Its output matches pySigma's `TextQueryTestBackend`: values are escaped and quoted the same way, the expression follows the value's wildcard shape, values of one field become `in` and `contains-all` lists, and CIDR matches render as `cidrmatch('Field', "cidr")`. A `fieldref` with `startswith`, `endswith`, or `contains` renders as `A=fieldref_startswith(B)` and so on, and a field-less `contains` value gets `*` on both ends.
 - **PostgreSQL/TimescaleDB backend** with native `ILIKE`, regex (`~`, `~*` with `|i`), CIDR (`inet`/`cidr`), full-text search (`tsvector`/`tsquery`), JSONB field access, correlation via CTEs and window functions, and TimescaleDB-specific output formats (continuous aggregates, `time_bucket` queries, view generation).
 - **LynxDB backend** generating SPL2-compatible `FROM <index> | search ...` queries with glob wildcards and correct parenthesization for LynxDB's non-standard boolean precedence (`NOT > OR > AND`), and `FROM <index> | where ...` queries for rules whose values `search` cannot match exactly.
 
@@ -32,7 +32,7 @@ The optional `sigma-cli` feature (std-only, no extra dependencies) adds the `sig
 
 ## Reverse conversion (query to Sigma)
 
-The `reverse` module is the mirror of the `Backend` engine: it parses a SIEM query into the intermediate representation, raises a Sigma rule (via `rsigma_ir::raise_rule`), and emits YAML (via `rsigma_parser::emit_rule_yaml`). A `Frontend` trait plus a `QueryDialect` table drive a shared tokenizer and a precedence-climbing boolean parser (`NOT > AND > OR`); `assemble_rule` turns the boolean tree of leaves into named selections and a condition (AND-merged selections, same-field OR value lists, negated branches as filters), and `reverse_collection` converts a batch, collecting per-query errors. `LuceneFrontend` is the reference target, parsing the Lucene / Elasticsearch `query_string` subset (`field:value` with wildcards, quoted phrases, `/regex/`, `[a TO b]` and `{a TO b}` ranges, `field:>=N` comparison shorthand, `field:(a OR b)` value groups, `_exists_`, keyword terms, and `AND`/`OR`/`NOT` with grouping); constructs with no Sigma equivalent (boosting `^`, fuzzy/proximity `~`, non-numeric ranges) are rejected with a structured `ConvertError`. Adding a target is a new `QueryDialect` plus a `Frontend::parse_atom`. The CLI surface is [`rsigma rule reverse --from <dialect>`](https://rsigma.io/cli/rule/reverse/).
+The `reverse` module is the mirror of the `Backend` engine: it parses a SIEM query into the intermediate representation, raises a Sigma rule (via `rsigma_ir::raise_rule`), and emits YAML (via `rsigma_parser::emit_rule_yaml`). A `Frontend` trait plus a `QueryDialect` table drive a shared tokenizer and a precedence-climbing boolean parser (`NOT > AND > OR`); `assemble_rule` turns the boolean tree of leaves into named selections and a condition (AND-merged selections, same-field OR value lists, negated branches as filters), and `reverse_collection` converts a batch, collecting per-query errors. `LuceneFrontend` is the reference target, parsing the Lucene / Elasticsearch `query_string` subset (`field:value` with wildcards, quoted phrases, `/regex/`, `[a TO b]` and `{a TO b}` ranges, `field:>=N` comparison shorthand, `field:(a OR b)` value groups, `_exists_`, keyword terms, and `AND`/`OR`/`NOT` with grouping); constructs with no Sigma equivalent (boosting `^`, fuzzy/proximity `~`, non-numeric ranges) are rejected with a structured `ConvertError`. `reverse_collection` rejects a query longer than `reverse::MAX_REVERSE_QUERY_LEN` (64 KiB), the boolean parser rejects nesting deeper than `reverse::MAX_REVERSE_QUERY_DEPTH` (64 levels of parentheses and `NOT` prefixes), and the Lucene frontend rejects a field name longer than `reverse::MAX_REVERSE_FIELD_NAME_LEN` (256 bytes). Adding a target is a new `QueryDialect` plus a `Frontend::parse_atom`. The CLI surface is [`rsigma rule reverse --from <dialect>`](https://rsigma.io/cli/rule/reverse/).
 
 ## Usage
 
@@ -165,11 +165,15 @@ rsigma backend convert -r rules/ -t lynxdb -p pipeline.yml
 
 ### SELECT column selection
 
-When a Sigma rule specifies `fields:`, the backend emits `SELECT field1, field2, ...` instead of `SELECT *`. Function calls (e.g. `count(*)`) pass through unchanged, and `field as alias` is supported with both sides quoted independently.
+When a Sigma rule specifies `fields:`, the backend emits `SELECT field1, field2, ...` instead of `SELECT *`. Each entry must be `*`, a field name, or a `count`, `sum`, `avg`, `min`, or `max` call over a field (or `count(*)`), with an optional `AS alias`; anything else fails with `ConvertError::InvalidSelectField`. Fields and aliases are quoted like every other identifier, including reserved words such as `user`. An aggregate call groups the query by the other listed fields, and in JSONB mode extracted fields are aliased with their Sigma names. Correlations embed each referenced rule's `default` query without its `fields` projection (`Backend::correlation_source_query`).
+
+### String constants
+
+Every string literal the PostgreSQL backend generates reads the same whatever `standard_conforming_strings` is set to on the server: a value that holds a backslash renders as an escape string constant with backslashes doubled (`E'C:\\Temp\\'`), and any other value as a plain constant (`'don''t'`). `backends::postgres::string_literal` renders a constant the same way. In a pipeline `query_expression_template`, `{rule.title}` and `{rule.id}` render for where the template places them (a `'...'` or `E'...'` constant, a quoted identifier, or a comment); anywhere else, or where the value could end its constant or comment, conversion fails with `ConvertError::InvalidQueryTemplate`.
 
 ### CLI backend options
 
-Backend configuration can be set via `-O key=value` flags on the CLI, which are wired through to `PostgresBackend::from_options`. Recognized keys: `table`, `schema`, `database`, `timestamp_field`, `json_field`, `correlation_method`, `gap`.
+Backend configuration can be set via `-O key=value` flags on the CLI, which are wired through to `PostgresBackend::from_options`. Recognized keys: `table`, `schema`, `database`, `timestamp_field`, `json_field`, `array_fields`, `correlation_method`, `gap`.
 
 ```bash
 rsigma backend convert -r rules/ -t postgres -O table=security_logs -O schema=public -O timestamp_field=created_at
@@ -259,6 +263,7 @@ Key methods:
 | Method | Description |
 |--------|-------------|
 | `convert_rule` | Convert a single `SigmaRule` into query strings |
+| `convert_rule_in_scope` | `convert_rule` with the collection's `ConversionScope`, which records the named objects earlier rules' queries create; the default ignores it |
 | `convert_ir_detection` | Walk an `IrDetection` (AllOf/AnyOf/Keywords/array match) |
 | `convert_ir_detection_item` | Convert a single `IrDetectionItem` (field + matcher) |
 | `convert_field_str` | String matching over an `IrStrOp` + wildcard-aware `IrPattern` |
@@ -268,6 +273,9 @@ Key methods:
 | `convert_field_compare_op` | Numeric comparison via `CompareOp` (`gt`, `gte`, `lt`, `lte`) |
 | `convert_field_exists` | Field existence check |
 | `convert_keyword_str` / `convert_keyword_num` | Unbound/keyword value matching |
+| `convert_keyword_str_cased` | Case-sensitive keyword (`cased`); the default rejects it |
+| `convert_keyword_contains` | Field-less value with `contains`; the default renders it as a regular keyword |
+| `convert_keyword_substr` | Keyword fragment that can sit inside a word, such as a `base64offset` encoding; the default renders it as a regular keyword |
 | `convert_condition_and` / `convert_condition_or` / `convert_condition_not` | Combine sub-expressions |
 | `convert_condition_group` | Parenthesize a compound operand for its parent operator; the default follows `NOT` > `AND` > `OR` and always groups under `NOT`, as pySigma does. Text backends delegate to `text_convert_condition_group` so their `precedence` applies |
 | `finish_query` | Assemble final query with deferred parts |
@@ -300,7 +308,7 @@ For text-based query backends (the vast majority), create a `TextQueryConfig` wi
 3. Override specific methods for backend-specific behavior (e.g. deferred regex for Splunk, SQL-specific CIDR handling for PostgreSQL).
 4. Register your backend in the CLI's `try_native_backend()` registry (a native backend takes precedence over sigma-cli delegation for that target).
 
-See `backends/test.rs` for a complete reference implementation, `backends/postgres.rs` for a production backend with SQL-specific overrides, and `backends/lynxdb/` for a `TextQueryConfig`-based backend with custom precedence handling that switches to a second config for `where` expressions.
+See `backends/test.rs` for a complete reference implementation, `backends/postgres/` for a production backend with SQL-specific overrides, and `backends/lynxdb/` for a `TextQueryConfig`-based backend with custom precedence handling that switches to a second config for `where` expressions.
 
 ## PostgreSQL Backend Details
 
@@ -353,6 +361,7 @@ Following pySigma's model, the windowing strategy can also be chosen at conversi
 | `timescaledb` | `bool` | `false` | Enable TimescaleDB-specific features |
 | `correlation_method` | `Option<String>` | `None` | Windowing strategy override for correlations (`sliding`/`tumbling`/`session`); `None` uses each rule's own `window` |
 | `session_gap_secs` | `Option<u64>` | `None` | Default session gap in seconds (from `-O gap=5m`), used when a session window is requested and the rule declares no `gap` |
+| `array_fields` | `Vec<String>` | empty | Columns holding JSON values such as arrays (from `-O array_fields=a,b` and the pipeline state key `array_fields`), matched in column mode through `to_jsonb` the way the evaluator matches event values |
 
 ### JSONB field access
 
@@ -376,6 +385,8 @@ data->'actor'->'detail'->>'alternateId'
 ```
 
 This matches the nested traversal behavior of the evaluation engine (`rsigma-eval`), which splits dotted field names on `.` and walks into nested JSON objects.
+
+Value matchers and `fieldref` match the way the evaluator does: a field holding an array matches when any scalar in it matches, a dotted path that crosses arrays visits every element, a key equal to the whole dotted path wins, and numbers and booleans match string values as the evaluator prints them. String values keep the `->>` predicate shown above, and other values are tested through an `EXISTS` over the field's values. In `continuous_aggregate` output, predicates that need a subquery move into `IMMUTABLE` helper functions emitted before the view, since TimescaleDB refuses subqueries in a continuous aggregate. Each helper's name ends in a hash of its definition, so no statement replaces another view's helper. A `fieldref` with `contains`, `startswith`, or `endswith` returns a row where either field has more than 1024 scalar values without comparing them, which bounds the work per row and can produce false positives, never false negatives.
 
 ```bash
 # Convert rules with JSONB field access against a "data" column

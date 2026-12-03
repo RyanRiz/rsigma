@@ -2,7 +2,7 @@
 //!
 //! Uses insta inline snapshot testing for full stdout/stderr output verification.
 
-mod common;
+use crate::common;
 
 use common::{rsigma, temp_file};
 use insta::assert_snapshot;
@@ -87,6 +87,44 @@ fn convert_with_format_view() {
         .unwrap();
     assert!(output.status.success());
     assert_snapshot!(String::from_utf8_lossy(&output.stdout), @r#"CREATE OR REPLACE VIEW sigma_00000000_0000_0000_0000_000000000100 AS SELECT * FROM security_events WHERE "CommandLine" ILIKE '%whoami%'"#);
+}
+
+/// Two rule files without IDs whose titles sanitize to the same view name,
+/// converted in one run, create two views.
+#[test]
+fn convert_view_gives_rules_with_alike_titles_their_own_views() {
+    let rule = |title: &str| {
+        temp_file(
+            ".yml",
+            &format!(
+                "title: {title}\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        CommandLine: x\n    condition: selection\n"
+            ),
+        )
+    };
+    let (first, second) = (rule("Same Name"), rule("same-name"));
+    let output = rsigma()
+        .args([
+            "backend",
+            "convert",
+            first.path().to_str().unwrap(),
+            second.path().to_str().unwrap(),
+            "--target",
+            "postgres",
+            "--format",
+            "view",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("CREATE OR REPLACE VIEW sigma_same_name AS "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("CREATE OR REPLACE VIEW sigma_same_name_2 AS "),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -363,7 +401,7 @@ fn convert_correlation_rule() {
         .unwrap();
     assert!(output.status.success());
     assert_snapshot!(String::from_utf8_lossy(&output.stdout), @r#"
-    WITH combined_events AS (SELECT * FROM security_events WHERE "EventType" ILIKE 'login\_failure') SELECT src_ip, COUNT(*) AS event_count FROM combined_events GROUP BY src_ip HAVING COUNT(*) >= 5
+    WITH combined_events AS (SELECT * FROM security_events WHERE "EventType" ILIKE E'login\\_failure') SELECT src_ip, COUNT(*) AS event_count FROM combined_events GROUP BY src_ip HAVING COUNT(*) >= 5
     "#);
 }
 
@@ -577,4 +615,204 @@ fn delegates_to_sigma_cli_when_no_native_backend() {
         stdout.contains("whoami"),
         "expected a LogQL query matching the rule value, got: {stdout}"
     );
+}
+
+#[test]
+fn convert_postgres_explains_an_absence_rejection() {
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#,
+    );
+    rsigma()
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "--target",
+            "postgres",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("negated rules"))
+        .stderr(predicate::str::contains("deadline"));
+}
+
+const RUNTIME_PLACEHOLDER_RULE: &str = r#"
+title: Known DCs
+id: 00000000-0000-0000-0000-000000000300
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4886
+    filter_main:
+        Attributes|contains|expand: '%known_cdcs%'
+    condition: selection and not 1 of filter_main*
+"#;
+
+#[cfg(unix)]
+#[cfg(unix)]
+const FIELDREF_RULE: &str = r#"
+title: Same User
+id: 00000000-0000-0000-0000-000000000301
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        User|fieldref: TargetUser
+    condition: selection
+"#;
+
+#[test]
+fn convert_reports_unresolved_placeholders() {
+    let rule = temp_file(".yml", RUNTIME_PLACEHOLDER_RULE);
+    rsigma()
+        .args(["backend", "convert", rule.path().to_str().unwrap(), "-t", "postgres"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs% in field 'Attributes' in selection 'filter_main'; define them with a value_placeholders or wildcard_placeholders pipeline",
+        ));
+    rsigma()
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "postgres",
+            "--skip-unsupported",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: rule 'Known DCs' skipped: unresolved placeholder(s) %known_cdcs%",
+        ));
+}
+
+/// A stand-in sigma-cli that records that it ran and prints one query.
+#[cfg(unix)]
+fn recording_sigma_cli(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-sigma");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nfor last; do :; done\ncat \"$last\" > \"{}\"\necho 'fake query'\n",
+            dir.join("ran").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_rejects_unresolved_placeholders_before_sigma_cli() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rule = temp_file(".yml", RUNTIME_PLACEHOLDER_RULE);
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "loki",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "Error: rule 'Known DCs' failed: unresolved placeholder(s) %known_cdcs%",
+        ));
+    assert!(!dir.path().join("ran").exists(), "sigma-cli must not run");
+
+    let both = temp_file(
+        ".yml",
+        &format!("{RUNTIME_PLACEHOLDER_RULE}\n---\n{SIMPLE_DETECTION}"),
+    );
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            both.path().to_str().unwrap(),
+            "-t",
+            "loki",
+            "--skip-unsupported",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fake query"))
+        .stderr(predicate::str::contains(
+            "Warning: rule 'Known DCs' skipped",
+        ));
+    let staged = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+    assert!(staged.contains("Detect Whoami"), "{staged}");
+    assert!(!staged.contains("Known DCs"), "{staged}");
+
+    let pipeline = temp_file(".yml", "name: p\ntransformations: []\n");
+    std::fs::remove_file(dir.path().join("ran")).unwrap();
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args([
+            "backend",
+            "convert",
+            rule.path().to_str().unwrap(),
+            "-t",
+            "loki",
+            "-p",
+            pipeline.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert!(
+        dir.path().join("ran").exists(),
+        "with a pipeline, sigma-cli decides"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn delegated_convert_warns_about_fieldref() {
+    let dir = TempDir::new().unwrap();
+    let script = recording_sigma_cli(dir.path());
+    let rule = temp_file(".yml", FIELDREF_RULE);
+    rsigma()
+        .env("RSIGMA_SIGMA_CLI", &script)
+        .args(["backend", "convert", rule.path().to_str().unwrap(), "-t", "loki"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: rule 'Same User' uses fieldref; the loki backend's own field comparison applies, which may not match array elements as rsigma does",
+        ));
 }

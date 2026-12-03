@@ -51,6 +51,9 @@ pub mod engine;
 pub mod enrichment;
 pub mod error;
 pub mod finding_links;
+pub mod http_guard;
+#[cfg(feature = "http-server")]
+pub mod http_server;
 pub mod input;
 pub mod io;
 mod log_throttle;
@@ -68,12 +71,17 @@ pub mod tap;
 pub use alert_pipeline::{
     AlertPipeline, AlertPipelineConfigError, AlertPipelineFile, AlertPipelineSnapshot,
     AlertPipelineState, AlertTenantQuotas, CapTrim, Caps, DEFAULT_MAX_DYNAMIC_SILENCES,
-    DEFAULT_MAX_SILENCE_DURATION, DedupStore, GroupMode, IncidentRef, IncidentResult,
-    IncidentStore, IncludeMode, MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec,
-    SNAPSHOT_VERSION, Silence, SilenceError, SilenceLimits, SilenceOrigin, SilenceRejection,
-    SilenceRemoval, SilenceSpec, SilenceState, SilenceStore, SilenceView, TickOutput,
-    build_alert_pipeline, group_fingerprint, load_alert_pipeline_file, parse_alert_pipeline_config,
-    strip_auto_retained_event, strip_event_payloads,
+    DEFAULT_MAX_SILENCE_DURATION, DedupStore, GroupMode, IdentityKey, IncidentRef, IncidentResult,
+    IncidentStore, IncludeMode, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
+    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS,
+    MAX_SILENCE_REGEX_MEMORY_PER_TENANT, MAX_SILENCE_REGEX_SUBJECT_BYTES,
+    MAX_SILENCE_REQUEST_BYTES, MAX_SILENCE_SELECTOR_BYTES, MAX_SILENCE_VALUE_BYTES, MatchOp,
+    Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits, RestoreReport,
+    SILENCE_REGEX_LIMITS, SILENCE_REGEX_MEMORY_OPERATOR_RESERVE, SNAPSHOT_VERSION, Silence,
+    SilenceError, SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec,
+    SilenceState, SilenceStore, SilenceView, SnapshotSkips, TickOutput, build_alert_pipeline,
+    load_alert_pipeline_file, parse_alert_pipeline_config, strip_auto_retained_event,
+    strip_event_payloads,
 };
 pub use capture::{
     AdmittedEvent, AdmittedMatch, CaptureConfig, CaptureConfigError, CaptureIncompatibility,
@@ -85,43 +93,50 @@ pub use capture_spool::{
     bundle_id, disposition_identity, parse_corpus_events, parse_manifest, parse_provenance,
 };
 pub use dispositions::{
-    Disposition, DispositionConfig, DispositionError, DispositionScope, DispositionSnapshot,
-    DispositionStore, IngestOutcome, Numerator, RawDisposition, RuleSummary, Verdict,
-    parse_dispositions, triage_feed,
+    DEFAULT_MAX_RULES, DEFAULT_MAX_RULES_TOTAL, Disposition, DispositionConfig, DispositionError,
+    DispositionScope, DispositionSnapshot, DispositionStore, IngestOutcome,
+    MAX_DISPOSITION_CLOCK_SKEW_SECS, MAX_DISPOSITION_ID_BYTES, MAX_DISPOSITIONS_PER_REQUEST,
+    Numerator, RawDisposition, RuleSummary, Verdict, parse_dispositions, triage_feed,
 };
 pub use egress::{
-    EgressDenial, EgressFilteredResolver, EgressPolicy, default_egress_policy,
+    EgressDenial, EgressFilteredResolver, EgressPolicy, ProxyRoutes, default_egress_policy,
     set_default_egress_policy,
 };
-pub use engine::{EngineStats, RoutingSpec, RuntimeEngine, SourceFetch};
+pub use engine::{
+    EngineStats, RoutingSpec, RuleIdentities, RuntimeEngine, RuntimePlaceholderPolicy, SourceFetch,
+};
 pub use enrichment::config::{
-    EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile, build_enrichers,
-    build_enrichers_full, load_enrichers_file, parse_enrichers_config,
+    CircuitBreakerFile, EnricherConfig, EnricherResources, EnrichersConfigError, EnrichersFile,
+    build_enrichers, build_enrichers_full, load_enrichers_file, parse_enrichers_config,
 };
 pub use enrichment::{
-    CacheKey, CacheOutcome, CommandEnricher, EnrichError, EnrichErrorKind, Enricher,
-    EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher, HttpEnricherClient,
-    HttpResponseCache, LookupEnricher, OnError, OutputFormat, Scope, TemplateEnricher,
-    TemplateError, build_default_http_client, env_references, lookup_builtin, register_builtin,
-    render_webhook_body, validate_template_namespace, validate_url_tenant_position,
+    CacheKey, CacheOutcome, CircuitBreakerConfig, CommandEnricher, DEFAULT_FAILURE_CACHE_TTL,
+    DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES, EnrichError, EnrichErrorKind,
+    Enricher, EnricherFactory, EnricherKind, EnrichmentPipeline, HttpEnricher, HttpEnricherClient,
+    HttpResponseCache, LookupEnricher, OnBreakerOpen, OnError, OutputFormat, Scope,
+    TemplateEnricher, TemplateError, build_default_http_client, env_references, lookup_builtin,
+    register_builtin, render_webhook_body, validate_template_namespace,
+    validate_url_tenant_position,
 };
 #[cfg(feature = "dns-enrich")]
 pub use enrichment::{DnsEnricher, DnsRecordType, DnsResolverConfig, SUPPORTED_DNS_RECORD_TYPES};
+#[cfg(feature = "stix-enrich")]
+pub use enrichment::{MIN_TEXT_SEARCH_CHARS, StixEnricher, StixEnricherQuery};
 #[cfg(feature = "mmdb-enrich")]
 pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
-#[cfg(feature = "stix-enrich")]
-pub use enrichment::{StixEnricher, StixEnricherQuery};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
-pub use input::{EventInputDecoded, InputFormat, parse_line};
+pub use http_guard::{HostGuard, Rejection as HostRejection};
+pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,
 };
 pub use io::{
-    AckToken, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliverySink, Dispatcher,
-    EventSource, FileSink, FormattedIncidentEnvelope, IncidentEnvelope, OnFull, RawEvent, Sink,
-    SinkFormat, StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
+    AckToken, DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope,
+    DeliverySink, Dispatcher, EventSource, FileSink, FormattedIncidentEnvelope, FramedLine,
+    IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull, RawEvent, Sink, SinkFormat,
+    StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
     validate_nats_subject_template,
 };
 #[cfg(all(unix, feature = "uds"))]
@@ -133,10 +148,10 @@ pub use processor::{
     BatchProcessOutcome, EventFilter, LogProcessor, detection_threads, init_detection_pool,
 };
 pub use risk::{
-    IncidentConfig as RiskIncidentConfig, RiskCaps, RiskConfigError, RiskEntityView, RiskEvent,
-    RiskFile, RiskIncidentResult, RiskLayer, RiskObject, RiskOutput, RiskRef, RiskState,
-    RiskStateSnapshot, SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file,
-    parse_risk_config,
+    CapTrim as RiskCapTrim, IncidentConfig as RiskIncidentConfig, RiskCaps, RiskConfigError,
+    RiskEntityView, RiskEvent, RiskFile, RiskIncidentResult, RiskLayer, RiskObject, RiskOutput,
+    RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
+    SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file, parse_risk_config,
 };
 pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};
 pub use selector::{Selector, SelectorParseError};
@@ -147,11 +162,13 @@ pub use rsigma_eval::{
     ProcessResultExt, SchemaClassifier, SchemaCountEntry, SchemaError, SchemaObservation,
     SchemaObserver, SchemaPruning, TenantId, UnknownShapeEntry, load_schema_signatures,
 };
-pub use sources::refresh::{RefreshResult, RefreshScheduler, RefreshTrigger, SourceSubscription};
+pub use sources::refresh::{
+    RefreshRequests, RefreshResult, RefreshScheduler, RefreshTrigger, SourceSubscription,
+};
 pub use sources::{
     AddSummary, DefaultSourceResolver, RemoveSummary, ReplaceSummary, ResolvedValue, SourceCache,
     SourceError, SourceErrorKind, SourceResolver, TemplateExpander, WatchlistError, WatchlistItem,
-    WatchlistRegistry, WatchlistRestore,
+    WatchlistRegistry, WatchlistRestore, WatchlistStatus,
 };
 
 #[cfg(feature = "nats")]
@@ -162,7 +179,10 @@ pub use input::evtx::{EvtxError, EvtxFileReader};
 
 #[cfg(feature = "otlp")]
 pub use io::otlp::{
-    DEFAULT_OTLP_TIMEOUT, ExportLogsServiceRequest, ExportLogsServiceResponse, LogsService,
-    LogsServiceServer, OtlpClientTls, OtlpProtocol, OtlpSink, evaluation_results_to_logs_request,
-    logs_request_to_raw_events, logs_request_to_raw_events_for,
+    DEFAULT_OTLP_TIMEOUT, ExportLogsPartialSuccess, ExportLogsServiceRequest,
+    ExportLogsServiceResponse, LogRecordConverter, LogsService, LogsServiceServer, OtlpClientTls,
+    OtlpLimits, OtlpProtocol, OtlpSink, RejectedRecords, RequestCounts, count_log_records,
+    count_log_records_json, count_request, count_request_json, element_count,
+    evaluation_results_to_logs_request, log_record_count, logs_request_to_raw_events,
+    logs_request_to_raw_events_for,
 };

@@ -24,6 +24,7 @@ pub mod convert;
 pub mod error;
 pub mod ir_convert;
 pub mod output;
+mod placeholders;
 pub mod reverse;
 #[cfg(feature = "sigma-cli")]
 pub mod sigma_cli;
@@ -37,4 +38,7 @@ pub use reverse::{
     Frontend, LUCENE_DIALECT, LuceneFrontend, QueryDialect, QueryExpr, QueryLeaf, ReverseCtx,
     ReverseOutput, ReverseResult, reverse_collection,
 };
-pub use state::{ConversionState, ConvertResult, DeferredExpression, DeferredTextExpression};
+pub use state::{
+    ConversionScope, ConversionState, ConvertResult, DeferredExpression, DeferredTextExpression,
+    ScopedObject,
+};

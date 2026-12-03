@@ -11,6 +11,7 @@ mod config;
 mod daemon;
 pub(crate) mod exit_code;
 mod features;
+pub(crate) mod fetch;
 mod fix;
 pub(crate) mod fsutil;
 pub(crate) mod logsource_opts;
@@ -18,17 +19,18 @@ pub(crate) mod metrics_source;
 pub(crate) mod output;
 pub(crate) mod rule_meta;
 mod ruleset;
+pub(crate) mod runtime_placeholders;
 
 use std::path::PathBuf;
 use std::process;
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use commands::{
-    BackendBuildArgs, BacktestArgs, ClassifyArgs, ConditionArgs, ConvertArgs, CoverageArgs,
-    DiscoverArgs, DocArgs, DraftArgs, EvalArgs, ExplainArgs, FieldsArgs, FmtArgs, HuntCommands,
-    HygieneArgs, LintArgs, LintCounts, ListFormatsArgs, MigrateSourcesArgs, ParseArgs,
-    PipelineDiffArgs, ReverseArgs, RulesetCommands, ScorecardArgs, StatusArgs, StdinArgs, TailArgs,
-    TapArgs, TestArgs, TuneArgs, ValidateArgs, VisibilityArgs, dispatch_hunt,
+    BackendBuildArgs, BacktestArgs, ClassifyArgs, CompletionsArgs, ConditionArgs, ConvertArgs,
+    CoverageArgs, DiscoverArgs, DocArgs, DraftArgs, EvalArgs, ExplainArgs, FieldsArgs, FmtArgs,
+    HuntCommands, HygieneArgs, LintArgs, LintCounts, ListFormatsArgs, MigrateSourcesArgs,
+    ParseArgs, PipelineDiffArgs, ReverseArgs, RulesetCommands, ScorecardArgs, StatusArgs,
+    StdinArgs, TailArgs, TapArgs, TestArgs, TuneArgs, ValidateArgs, VisibilityArgs, dispatch_hunt,
 };
 // `pipeline resolve` resolves dynamic sources, which needs the async runtime
 // (tokio) and the source resolver from rsigma-runtime. Both ship with the
@@ -42,16 +44,18 @@ use commands::{McpCommands, dispatch_mcp};
 #[cfg(feature = "taxii-sync")]
 use commands::{TaxiiCommands, dispatch_taxii};
 use jaq_core::load::{Arena, File, Loader};
-use jaq_core::{Compiler, Ctx, Vars, data, unwrap_valr};
+use jaq_core::{Compiler, Ctx, Vars, data};
 use jaq_json::Val;
 use rsigma_eval::{
     CorrelationAction, CorrelationConfig, CorrelationEventMode, Pipeline, parse_pipeline_file,
     resolve_builtin_pipeline,
 };
+use rsigma_parser::walk::WalkOptions;
 use rsigma_parser::{
-    CollectionDiagnostic, SigmaCollection, parse_sigma_directory, parse_sigma_file,
+    CollectionDiagnostic, SigmaCollection, parse_sigma_directory_with, parse_sigma_file,
 };
 use serde_json_path::JsonPath;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(name = "rsigma")]
@@ -99,6 +103,13 @@ struct Cli {
     /// summary footer but the operator still wants to see what happened.
     #[arg(long = "no-stats", global = true)]
     no_stats: bool,
+
+    /// Follow symlinks and junctions in rule, pipeline source, ruleset, and
+    /// corpus directories that resolve outside the directory being loaded,
+    /// instead of skipping them with a warning. Cycles are still detected and
+    /// each file still loads once.
+    #[arg(long = "follow-external-links", global = true)]
+    follow_external_links: bool,
 
     /// Print compiled-in Cargo features and exit.
     #[arg(long = "features")]
@@ -174,6 +185,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: config::commands::ConfigCommands,
     },
+
+    /// Print a shell completion script (bash, elvish, fish, powershell, zsh)
+    Completions(CompletionsArgs),
 
     /// TAXII sync and local STIX bundle import (`taxii-sync` feature)
     #[cfg(feature = "taxii-sync")]
@@ -303,6 +317,15 @@ enum PipelineCommands {
 }
 
 fn main() {
+    // async-nats builds its rustls ClientConfig from the process-default
+    // CryptoProvider, and every build links aws-lc-rs (jsonschema's reqwest,
+    // ureq) beside async-nats' ring, so rustls cannot choose one. Pin
+    // aws-lc-rs, the provider the daemon's API listener uses, before any NATS
+    // connection: the daemon's, and a dynamic NATS source's (`pipeline
+    // resolve`, `rule validate --source`).
+    #[cfg(feature = "daemon-nats")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     // `rsigma --features` has no subcommand, so clap would reject it. Detect
     // that invocation before `get_matches` and print the compile-time list.
     if features::requested(std::env::args().skip(1)) {
@@ -325,6 +348,7 @@ fn main() {
         features::print_enabled();
         return;
     }
+    FOLLOW_EXTERNAL_LINKS.store(cli.follow_external_links, Ordering::Relaxed);
 
     // Daemon installs its own JSON subscriber unconditionally; only init for
     // other subcommands when the user opts in via --log-format.
@@ -411,6 +435,7 @@ fn dispatch(command: Commands, matches: &ArgMatches, ctx: output::OutputCtx) {
         #[cfg(feature = "mcp")]
         Commands::Mcp { cmd } => dispatch_mcp(cmd, ctx),
         Commands::Config { cmd } => config::commands::dispatch(cmd, ctx),
+        Commands::Completions(args) => commands::cmd_completions(args, Cli::command()),
         #[cfg(feature = "taxii-sync")]
         Commands::Taxii { cmd } => dispatch_taxii(cmd, ctx),
     }
@@ -642,6 +667,28 @@ fn init_cli_log_subscriber(format: LogFormat) {
 // Shared helpers (used across commands)
 // ---------------------------------------------------------------------------
 
+/// Set from `--follow-external-links` before any command runs.
+static FOLLOW_EXTERNAL_LINKS: AtomicBool = AtomicBool::new(false);
+
+/// Whether `--follow-external-links` was passed.
+pub(crate) fn follow_external_links() -> bool {
+    FOLLOW_EXTERNAL_LINKS.load(Ordering::Relaxed)
+}
+
+/// Walk options for rule and corpus directories, honoring
+/// `--follow-external-links`.
+pub(crate) fn walk_options() -> WalkOptions<'static> {
+    WalkOptions::new().follow_external_links(follow_external_links())
+}
+
+/// Ruleset resolution options, honoring `--follow-external-links`.
+pub(crate) fn resolve_options() -> rsigma_parser::ruleset::ResolveOptions {
+    rsigma_parser::ruleset::ResolveOptions {
+        follow_external_links: follow_external_links(),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn load_pipelines(paths: &[PathBuf]) -> Vec<Pipeline> {
     try_load_pipelines(paths).unwrap_or_else(|message| {
         eprintln!("{message}");
@@ -685,7 +732,7 @@ pub(crate) fn try_load_pipelines(paths: &[PathBuf]) -> Result<Vec<Pipeline>, Str
 
 pub(crate) fn load_collection(path: &std::path::Path) -> SigmaCollection {
     let collection = if path.is_dir() {
-        match parse_sigma_directory(path) {
+        match parse_sigma_directory_with(path, &walk_options()) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("Error loading rules from {}: {e}", path.display());
@@ -720,7 +767,7 @@ pub(crate) fn load_collection_multi(paths: &[PathBuf]) -> SigmaCollection {
     let mut collection = SigmaCollection::new();
     for path in paths {
         if path.is_dir() {
-            match parse_sigma_directory(path) {
+            match parse_sigma_directory_with(path, &walk_options()) {
                 Ok(dir_collection) => {
                     collection.rules.extend(dir_collection.rules);
                     collection.correlations.extend(dir_collection.correlations);
@@ -761,13 +808,32 @@ pub(crate) fn load_collection_multi(paths: &[PathBuf]) -> SigmaCollection {
 /// Print the per-rule parse error and warning counts of a loaded collection
 /// to stderr. Loading continues with the documents that parsed.
 pub(crate) fn report_load_diagnostics(collection: &SigmaCollection) {
+    const SHOWN_ERRORS: usize = 3;
     let errors = collection.error_count();
     if errors > 0 {
         eprintln!("Warning: {errors} parse errors while loading rules");
+        for error in collection.errors().take(SHOWN_ERRORS) {
+            match &error.path {
+                Some(path) if !error.message.starts_with(&*path.to_string_lossy()) => {
+                    eprintln!("  - {}: {error}", path.display());
+                }
+                _ => eprintln!("  - {error}"),
+            }
+        }
+        if errors > SHOWN_ERRORS {
+            eprintln!("  - ... and {} more", errors - SHOWN_ERRORS);
+        }
     }
     let warnings = collection.warning_count();
     if warnings > 0 {
         eprintln!("Warning: {warnings} parse warnings while loading rules");
+    }
+    for skipped in collection
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == rsigma_parser::DiagnosticKind::SkippedPath)
+    {
+        eprintln!("Warning: {skipped}");
     }
 }
 
@@ -798,7 +864,9 @@ pub(crate) enum EventFilter {
 }
 
 /// Compile a jq event filter. The `env` builtin is left out, so a filter from
-/// a project config file cannot copy the process environment into events.
+/// a project config file cannot copy the process environment into events, and
+/// so are `halt` and `halt_error`, which would end the process (a running
+/// daemon included) on the first event that reaches them.
 fn compile_jq_filter(jq_expr: &str) -> Result<CompiledJqFilter, String> {
     let program = File {
         code: jq_expr,
@@ -806,9 +874,10 @@ fn compile_jq_filter(jq_expr: &str) -> Result<CompiledJqFilter, String> {
     };
     let defs = jaq_core::defs()
         .chain(jaq_std::defs())
-        .chain(jaq_json::defs());
+        .chain(jaq_json::defs())
+        .filter(|def| def.name != "halt" && def.name != "halt_error");
     let funs = jaq_core::funs()
-        .chain(jaq_std::funs().filter(|fun| fun.0 != "env"))
+        .chain(jaq_std::funs().filter(|fun| fun.0 != "env" && fun.0 != "halt"))
         .chain(jaq_json::funs());
     let arena = Arena::default();
     let modules = Loader::new(defs)
@@ -854,7 +923,9 @@ pub(crate) fn build_correlation_config(
     correlation_event_mode: String,
     max_correlation_events: usize,
     max_state_entries: usize,
+    max_absence_entries: usize,
     max_group_entries: Option<usize>,
+    max_future_skew: &str,
     extra_timestamp_fields: Vec<String>,
     timestamp_fallback: &str,
 ) -> CorrelationConfig {
@@ -865,6 +936,14 @@ pub(crate) fn build_correlation_config(
             process::exit(exit_code::CONFIG_ERROR);
         }
     });
+
+    let max_future_skew = match rsigma_parser::Timespan::parse(max_future_skew) {
+        Ok(ts) => ts.seconds,
+        Err(e) => {
+            eprintln!("Invalid max-future-skew duration '{max_future_skew}': {e}");
+            process::exit(exit_code::CONFIG_ERROR);
+        }
+    };
 
     let action_on_match = action
         .map(|s| {
@@ -887,6 +966,14 @@ pub(crate) fn build_correlation_config(
         _ => rsigma_eval::TimestampFallback::WallClock,
     };
 
+    // The default absence cap follows a lower state cap; only a value the
+    // operator chose can exceed it, and that is refused below.
+    let max_absence_entries = if max_absence_entries == config::defaults::MAX_ABSENCE_ENTRIES {
+        max_absence_entries.min(max_state_entries)
+    } else {
+        max_absence_entries
+    };
+
     let mut config = CorrelationConfig {
         suppress: suppress_secs,
         action_on_match,
@@ -894,7 +981,9 @@ pub(crate) fn build_correlation_config(
         correlation_event_mode: event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        max_future_skew,
         timestamp_fallback: ts_fallback,
         ..Default::default()
     };
@@ -903,6 +992,11 @@ pub(crate) fn build_correlation_config(
         let mut fields = extra_timestamp_fields;
         fields.extend(config.timestamp_fields);
         config.timestamp_fields = fields;
+    }
+
+    if let Err(e) = config.validate() {
+        eprintln!("{e}");
+        process::exit(exit_code::CONFIG_ERROR);
     }
 
     config
@@ -925,11 +1019,13 @@ pub(crate) fn apply_event_filter(
             let input = json_to_val(value);
             let ctx = Ctx::<data::JustLut<Val>>::new(&f.lut, Vars::new([]));
             f.id.run((ctx, input))
-                .map(unwrap_valr)
                 .filter_map(|r| match r {
                     Ok(val) => val_to_json(&val),
-                    Err(e) => {
-                        eprintln!("jq runtime error: {e}");
+                    Err(exn) => {
+                        match exn.get_err() {
+                            Ok(e) => eprintln!("jq runtime error: {e}"),
+                            Err(_) => eprintln!("jq runtime error: the filter stopped"),
+                        }
                         None
                     }
                 })
@@ -1088,6 +1184,10 @@ mod config_default_drift {
             Some(defaults::TIMESTAMP_FALLBACK)
         );
         assert_eq!(
+            daemon_default("max_future_skew").as_deref(),
+            Some(defaults::MAX_FUTURE_SKEW)
+        );
+        assert_eq!(
             daemon_default("buffer_size"),
             Some(defaults::BUFFER_SIZE.to_string())
         );
@@ -1128,6 +1228,10 @@ mod config_default_drift {
             Some(defaults::MAX_STATE_ENTRIES.to_string())
         );
         assert_eq!(
+            daemon_default("max_absence_entries"),
+            Some(defaults::MAX_ABSENCE_ENTRIES.to_string())
+        );
+        assert_eq!(
             daemon_default("state_save_interval"),
             Some(defaults::STATE_SAVE_INTERVAL.to_string())
         );
@@ -1144,6 +1248,50 @@ mod config_default_drift {
         assert_eq!(
             defaults::MAX_STATE_ENTRIES,
             CorrelationConfig::default().max_state_entries
+        );
+    }
+
+    fn caps(max_state_entries: usize, max_absence_entries: usize) -> CorrelationConfig {
+        build_correlation_config(
+            None,
+            None,
+            false,
+            "none".to_string(),
+            10,
+            max_state_entries,
+            max_absence_entries,
+            None,
+            "5m",
+            Vec::new(),
+            "wallclock",
+        )
+    }
+
+    #[test]
+    fn the_default_absence_cap_follows_a_lower_state_cap() {
+        let config = caps(1_000, defaults::MAX_ABSENCE_ENTRIES);
+        assert_eq!(config.max_absence_entries, 1_000);
+        let config = caps(1_000, 500);
+        assert_eq!(config.max_absence_entries, 500);
+        let config = caps(defaults::MAX_STATE_ENTRIES, defaults::MAX_ABSENCE_ENTRIES);
+        assert_eq!(config.max_absence_entries, defaults::MAX_ABSENCE_ENTRIES);
+    }
+
+    #[test]
+    fn max_absence_entries_matches_engine_default() {
+        assert_eq!(
+            defaults::MAX_ABSENCE_ENTRIES,
+            CorrelationConfig::default().max_absence_entries
+        );
+    }
+
+    #[test]
+    fn max_future_skew_matches_engine_default() {
+        assert_eq!(
+            rsigma_parser::Timespan::parse(defaults::MAX_FUTURE_SKEW)
+                .unwrap()
+                .seconds,
+            CorrelationConfig::default().max_future_skew
         );
     }
 }

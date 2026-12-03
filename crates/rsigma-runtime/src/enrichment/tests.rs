@@ -3,7 +3,7 @@
 //! Tests sit at `super::tests` so they share visibility with `mod.rs`'s
 //! crate-private hooks (`clear_builtin_registry`, `EnrichOutcome`, …).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,11 +13,14 @@ use rsigma_eval::{
 use rsigma_parser::{CorrelationType, Level};
 
 use super::{
-    EnrichError, EnrichErrorKind, Enricher, EnricherKind, EnrichmentPipeline, OnError, Scope,
-    TemplateEnricher, TemplateError, empty_key_message, register_builtin, render_enricher_template,
-    render_template, render_webhook_body, validate_template_namespace,
+    Admission, CallHealth, CircuitBreaker, CircuitBreakerConfig, EnrichError, EnrichErrorKind,
+    Enricher, EnricherKind, EnrichmentPipeline, OnBreakerOpen, OnError, ProbeGuard, Scope,
+    SharedOutcome, TemplateEnricher, TemplateError, empty_key_message, register_builtin,
+    render_enricher_template, render_template, render_webhook_body, validate_template_namespace,
 };
-use crate::{EnricherResources, EnrichersFile, NoopMetrics, SourceCache, build_enrichers_full};
+use crate::{
+    EnricherResources, EnrichersFile, MetricsHook, NoopMetrics, SourceCache, build_enrichers_full,
+};
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -45,7 +48,9 @@ fn detection_result() -> EvaluationResult {
                 serde_json::json!("powershell -enc QQA="),
             )],
             event: Some(serde_json::json!({"User": "alice", "Host": "dc01"})),
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -69,7 +74,9 @@ fn correlation_result() -> EvaluationResult {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -257,6 +264,7 @@ fn enrichment_fallback_prefers_a_matched_field_over_the_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![FieldMatch::new("User", serde_json::json!("bob"))],
         event: Some(serde_json::json!({"User": "alice"})),
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.User}", &r),
@@ -271,6 +279,7 @@ fn enrichment_fallback_keeps_a_matched_null() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![FieldMatch::new("User", serde_json::Value::Null)],
         event: Some(serde_json::json!({"User": "alice"})),
+        evaluation: None,
     });
     assert_eq!(render_enricher_template("${detection.fields.User}", &r), "");
 }
@@ -287,6 +296,7 @@ fn enrichment_fallback_reads_an_unmatched_field_from_the_event() {
             "nested": {"x": "deep"},
             "arr": [10, 20],
         })),
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.SourceIp}", &r),
@@ -314,6 +324,7 @@ fn enrichment_fallback_renders_empty_without_an_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![],
         event: None,
+        evaluation: None,
     });
     assert_eq!(
         render_enricher_template("${detection.fields.SourceIp}", &r),
@@ -328,6 +339,7 @@ fn public_renderers_do_not_fall_back_to_the_event() {
         matched_selections: vec!["selection".to_string()],
         matched_fields: vec![],
         event: Some(serde_json::json!({"SourceIp": "203.0.113.7"})),
+        evaluation: None,
     });
     assert_eq!(render_template("${detection.fields.SourceIp}", &r), "");
     assert_eq!(
@@ -427,14 +439,6 @@ enrichers:
     url: "https://example.test/static"
     headers:
       X-Ip: "${detection.fields.SourceIp}"
-"#,
-        r#"
-enrichers:
-  - id: e
-    kind: detection
-    type: command
-    inject_field: out
-    command: ["/bin/echo", "${detection.fields.SourceIp}"]
 "#,
         r#"
 enrichers:
@@ -684,7 +688,7 @@ fn webhook_body_rejects_ocsf_that_is_not_a_whole_json_value() {
         let err =
             super::validate_webhook_body_template(body, EnricherKind::Detection, "x").unwrap_err();
         assert!(
-            matches!(err, TemplateError::MisplacedOcsf { field: "body", .. }),
+            matches!(&err, TemplateError::MisplacedOcsf { field, .. } if field == "body"),
             "{body}: {err}"
         );
     }
@@ -1115,6 +1119,369 @@ async fn timeout_triggers_on_error_policy() {
 }
 
 // ---------------------------------------------------------------------------
+// Concurrency and the failure cache
+// ---------------------------------------------------------------------------
+
+/// A detection whose `User` field selects the behavior of [`KeyedEnricher`].
+fn detection_for(user: &str) -> EvaluationResult {
+    let mut result = detection_result();
+    if let ResultBody::Detection(body) = &mut result.body {
+        body.event = Some(serde_json::json!({ "User": user }));
+    }
+    result
+}
+
+/// Hangs past its timeout for users starting with `slow`, answers after a
+/// short delay otherwise, and counts calls. Names `User` as its request key.
+struct KeyedEnricher {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    timeout: Duration,
+}
+
+fn user_of(result: &EvaluationResult) -> String {
+    result
+        .as_detection()
+        .and_then(|d| d.event.as_ref())
+        .and_then(|e| e.get("User"))
+        .and_then(|u| u.as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[async_trait::async_trait]
+impl Enricher for KeyedEnricher {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        "keyed"
+    }
+    fn inject_field(&self) -> &str {
+        "owner"
+    }
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+    fn scope(&self) -> &Scope {
+        static SCOPE: std::sync::OnceLock<Scope> = std::sync::OnceLock::new();
+        SCOPE.get_or_init(Scope::default)
+    }
+    fn on_error(&self) -> OnError {
+        OnError::Null
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let user = user_of(result);
+        let delay = if user.starts_with("slow") {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(20)
+        };
+        tokio::time::sleep(delay).await;
+        super::inject_enrichment(result, "owner", serde_json::json!(user));
+        Ok(())
+    }
+}
+
+fn keyed(timeout: Duration) -> (Box<dyn Enricher>, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let enricher = KeyedEnricher {
+        calls: calls.clone(),
+        timeout,
+    };
+    (Box::new(enricher), calls)
+}
+
+#[tokio::test]
+async fn timing_out_results_do_not_delay_a_fast_one() {
+    let timeout = Duration::from_millis(300);
+    let (enricher, _) = keyed(timeout);
+    let pipeline =
+        EnrichmentPipeline::new(vec![enricher], 16).with_failure_cache_ttl(Duration::ZERO);
+    let mut results: Vec<_> = (0..8)
+        .map(|i| detection_for(&format!("slow-{i}")))
+        .collect();
+    results.insert(4, detection_for("fast"));
+
+    let started = std::time::Instant::now();
+    pipeline.run(&mut results).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < timeout * 3,
+        "8 timeouts ran one after another: {elapsed:?}"
+    );
+    let owners: Vec<_> = results
+        .iter()
+        .map(|r| r.header.enrichments.as_ref().unwrap()["owner"].clone())
+        .collect();
+    assert_eq!(owners[4], serde_json::json!("fast"));
+    assert!(
+        owners
+            .iter()
+            .enumerate()
+            .all(|(i, o)| i == 4 || o.is_null())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_runs_share_the_concurrency_bound() {
+    let timeout = Duration::from_millis(200);
+    let (enricher, calls) = keyed(timeout);
+    let pipeline =
+        Arc::new(EnrichmentPipeline::new(vec![enricher], 2).with_failure_cache_ttl(Duration::ZERO));
+    assert_eq!(pipeline.max_concurrent(), 2);
+    let started = tokio::time::Instant::now();
+    let runs = (0..4).map(|i| {
+        let pipeline = pipeline.clone();
+        tokio::spawn(async move {
+            let mut results = vec![detection_for(&format!("slow-{i}"))];
+            pipeline.run(&mut results).await;
+            results
+        })
+    });
+    let mut shed = 0;
+    for run in runs.collect::<Vec<_>>() {
+        let results = run.await.unwrap();
+        if results[0].enrichment_status.get("keyed") == Some(&"shed") {
+            assert_eq!(results[0].header.enrichments, None);
+            shed += 1;
+        } else {
+            let owner = &results[0].header.enrichments.as_ref().unwrap()["owner"];
+            assert!(owner.is_null(), "{owner}");
+        }
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "only two calls run at once; the others are shed waiting for a permit"
+    );
+    assert_eq!(shed, 2);
+    assert_eq!(
+        started.elapsed(),
+        timeout,
+        "waiting counts against the timeout"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_key_is_short_circuited_within_the_ttl() {
+    let timeout = Duration::from_millis(200);
+    let (enricher, calls) = keyed(timeout);
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 1);
+    let mut results: Vec<_> = (0..6).map(|_| detection_for("slow-upstream")).collect();
+    results.push(detection_for("fast"));
+
+    let started = std::time::Instant::now();
+    pipeline.run(&mut results).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one timeout, one fast call"
+    );
+    assert!(elapsed < timeout * 3, "{elapsed:?}");
+    for result in &results[..6] {
+        assert!(result.header.enrichments.as_ref().unwrap()["owner"].is_null());
+    }
+    assert_eq!(
+        results[6].header.enrichments.as_ref().unwrap()["owner"],
+        serde_json::json!("fast")
+    );
+}
+
+#[tokio::test]
+async fn identical_requests_in_flight_share_one_call() {
+    let (enricher, calls) = keyed(Duration::from_millis(200));
+    let pipeline =
+        EnrichmentPipeline::new(vec![enricher], 16).with_failure_cache_ttl(Duration::ZERO);
+    let mut results: Vec<_> = (0..5).map(|_| detection_for("slow-same")).collect();
+    results.extend((0..5).map(|_| detection_for("fast-same")));
+    pipeline.run(&mut results).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    for result in &results[..5] {
+        assert!(result.header.enrichments.as_ref().unwrap()["owner"].is_null());
+    }
+    for result in &results[5..] {
+        assert_eq!(
+            result.header.enrichments.as_ref().unwrap()["owner"],
+            serde_json::json!("fast-same")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_follower_makes_the_call_when_the_leader_goes_away() {
+    let in_flight = Arc::new(super::InFlight::default());
+    let key = [7u8; 32];
+    let super::Flight::Leader(guard) = in_flight.join(key) else {
+        panic!("the first caller leads");
+    };
+    let super::Flight::Follower(rx) = in_flight.join(key) else {
+        panic!("the second caller follows");
+    };
+    drop(guard);
+    assert!(super::wait_for_leader(rx).await.is_none());
+    assert!(matches!(in_flight.join(key), super::Flight::Leader(_)));
+
+    let super::Flight::Leader(guard) = in_flight.join([8u8; 32]) else {
+        panic!("a new key leads");
+    };
+    let super::Flight::Follower(rx) = in_flight.join([8u8; 32]) else {
+        panic!("follows");
+    };
+    guard.publish(SharedOutcome::Done(Some(serde_json::json!(1))));
+    assert!(matches!(
+        super::wait_for_leader(rx).await,
+        Some(SharedOutcome::Done(Some(v))) if v == serde_json::json!(1)
+    ));
+}
+
+#[tokio::test]
+async fn failure_cache_expires_and_can_be_turned_off() {
+    let timeout = Duration::from_millis(50);
+    let (enricher, calls) = keyed(timeout);
+    let pipeline =
+        EnrichmentPipeline::new(vec![enricher], 1).with_failure_cache_ttl(Duration::ZERO);
+    let mut results: Vec<_> = (0..3).map(|_| detection_for("slow")).collect();
+    pipeline.run(&mut results).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    let (enricher, calls) = keyed(timeout);
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 1)
+        .with_failure_cache_ttl(Duration::from_millis(100));
+    pipeline.run(&mut vec![detection_for("slow")]).await;
+    pipeline.run(&mut vec![detection_for("slow")]).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    pipeline.run(&mut vec![detection_for("slow")]).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn misses_are_not_short_circuited() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct Missing(Arc<std::sync::atomic::AtomicUsize>, Scope);
+    #[async_trait::async_trait]
+    impl Enricher for Missing {
+        fn kind(&self) -> EnricherKind {
+            EnricherKind::Detection
+        }
+        fn id(&self) -> &str {
+            "missing"
+        }
+        fn inject_field(&self) -> &str {
+            "x"
+        }
+        fn scope(&self) -> &Scope {
+            &self.1
+        }
+        fn request_key(&self, _: &EvaluationResult) -> Option<String> {
+            Some("same".to_string())
+        }
+        async fn enrich(&self, _: &mut EvaluationResult) -> Result<(), EnrichError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(EnrichError {
+                enricher_id: "missing".to_string(),
+                kind: EnrichErrorKind::Miss("none".to_string()),
+            })
+        }
+    }
+    let pipeline =
+        EnrichmentPipeline::new(vec![Box::new(Missing(calls.clone(), Scope::default()))], 1);
+    pipeline
+        .run(&mut vec![detection_result(), detection_result()])
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn io_enrichers_key_failures_by_their_rendered_request() {
+    let yaml = r#"
+enrichers:
+  - id: owner_api
+    kind: detection
+    type: http
+    url: "https://cmdb.example/users/${detection.event.User}"
+    headers: { X-Host: "${detection.event.Host}" }
+    inject_field: owner
+  - id: owner_cmd
+    kind: detection
+    type: command
+    command: ["/usr/bin/lookup"]
+    env: { USER_NAME: "${detection.event.User}" }
+    inject_field: owner
+  - id: runbook
+    kind: detection
+    type: template
+    template: "https://wiki/${detection.rule.id}"
+    inject_field: runbook
+"#;
+    let file: EnrichersFile = yaml_serde::from_str(yaml).unwrap();
+    let pipeline = crate::build_enrichers(file).unwrap();
+    let alice = detection_result();
+    let mut bob = detection_result();
+    if let ResultBody::Detection(body) = &mut bob.body {
+        body.event = Some(serde_json::json!({"User": "bob", "Host": "dc01"}));
+    }
+    let keys: Vec<_> = pipeline
+        .enrichers()
+        .map(|e| (e.request_key(&alice), e.request_key(&bob)))
+        .collect();
+    let (http_alice, http_bob) = &keys[0];
+    assert!(http_alice.as_ref().unwrap().contains("users/alice"));
+    assert!(http_alice.as_ref().unwrap().contains("X-Host:dc01"));
+    assert_ne!(http_alice, http_bob);
+    let (cmd_alice, cmd_bob) = &keys[1];
+    assert!(cmd_alice.as_ref().unwrap().contains("alice"));
+    assert_ne!(cmd_alice, cmd_bob);
+    assert_eq!(keys[2], (None, None), "a template does no I/O");
+}
+
+#[tokio::test]
+async fn dropped_results_keep_the_order_of_the_rest() {
+    struct DropUser(Scope);
+    #[async_trait::async_trait]
+    impl Enricher for DropUser {
+        fn kind(&self) -> EnricherKind {
+            EnricherKind::Detection
+        }
+        fn id(&self) -> &str {
+            "drop"
+        }
+        fn inject_field(&self) -> &str {
+            "x"
+        }
+        fn scope(&self) -> &Scope {
+            &self.0
+        }
+        fn on_error(&self) -> OnError {
+            OnError::Drop
+        }
+        async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+            if user_of(result).starts_with("drop") {
+                return Err(EnrichError {
+                    enricher_id: "drop".to_string(),
+                    kind: EnrichErrorKind::Fetch("refused".to_string()),
+                });
+            }
+            Ok(())
+        }
+    }
+    let users = ["a", "drop-1", "b", "c", "drop-2", "d"];
+    let mut results: Vec<_> = users.iter().map(|u| detection_for(u)).collect();
+    EnrichmentPipeline::new(vec![Box::new(DropUser(Scope::default()))], 4)
+        .run(&mut results)
+        .await;
+    let kept: Vec<_> = results.iter().map(user_of).collect();
+    assert_eq!(kept, ["a", "b", "c", "d"]);
+}
+
+// ---------------------------------------------------------------------------
 // register_builtin / lookup_builtin
 // ---------------------------------------------------------------------------
 //
@@ -1346,6 +1713,53 @@ async fn cached_miss_status_counts_as_an_http_cache_hit() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http_header_values_cannot_carry_control_characters() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!("owner")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let enricher = super::HttpEnricher::new(
+        "cmdb".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        "GET".to_string(),
+        server.uri(),
+        vec![("X-Host".to_string(), "${detection.event.Host}".to_string())],
+        None,
+        Duration::from_secs(5),
+        OnError::Skip,
+        Scope::default(),
+        None,
+        crate::build_default_http_client().unwrap(),
+        crate::HttpResponseCache::new(Duration::from_secs(60)),
+    );
+    let mut result = detection_result();
+    if let ResultBody::Detection(body) = &mut result.body {
+        body.event = Some(serde_json::json!({"Host": "dc01\r\nX-Injected: 1"}));
+    }
+    let pipeline = EnrichmentPipeline::new(vec![Box::new(enricher)], 1);
+    let mut results = vec![result];
+    pipeline.run(&mut results).await;
+
+    assert_eq!(
+        results[0].header.enrichments.as_ref().unwrap()["owner"],
+        "owner"
+    );
+    let requests = server.received_requests().await.unwrap();
+    let headers = &requests[0].headers;
+    assert!(headers.get("x-injected").is_none(), "{headers:?}");
+    assert_eq!(
+        headers.get("x-host").unwrap().to_str().unwrap(),
+        "dc01  X-Injected: 1"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_null_result_is_a_success_not_a_miss() {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1511,4 +1925,905 @@ enrichers:
     assert_eq!(raw["type"], "passive_dns");
     assert_eq!(raw["timeout_ms"], 3000);
     assert!(raw.get("timeout").is_none());
+}
+
+/// Never answers within its timeout, for every key, and counts calls.
+struct DeadUpstream {
+    id: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    scope: Scope,
+}
+
+#[async_trait::async_trait]
+impl Enricher for DeadUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn inject_field(&self) -> &str {
+        "dead"
+    }
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn on_error(&self) -> OnError {
+        OnError::Null
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, _result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::pending().await
+    }
+}
+
+/// Answers at once for rules it is scoped to.
+struct FastUpstream {
+    scope: Scope,
+}
+
+#[async_trait::async_trait]
+impl Enricher for FastUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        "fast"
+    }
+    fn inject_field(&self) -> &str {
+        "fast"
+    }
+    fn scope(&self) -> &Scope {
+        &self.scope
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        super::inject_enrichment(result, "fast", serde_json::json!(true));
+        Ok(())
+    }
+}
+
+fn detection_for_rule(rule: &str, user: &str) -> EvaluationResult {
+    let mut result = detection_for(user);
+    result.header.rule_id = Some(rule.to_string());
+    result
+}
+
+#[derive(Default)]
+struct CircuitMetrics {
+    changes: parking_lot::Mutex<Vec<(String, bool)>>,
+    short_circuits: std::sync::atomic::AtomicUsize,
+}
+
+impl MetricsHook for CircuitMetrics {
+    fn on_parse_error(&self) {}
+    fn on_events_processed(&self, _: u64) {}
+    fn on_detection_matches(&self, _: u64) {}
+    fn on_correlation_matches(&self, _: u64) {}
+    fn observe_processing_latency(&self, _: f64) {}
+    fn on_input_queue_depth_change(&self, _: i64) {}
+    fn on_back_pressure(&self) {}
+    fn observe_batch_size(&self, _: u64) {}
+    fn on_output_queue_depth_change(&self, _: i64) {}
+    fn observe_pipeline_latency(&self, _: f64) {}
+    fn set_correlation_state_entries(&self, _: u64) {}
+    fn on_enrichment_circuit(&self, enricher_id: &str, open: bool) {
+        self.changes.lock().push((enricher_id.to_string(), open));
+    }
+    fn on_enrichment_short_circuit(&self, _enricher_id: &str) {
+        self.short_circuits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Distinct keys against a dead upstream, interleaved with detections that
+/// use a fast enricher, run the way the daemon's sink runs them: each batch
+/// in its own task, handed back as it finishes.
+#[tokio::test(start_paused = true)]
+async fn a_dead_upstream_does_not_delay_detections_that_do_not_use_it() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead = DeadUpstream {
+        id: "dns",
+        calls: calls.clone(),
+        scope: Scope::new(vec!["slow-rule".into()], vec![], vec![]).unwrap(),
+    };
+    let fast = FastUpstream {
+        scope: Scope::new(vec!["fast-rule".into()], vec![], vec![]).unwrap(),
+    };
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![Box::new(dead), Box::new(fast)], 16)
+            .with_metrics(metrics.clone()),
+    );
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 8);
+
+    let started = tokio::time::Instant::now();
+    let mut batches = futures_util::stream::FuturesUnordered::new();
+    for i in 0..60 {
+        let (rule, user) = if i % 2 == 0 {
+            ("slow-rule", format!("random-{i}.example"))
+        } else {
+            ("fast-rule", format!("user-{i}"))
+        };
+        let pipeline = pipeline.clone();
+        let sent = tokio::time::Instant::now();
+        batches.push(tokio::spawn(async move {
+            let mut results = vec![detection_for_rule(rule, &user)];
+            pipeline.run(&mut results).await;
+            (rule, sent.elapsed(), results)
+        }));
+        tokio::time::sleep(Duration::from_millis(330)).await;
+    }
+    use futures_util::StreamExt;
+    let mut fast_delays = Vec::new();
+    while let Some(done) = batches.next().await {
+        let (rule, delay, results) = done.unwrap();
+        if rule == "fast-rule" {
+            assert_eq!(
+                results[0].header.enrichments.as_ref().unwrap()["fast"],
+                serde_json::json!(true)
+            );
+            fast_delays.push(delay);
+        }
+    }
+    assert_eq!(fast_delays.len(), 30);
+    assert!(
+        fast_delays.iter().all(|d| *d < Duration::from_secs(1)),
+        "a fast detection waited behind the dead upstream: {fast_delays:?}"
+    );
+    let changes = metrics.changes.lock().clone();
+    assert_eq!(
+        changes.first(),
+        Some(&("dns".to_string(), true)),
+        "{changes:?}"
+    );
+    assert!(
+        metrics
+            .short_circuits
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) < 30,
+        "the open breaker stops calls to the dead upstream"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+fn breaker(failures: u32) -> CircuitBreaker {
+    CircuitBreaker::new(CircuitBreakerConfig {
+        failures,
+        window: Duration::from_secs(10),
+        cooldown: Duration::from_secs(30),
+        on_open: OnBreakerOpen::Deliver,
+    })
+}
+
+#[test]
+fn call_health_classes() {
+    let timeout = Duration::from_secs(4);
+    let err = |kind| {
+        Err(EnrichError {
+            enricher_id: "e".into(),
+            kind,
+        })
+    };
+    let fast = Duration::from_secs(1);
+    let slow = Duration::from_secs(3);
+    assert_eq!(
+        CallHealth::of(&Ok(()), fast, timeout, false),
+        CallHealth::Ok
+    );
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, false),
+        CallHealth::Slow
+    );
+    for kind in [
+        EnrichErrorKind::Timeout,
+        EnrichErrorKind::Fetch("HTTP 503".into()),
+    ] {
+        assert_eq!(
+            CallHealth::of(&err(kind), fast, timeout, false),
+            CallHealth::UpstreamFailure
+        );
+    }
+    for kind in [
+        EnrichErrorKind::Rejected("HTTP 404".into()),
+        EnrichErrorKind::Miss("none".into()),
+        EnrichErrorKind::Parse("JSON".into()),
+    ] {
+        assert_eq!(
+            CallHealth::of(&err(kind), slow, timeout, false),
+            CallHealth::RequestFailure
+        );
+    }
+
+    // When the request controls how long a call takes, only a fetch failure
+    // is the upstream's.
+    assert_eq!(CallHealth::of(&Ok(()), fast, timeout, true), CallHealth::Ok);
+    assert_eq!(
+        CallHealth::of(&Ok(()), slow, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(&err(EnrichErrorKind::Timeout), timeout, timeout, true),
+        CallHealth::RequestFailure
+    );
+    assert_eq!(
+        CallHealth::of(
+            &err(EnrichErrorKind::Fetch("io".into())),
+            fast,
+            timeout,
+            true
+        ),
+        CallHealth::UpstreamFailure
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_opens_on_a_majority_of_unhealthy_recent_calls() {
+    let now = tokio::time::Instant::now();
+    let b = breaker(10);
+    for _ in 0..19 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true),
+        "20 calls, all unhealthy"
+    );
+
+    let b = breaker(10);
+    for _ in 0..30 {
+        assert_eq!(b.record(CallHealth::RequestFailure, false, now), None);
+    }
+    for _ in 0..29 {
+        assert_eq!(b.record(CallHealth::Slow, false, now), None);
+    }
+    assert_eq!(
+        b.record(CallHealth::Slow, false, now),
+        Some(true),
+        "30 healthy and 30 slow calls"
+    );
+
+    let b = breaker(10);
+    for i in 0..200 {
+        let health = if i % 3 == 0 {
+            CallHealth::UpstreamFailure
+        } else {
+            CallHealth::Ok
+        };
+        assert_eq!(b.record(health, false, now), None, "a third unhealthy");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_forgets_calls_outside_the_window_and_the_oldest_past_100() {
+    let now = tokio::time::Instant::now();
+    let b = breaker(10);
+    for _ in 0..19 {
+        b.record(CallHealth::UpstreamFailure, false, now);
+    }
+    assert_eq!(
+        b.record(
+            CallHealth::UpstreamFailure,
+            false,
+            now + Duration::from_secs(11)
+        ),
+        None,
+        "the earlier failures left the window"
+    );
+
+    let b = breaker(10);
+    for _ in 0..20 {
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..40 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..100 {
+        assert_eq!(b.record(CallHealth::Ok, false, now), None);
+    }
+    for _ in 0..49 {
+        assert_eq!(
+            b.record(CallHealth::UpstreamFailure, false, now),
+            None,
+            "the earlier failures were pushed out by the healthy calls"
+        );
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_raises_the_unhealthy_calls_needed() {
+    let now = tokio::time::Instant::now();
+    let b = breaker(40);
+    for _ in 0..39 {
+        assert_eq!(b.record(CallHealth::UpstreamFailure, false, now), None);
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, now),
+        Some(true)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_lets_one_probe_through_after_the_cooldown() {
+    let b = breaker(10);
+    let opened = tokio::time::Instant::now();
+    for _ in 0..19 {
+        b.record(CallHealth::UpstreamFailure, false, opened);
+    }
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, opened),
+        Some(true)
+    );
+    assert!(matches!(b.admit(opened), Admission::Reject));
+    assert_eq!(
+        b.record(CallHealth::UpstreamFailure, false, opened),
+        None,
+        "a call admitted before the breaker opened does not change it"
+    );
+
+    let later = opened + Duration::from_secs(30);
+    assert!(matches!(b.admit(later), Admission::Probe));
+    assert!(
+        matches!(b.admit(later), Admission::Reject),
+        "one probe at a time"
+    );
+    assert_eq!(b.record(CallHealth::Slow, true, later), Some(true));
+    assert!(matches!(b.admit(later), Admission::Reject));
+
+    let again = later + Duration::from_secs(30);
+    assert!(matches!(b.admit(again), Admission::Probe));
+    assert_eq!(
+        b.record(CallHealth::RequestFailure, true, again),
+        Some(false),
+        "a refused request means the upstream answers"
+    );
+    assert!(matches!(b.admit(again), Admission::Call));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_probe_frees_the_probe_slot() {
+    let b = breaker(1);
+    let now = tokio::time::Instant::now();
+    for _ in 0..20 {
+        b.record(CallHealth::UpstreamFailure, false, now);
+    }
+    let later = now + Duration::from_secs(30);
+    assert!(matches!(b.admit(later), Admission::Probe));
+    drop(ProbeGuard {
+        breaker: &b,
+        recorded: false,
+    });
+    assert!(matches!(b.admit(later), Admission::Probe));
+}
+
+/// Succeeds for every key, after `delay`.
+struct DelayedUpstream {
+    delay: Duration,
+    timeout: Duration,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    on_error: OnError,
+}
+
+#[async_trait::async_trait]
+impl Enricher for DelayedUpstream {
+    fn kind(&self) -> EnricherKind {
+        EnricherKind::Detection
+    }
+    fn id(&self) -> &str {
+        "delayed"
+    }
+    fn inject_field(&self) -> &str {
+        "owner"
+    }
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+    fn scope(&self) -> &Scope {
+        static SCOPE: std::sync::OnceLock<Scope> = std::sync::OnceLock::new();
+        SCOPE.get_or_init(Scope::default)
+    }
+    fn on_error(&self) -> OnError {
+        self.on_error
+    }
+    fn request_key(&self, result: &EvaluationResult) -> Option<String> {
+        Some(user_of(result))
+    }
+    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        super::inject_enrichment(result, "owner", serde_json::json!(user_of(result)));
+        Ok(())
+    }
+}
+
+fn owner_of(result: &EvaluationResult) -> Option<&serde_json::Value> {
+    result.header.enrichments.as_ref()?.get("owner")
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_successes_open_the_breaker() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let timeout = Duration::from_secs(1);
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(DelayedUpstream {
+            delay: timeout * 9 / 10,
+            timeout,
+            calls: calls.clone(),
+            on_error: OnError::Null,
+        })],
+        16,
+    );
+    let mut delivered = Vec::new();
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        delivered.push(results.remove(0));
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 20);
+    assert_eq!(
+        owner_of(&delivered[19]),
+        Some(&serde_json::json!("user-19"))
+    );
+    assert_eq!(
+        delivered[20].enrichment_status.get("delayed"),
+        Some(&"skipped"),
+        "the open breaker skips the call and the result is delivered"
+    );
+    assert_eq!(owner_of(&delivered[20]), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_waits_out_the_queue_timeout_is_shed_not_failed() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let timeout = Duration::from_secs(1);
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(
+            vec![Box::new(DelayedUpstream {
+                delay: timeout / 4,
+                timeout,
+                calls: calls.clone(),
+                on_error: OnError::Drop,
+            })],
+            1,
+        )
+        .with_queue_timeout(Some(Duration::from_millis(100))),
+    );
+    let runs: Vec<_> = (0..2)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("user-{i}"))];
+                pipeline.run(&mut results).await;
+                results
+            })
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for run in runs {
+        let results = run.await.unwrap();
+        assert_eq!(results.len(), 1, "a shed result is delivered, not dropped");
+        outcomes.push((
+            owner_of(&results[0]).cloned(),
+            results[0].enrichment_status.clone(),
+        ));
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    outcomes.sort_by_key(|(owner, _)| owner.is_none());
+    assert_eq!(
+        outcomes,
+        [
+            (Some(serde_json::json!("user-0")), BTreeMap::new()),
+            (None, BTreeMap::from([("delayed".to_string(), "shed")])),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shed_marks_every_enricher_that_calls_out_and_applies() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pipeline = EnrichmentPipeline::new(
+        vec![
+            Box::new(DeadUpstream {
+                id: "dead",
+                calls: calls.clone(),
+                scope: Scope::default(),
+            }),
+            Box::new(template_enricher(
+                "cor",
+                EnricherKind::Correlation,
+                "cor",
+                "x",
+            )),
+        ],
+        4,
+    );
+    let mut results = vec![detection_result(), correlation_result()];
+    assert!(pipeline.applies_to(&results[0]));
+    pipeline.shed(&mut results, Duration::ZERO).await;
+    assert_eq!(
+        results[0].enrichment_status,
+        BTreeMap::from([("dead".to_string(), "shed")])
+    );
+    assert!(results[0].header.enrichments.is_none());
+    assert!(results[1].enrichment_status.is_empty());
+    assert_eq!(
+        results[1].header.enrichments.as_ref().unwrap()["cor"],
+        serde_json::json!("x")
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let scoped = EnrichmentPipeline::new(
+        vec![Box::new(DeadUpstream {
+            id: "dead",
+            calls: Arc::default(),
+            scope: Scope::new(vec!["other-rule".into()], vec![], vec![]).unwrap(),
+        })],
+        4,
+    );
+    assert!(!scoped.applies_to(&detection_result()));
+}
+
+/// Open the breaker of a `delayed` enricher with slow successes, then
+/// enrich one detection per user, each skipped by the open breaker.
+async fn skipped_detections(users: &[&str]) -> Vec<EvaluationResult> {
+    let timeout = Duration::from_secs(1);
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(DelayedUpstream {
+            delay: timeout * 9 / 10,
+            timeout,
+            calls: Arc::default(),
+            on_error: OnError::Null,
+        })],
+        16,
+    );
+    for i in 0..20 {
+        let mut results = vec![detection_for(&format!("warmup-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    let mut skipped = Vec::new();
+    for user in users {
+        let mut results = vec![detection_for(user)];
+        pipeline.run(&mut results).await;
+        skipped.extend(results);
+    }
+    skipped
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_result_has_no_enrichment_field() {
+    use crate::alert_pipeline::{MatchOp, MatcherSet, MatcherSpec, Selector};
+
+    let skipped = skipped_detections(&["alice"]).await;
+    let result = &skipped[0];
+    assert_eq!(
+        Selector::parse("enrichment.owner").unwrap().resolve(result),
+        None
+    );
+    for (op, value) in [(MatchOp::Ne, ""), (MatchOp::ReMatch, ".+")] {
+        let set = MatcherSet::compile(&[MatcherSpec {
+            selector: "enrichment.owner".to_string(),
+            op,
+            value: value.to_string(),
+        }])
+        .unwrap();
+        assert!(!set.matches(result), "enrichment.owner {op:?} {value:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn skipped_results_from_two_entities_not_grouped() {
+    use crate::alert_pipeline::{AlertPipelineState, parse_alert_pipeline_config};
+
+    let alert_pipeline = parse_alert_pipeline_config(
+        "group:\n  mode: entity_graph\n  entities: [enrichment.owner]\n",
+    )
+    .unwrap();
+    let mut state = AlertPipelineState::default();
+    let mut incidents = Vec::new();
+    for (now, result) in skipped_detections(&["alice", "bob"])
+        .await
+        .into_iter()
+        .enumerate()
+    {
+        let kept = alert_pipeline.process(vec![result], &mut state, now as i64, &NoopMetrics);
+        incidents.push(kept[0].header.enrichments.as_ref().unwrap()["incident_id"].clone());
+    }
+    assert_ne!(
+        incidents[0], incidents[1],
+        "two entities skipped by the same breaker share no entity value"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_recorded_in_enrichment_status() {
+    let skipped = skipped_detections(&["alice"]).await;
+    let json = serde_json::to_value(&skipped[0]).unwrap();
+    assert_eq!(
+        json["enrichment_status"],
+        serde_json::json!({"delayed": "skipped"})
+    );
+
+    let pipeline = EnrichmentPipeline::new(
+        vec![Box::new(DeadUpstream {
+            id: "dead",
+            calls: Arc::default(),
+            scope: Scope::default(),
+        })],
+        4,
+    );
+    let mut results = vec![detection_result()];
+    pipeline.shed(&mut results, Duration::ZERO).await;
+    let json = serde_json::to_value(&results[0]).unwrap();
+    assert_eq!(
+        json["enrichment_status"],
+        serde_json::json!({"dead": "shed"})
+    );
+    assert!(json.get("enrichments").is_none(), "{json}");
+
+    let json = serde_json::to_value(detection_result()).unwrap();
+    assert!(json.get("enrichment_status").is_none(), "{json}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queue_timeout_lets_calls_wait_longer_for_a_permit() {
+    let timeout = Duration::from_millis(200);
+    let (enricher, calls) = keyed(timeout);
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![enricher], 2)
+            .with_failure_cache_ttl(Duration::ZERO)
+            .with_queue_timeout(Some(Duration::from_secs(1))),
+    );
+    let started = tokio::time::Instant::now();
+    let runs: Vec<_> = (0..4)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("slow-{i}"))];
+                pipeline.run(&mut results).await;
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.unwrap();
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(
+        started.elapsed(),
+        timeout * 2,
+        "queued calls ran after the first two"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_enricher_holds_at_most_its_share_of_the_pool() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dead = DeadUpstream {
+        id: "dead",
+        calls: calls.clone(),
+        scope: Scope::default(),
+    };
+    let pipeline = Arc::new(
+        EnrichmentPipeline::new(vec![Box::new(dead)], 16)
+            .with_max_concurrent_per_enricher(3)
+            .with_circuit_breaker(CircuitBreakerConfig {
+                failures: 0,
+                ..CircuitBreakerConfig::default()
+            })
+            .with_failure_cache_ttl(Duration::ZERO),
+    );
+    let runs: Vec<_> = (0..10)
+        .map(|i| {
+            let pipeline = pipeline.clone();
+            tokio::spawn(async move {
+                let mut results = vec![detection_for(&format!("key-{i}"))];
+                pipeline.run(&mut results).await;
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.unwrap();
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn the_default_share_divides_the_pool_among_enrichers_that_call_out() {
+    let dead = |id| -> Box<dyn Enricher> {
+        Box::new(DeadUpstream {
+            id,
+            calls: Arc::default(),
+            scope: Scope::default(),
+        })
+    };
+    let template: Box<dyn Enricher> = Box::new(TemplateEnricher::new(
+        "t".into(),
+        EnricherKind::Detection,
+        "t".into(),
+        "x".into(),
+        Duration::from_secs(1),
+        OnError::Skip,
+        Scope::default(),
+    ));
+    let pipeline = EnrichmentPipeline::new(vec![dead("a"), dead("b"), template], 16);
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 8);
+    let pipeline =
+        EnrichmentPipeline::new(vec![dead("a")], 16).with_max_concurrent_per_enricher(64);
+    assert_eq!(pipeline.max_concurrent_per_enricher(), 16);
+}
+
+fn http_owner_enricher(url: String) -> Box<dyn Enricher> {
+    Box::new(super::HttpEnricher::new(
+        "cmdb".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        "GET".to_string(),
+        url,
+        Vec::new(),
+        None,
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        None,
+        crate::build_default_http_client().unwrap(),
+        crate::HttpResponseCache::new(Duration::ZERO),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_oversize_url_never_opens_breaker() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // An upstream that fails requests with a long URL as a server error.
+    let server = MockServer::start().await;
+    Mock::given(|request: &wiremock::Request| request.url.as_str().len() > 8 * 1024)
+        .respond_with(ResponseTemplate::new(502))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!("owner")))
+        .mount(&server)
+        .await;
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(
+        vec![http_owner_enricher(format!(
+            "{}/owner?user=${{detection.event.User}}",
+            server.uri()
+        ))],
+        4,
+    )
+    .with_metrics(metrics.clone());
+    for i in 0..30 {
+        for j in 0..2 {
+            let mut results = vec![detection_for(&format!("{i}-{j}-{}", "a".repeat(9000)))];
+            pipeline.run(&mut results).await;
+            assert_eq!(results.len(), 1);
+        }
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        assert_eq!(
+            owner_of(&results[0]),
+            Some(&serde_json::json!("owner")),
+            "user-{i} was not enriched"
+        );
+    }
+    assert!(metrics.changes.lock().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 30, "no oversize request was sent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_5xx_still_opens_breaker() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(
+        vec![http_owner_enricher(format!(
+            "{}/owner?user=${{detection.event.User}}",
+            server.uri()
+        ))],
+        4,
+    )
+    .with_metrics(metrics.clone());
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    assert_eq!(
+        metrics.changes.lock().clone(),
+        vec![("cmdb".to_string(), true)]
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 20);
+}
+
+#[cfg(unix)]
+fn echo_user_enricher(program: &str) -> Box<dyn Enricher> {
+    Box::new(super::CommandEnricher::new(
+        "echo".to_string(),
+        EnricherKind::Detection,
+        "owner".to_string(),
+        vec![
+            program.to_string(),
+            "-c".to_string(),
+            "printf '%s' \"$USER_NAME\"".to_string(),
+        ],
+        HashMap::from([(
+            "USER_NAME".to_string(),
+            "${detection.event.User}".to_string(),
+        )]),
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        super::OutputFormat::Raw,
+    ))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn command_nul_or_oversize_arg_never_opens_breaker() {
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline = EnrichmentPipeline::new(vec![echo_user_enricher("/bin/sh")], 4)
+        .with_metrics(metrics.clone());
+    for i in 0..30 {
+        for bad in [
+            format!("nul-{i}\0x"),
+            format!("{i}-{}", "a".repeat(2 << 20)),
+        ] {
+            let mut results = vec![detection_for(&bad)];
+            pipeline.run(&mut results).await;
+            assert_eq!(owner_of(&results[0]), Some(&serde_json::Value::Null));
+        }
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+        assert_eq!(
+            owner_of(&results[0]),
+            Some(&serde_json::json!(format!("user-{i}"))),
+            "user-{i} was not enriched"
+        );
+    }
+    assert!(metrics.changes.lock().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn command_missing_binary_opens_breaker() {
+    let metrics = Arc::new(CircuitMetrics::default());
+    let pipeline =
+        EnrichmentPipeline::new(vec![echo_user_enricher("/nonexistent/rsigma-enricher")], 4)
+            .with_metrics(metrics.clone());
+    for i in 0..30 {
+        let mut results = vec![detection_for(&format!("user-{i}"))];
+        pipeline.run(&mut results).await;
+    }
+    assert_eq!(
+        metrics.changes.lock().clone(),
+        vec![("echo".to_string(), true)]
+    );
+    assert_eq!(
+        metrics
+            .short_circuits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        10
+    );
 }

@@ -7,29 +7,35 @@
 //!
 //! - `rule` — the rule id, falling back to the rule title.
 //! - `level` — the severity, lowercased (`high`, `critical`, ...).
-//! - `event.<path>` — a dotted path into the retained event JSON. Resolves to
-//!   nothing unless the event was retained (`--include-event` or per-rule
-//!   `rsigma.include_event`).
+//! - `event.<path>`: a field of the retained event JSON, looked up the way
+//!   the matcher looks it up ([`rsigma_eval::json_field`]): a literal dotted
+//!   key first, then the nested path. Resolves to nothing unless the event
+//!   was retained (`--include-event` or per-rule `rsigma.include_event`).
 //! - `match.<field>` — the value of a matched field (detection results only).
 //! - `enrichment.<path>` — a dotted path into `header.enrichments`.
 //! - `correlation.group_key.<field>` — a group-by value (correlation results
 //!   only).
 //!
-//! A selector that resolves to nothing yields `None`; the fingerprint treats
-//! that as an explicit null marker, and entity extraction contributes nothing.
+//! A selector that resolves to nothing yields `None`. Dedup and grouping
+//! identities keep it apart from every resolved value, including JSON `null`;
+//! entity extraction skips it, and skips a `null` too.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 use rsigma_eval::{EvaluationResult, ResultBody};
 use serde_json::Value;
 
 /// A parsed field selector over the [`EvaluationResult`] namespace.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Selector {
     /// `rule`: the rule id, falling back to the rule title.
     Rule,
     /// `level`: the severity, lowercased.
     Level,
-    /// `event.<path>`: a dotted path into the retained event JSON.
-    Event(Vec<String>),
+    /// `event.<path>`: a field of the retained event JSON, by the matcher's
+    /// field path.
+    Event(String),
     /// `match.<field>`: a matched field value (detection only).
     Match(String),
     /// `enrichment.<path>`: a dotted path into `header.enrichments`.
@@ -79,11 +85,10 @@ impl Selector {
             return Ok(Selector::CorrelationGroupKey(rest.to_string()));
         }
         if let Some(rest) = s.strip_prefix("event.") {
-            let path = split_path(rest);
-            if path.is_empty() {
+            if rest.is_empty() {
                 return Err(err("empty event path"));
             }
-            return Ok(Selector::Event(path));
+            return Ok(Selector::Event(rest.to_string()));
         }
         if let Some(rest) = s.strip_prefix("match.") {
             if rest.is_empty() {
@@ -110,7 +115,7 @@ impl Selector {
         match self {
             Selector::Rule => "rule".to_string(),
             Selector::Level => "level".to_string(),
-            Selector::Event(path) => format!("event.{}", path.join(".")),
+            Selector::Event(path) => format!("event.{path}"),
             Selector::Match(field) => format!("match.{field}"),
             Selector::Enrichment(path) => format!("enrichment.{}", path.join(".")),
             Selector::CorrelationGroupKey(field) => format!("correlation.group_key.{field}"),
@@ -138,7 +143,7 @@ impl Selector {
                     ResultBody::Detection(d) => d.event.as_ref()?,
                     ResultBody::Correlation(_) => return None,
                 };
-                dig(event, path).cloned()
+                rsigma_eval::json_field(event, path).map(|v| v.to_json())
             }
             Selector::Match(field) => match &result.body {
                 ResultBody::Detection(d) => d
@@ -167,23 +172,94 @@ impl Selector {
             },
         }
     }
+
+    /// Whether this selector reads the field of an enricher that `result`'s
+    /// `enrichment_status` lists as skipped or shed. `enrichment_fields` maps
+    /// each `inject_field` path to its enricher id; the longest prefix of an
+    /// `enrichment.<path>` selector found there names the enricher.
+    pub(crate) fn reads_unenriched(
+        &self,
+        result: &EvaluationResult,
+        enrichment_fields: &HashMap<Vec<String>, String>,
+    ) -> bool {
+        let Selector::Enrichment(path) = self else {
+            return false;
+        };
+        if result.enrichment_status.is_empty() {
+            return false;
+        }
+        (1..=path.len())
+            .rev()
+            .find_map(|len| enrichment_fields.get(&path[..len]))
+            .is_some_and(|id| result.enrichment_status.contains_key(id))
+    }
+
+    /// Resolve this selector to the text matchers compare: a string value
+    /// as itself, borrowed from the result, and any other value as its JSON
+    /// text. `None` when [`resolve`](Self::resolve) finds nothing.
+    pub fn resolve_text<'r>(&self, result: &'r EvaluationResult) -> Option<Cow<'r, str>> {
+        match self {
+            Selector::Rule => Some(Cow::Borrowed(
+                result
+                    .header
+                    .rule_id
+                    .as_deref()
+                    .unwrap_or(&result.header.rule_title),
+            )),
+            Selector::Level => result.header.level.map(|l| Cow::Borrowed(l.as_str())),
+            Selector::Event(path) => {
+                let event = match &result.body {
+                    ResultBody::Detection(d) => d.event.as_ref()?,
+                    ResultBody::Correlation(_) => return None,
+                };
+                match rsigma_eval::json_field(event, path)? {
+                    rsigma_eval::EventValue::Str(s) => Some(s),
+                    other => Some(Cow::Owned(other.to_json().to_string())),
+                }
+            }
+            Selector::Match(field) => match &result.body {
+                ResultBody::Detection(d) => d
+                    .matched_fields
+                    .iter()
+                    .find(|m| m.field == *field)
+                    .map(|m| value_text(&m.value)),
+                ResultBody::Correlation(_) => None,
+            },
+            Selector::Enrichment(path) => {
+                let map = result.header.enrichments.as_ref()?;
+                let (first, rest) = path.split_first()?;
+                let mut cur = map.get(first)?;
+                for seg in rest {
+                    cur = cur.get(seg)?;
+                }
+                Some(value_text(cur))
+            }
+            Selector::CorrelationGroupKey(field) => match &result.body {
+                ResultBody::Correlation(c) => c
+                    .group_key
+                    .iter()
+                    .find(|(k, _)| k == field)
+                    .map(|(_, v)| Cow::Borrowed(v.as_str())),
+                ResultBody::Detection(_) => None,
+            },
+        }
+    }
+}
+
+/// A string value as itself, any other value as its JSON text.
+fn value_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(other.to_string()),
+    }
 }
 
 /// Split a dotted path, dropping empty segments.
-fn split_path(s: &str) -> Vec<String> {
+pub(crate) fn split_path(s: &str) -> Vec<String> {
     s.split('.')
         .filter(|seg| !seg.is_empty())
         .map(|seg| seg.to_string())
         .collect()
-}
-
-/// Walk a dotted path into a JSON value.
-fn dig<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
-    let mut cur = value;
-    for seg in path {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
 }
 
 #[cfg(test)]
@@ -217,7 +293,9 @@ mod tests {
                 matched_selections: vec!["sel".to_string()],
                 matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!("10.0.0.5"))],
                 event: Some(serde_json::json!({"host": {"name": "dc01"}, "pid": 42})),
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -241,7 +319,9 @@ mod tests {
                 events: None,
                 event_refs: None,
                 event_sources: None,
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -339,5 +419,53 @@ mod tests {
             Some(serde_json::json!("203.0.113.4"))
         );
         assert_eq!(sel.resolve(&detection()), None);
+    }
+
+    #[test]
+    fn resolve_text_is_the_text_of_resolve() {
+        let mut rich = detection();
+        rich.header.enrichments.as_mut().unwrap().insert(
+            "nested".to_string(),
+            serde_json::json!({"a": [1, {"b": null}], "n": 1.5}),
+        );
+        if let ResultBody::Detection(body) = &mut rich.body {
+            body.matched_fields
+                .push(FieldMatch::new("Obj", serde_json::json!({"k": [true]})));
+            body.event =
+                Some(serde_json::json!({"host": {"name": "dc01"}, "pid": 42, "tags": ["a", "b"]}));
+        }
+        let mut untitled = correlation();
+        untitled.header.level = None;
+        for result in [detection(), rich, correlation(), untitled] {
+            for raw in [
+                "rule",
+                "level",
+                "event.host.name",
+                "event.host",
+                "event.pid",
+                "event.tags",
+                "event.missing",
+                "match.SourceIp",
+                "match.Obj",
+                "match.Missing",
+                "enrichment.geo.country",
+                "enrichment.nested",
+                "enrichment.nested.n",
+                "enrichment.missing",
+                "correlation.group_key.SourceIp",
+                "correlation.group_key.Missing",
+            ] {
+                let sel = Selector::parse(raw).unwrap();
+                let expected = sel.resolve(&result).map(|v| match v {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                });
+                assert_eq!(
+                    sel.resolve_text(&result).map(Cow::into_owned),
+                    expected,
+                    "{raw}"
+                );
+            }
+        }
     }
 }

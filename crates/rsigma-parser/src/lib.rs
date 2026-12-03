@@ -56,9 +56,12 @@
 //! println!("{expr}");
 //! ```
 
+pub mod absence;
 pub mod ads;
 pub mod ast;
 pub mod condition;
+#[doc(hidden)]
+pub mod de_depth;
 pub mod diagnostic;
 pub mod emit;
 pub mod error;
@@ -75,9 +78,13 @@ mod style;
 pub mod validate;
 pub mod value;
 pub mod version;
-mod walk;
+pub mod walk;
+mod yaml_docs;
 
 // Re-export the most commonly used types and functions at crate root
+pub use absence::{
+    AbsenceKind, AbsenceShape, AbsenceShapeError, analyze_absence, analyze_absence_parts,
+};
 pub use ads::{
     AdsCarrier, AdsContent, AdsDocument, AdsScaffoldEntry, AdsSection, AdsSectionInfo,
     AdsSectionStatus, ads_catalogue,
@@ -90,7 +97,10 @@ pub use ast::{
 };
 pub use condition::parse_condition;
 pub use diagnostic::{CollectionDiagnostic, DiagnosticKind, DiagnosticSeverity};
-pub use emit::{emit_collection_yaml, emit_correlation_yaml, emit_filter_yaml, emit_rule_yaml};
+pub use emit::{
+    emit_collection_yaml, emit_correlation_yaml, emit_filter_yaml, emit_rule_yaml,
+    push_yaml_key_value, quote_yaml_string, sanitize_single_line, verify_emitted,
+};
 pub use error::{Result, SigmaParserError, SigmaParserErrorKind, SourceLocation};
 pub use exemplar::{
     EXEMPLARS_KEY, Exemplar, ExemplarErrorKind, ExemplarPayload, ExemplarRuleKind,
@@ -105,14 +115,19 @@ pub use lint::catalogue::{LintRuleInfo, catalogue};
 pub use lint::fix::{SourceFixOutcome, apply_fixes_to_source};
 pub use lint::{
     AdsConfig, FileLintResult, Fix, FixDisposition, FixPatch, InlineSuppressions, LintConfig,
-    LintRule, LintWarning, Severity, Span, apply_suppressions, lint_yaml_directory,
-    lint_yaml_directory_with_config, lint_yaml_file, lint_yaml_file_with_config, lint_yaml_str,
-    lint_yaml_str_with_config, lint_yaml_value, parse_inline_suppressions,
+    LintRule, LintWarning, Severity, Span, apply_suppressions, finalize_external_warnings,
+    lint_yaml_directory, lint_yaml_directory_with_config, lint_yaml_directory_with_options,
+    lint_yaml_file, lint_yaml_file_with_config, lint_yaml_str, lint_yaml_str_with_config,
+    lint_yaml_value, parse_inline_suppressions,
 };
-pub use parser::{parse_field_spec, parse_sigma_directory, parse_sigma_file, parse_sigma_yaml};
+pub use parser::{
+    is_reserved_attribute_name, parse_field_spec, parse_sigma_directory,
+    parse_sigma_directory_with, parse_sigma_file, parse_sigma_yaml,
+};
 pub use selector::detection_name_matches;
 pub use value::{SigmaString, SigmaValue, SpecialChar, StringPart, Timespan};
 pub use version::{
     SPEC_VERSION_ARRAY_MATCHING, SPEC_VERSION_FLOOR, SPEC_VERSION_SUPPORTED,
     array_matching_enabled, is_unsupported, resolve_major,
 };
+pub use yaml_docs::count_yaml_documents;

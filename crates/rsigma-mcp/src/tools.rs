@@ -42,6 +42,8 @@ mod author_ads;
 mod confinement_tests;
 mod convert_rules;
 mod create_silence;
+#[cfg(all(test, unix))]
+mod directory_walk_tests;
 mod evaluate_events;
 mod fix_rules;
 mod format_rules;
@@ -96,6 +98,13 @@ pub struct RsigmaMcp {
     state: Arc<State>,
     /// Named rulesets declared in the server's configuration.
     rulesets: Arc<BTreeMap<String, RulesetSpec>>,
+    /// Follow links in rule directories that resolve outside them. Has no
+    /// effect with a root: links never leave `--rules-dir`.
+    follow_external_links: bool,
+    /// The directory the lint config's pipeline files must stay inside when
+    /// there is no root, such as the project a discovered config file came
+    /// from.
+    lint_config_root: Option<Arc<PathBuf>>,
 }
 
 impl RsigmaMcp {
@@ -147,6 +156,8 @@ impl RsigmaMcp {
                 allow_operate_writes: has_daemon && allow_operate_writes,
             }),
             rulesets: Arc::new(BTreeMap::new()),
+            follow_external_links: false,
+            lint_config_root: None,
         })
     }
 
@@ -156,8 +167,42 @@ impl RsigmaMcp {
         self
     }
 
+    /// Follow links in rule, lint, and ruleset directories that resolve
+    /// outside the directory being loaded. Ignored when a root is set, so a
+    /// link never leads out of `--rules-dir`.
+    pub fn with_follow_external_links(mut self, follow: bool) -> Self {
+        self.follow_external_links = follow;
+        self
+    }
+
+    /// Confine the lint config's pipeline files to `root` when the server
+    /// has no `--rules-dir`, which confines them otherwise. Pass the project
+    /// directory when the lint config came from a project config file.
+    pub fn with_lint_config_root(mut self, root: Option<PathBuf>) -> Self {
+        self.lint_config_root = root.map(Arc::new);
+        self
+    }
+
     fn root(&self) -> Option<&Path> {
         self.state.root.as_deref()
+    }
+
+    /// The directory the lint config's pipeline files must stay inside:
+    /// the root, or else the one [`Self::with_lint_config_root`] set.
+    fn lint_pipeline_root(&self) -> Option<&Path> {
+        self.root()
+            .or_else(|| self.lint_config_root.as_deref().map(PathBuf::as_path))
+    }
+
+    /// How rule directories are walked: confined to the root when one is
+    /// set, otherwise to the directory, following external links only when
+    /// asked to.
+    fn rule_walk_options(&self) -> rsigma_parser::walk::WalkOptions<'_> {
+        let options = rsigma_parser::walk::WalkOptions::new();
+        match self.root() {
+            Some(root) => options.confine_to(root),
+            None => options.follow_external_links(self.follow_external_links),
+        }
     }
 
     /// The lint configuration applied by `lint_rules` and `fix_rules`.
@@ -180,10 +225,10 @@ impl RsigmaMcp {
         self.state.daemon.as_ref()
     }
 
-    /// `GET` a daemon path, or a content error when no daemon is configured.
-    pub(crate) async fn daemon_get(&self, path: &str) -> Value {
+    /// `GET` a daemon route, or a content error when no daemon is configured.
+    pub(crate) async fn daemon_get(&self, segments: &[&str], query: &[(&str, &str)]) -> Value {
         match self.daemon() {
-            Some(client) => client.get(path).await,
+            Some(client) => client.get(segments, query).await,
             None => json!({
                 "ok": false,
                 "error": "no daemon configured",
@@ -192,10 +237,11 @@ impl RsigmaMcp {
         }
     }
 
-    /// `POST` a daemon path, or a content error when no daemon is configured.
-    pub(crate) async fn daemon_post(&self, path: &str, body: &Value) -> Value {
+    /// `POST` to a daemon route, or a content error when no daemon is
+    /// configured.
+    pub(crate) async fn daemon_post(&self, segments: &[&str], body: &Value) -> Value {
         match self.daemon() {
-            Some(client) => client.post(path, body).await,
+            Some(client) => client.post(segments, body).await,
             None => json!({
                 "ok": false,
                 "error": "no daemon configured",
@@ -543,7 +589,7 @@ mod tests {
                 .any(|m| m["name"] == "contains")
         );
         let cat = to_value(&catalogue());
-        assert_eq!(cat.as_array().unwrap().len(), 92);
+        assert_eq!(cat.as_array().unwrap().len(), 103);
     }
 
     #[test]

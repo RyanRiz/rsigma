@@ -25,15 +25,22 @@ mod score;
 mod snapshot;
 mod tactics;
 
-pub use accumulator::{IncidentConfig, RiskCaps, RiskState};
+pub use accumulator::{CapTrim, IncidentConfig, RiskCaps, RiskState};
 pub use config::{
     IncidentFile, IncludeLabel, ObjectFile, ReducerLabel, RiskCapsFile, RiskConfigError, RiskFile,
     ScopeConfig, ScoreFile, build_risk_layer, load_risk_file, parse_risk_config,
 };
 pub use incident::{IncludeMode, RiskEntityView, RiskIncidentResult, RiskRef};
 pub use object::RiskObject;
+pub(crate) use object::scalar_to_string;
 pub use score::DEFAULT_SCORE_ATTRIBUTE;
-pub use snapshot::{EntitySnapshot, RiskStateSnapshot, SNAPSHOT_VERSION};
+pub use snapshot::{
+    BucketSnapshot, EntitySnapshot, RiskSnapshotSkips, RiskStateSnapshot, SNAPSHOT_VERSION,
+    SliceSnapshot,
+};
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use rsigma_eval::{EvaluationResult, ProcessResult};
 use serde::{Deserialize, Serialize};
@@ -98,6 +105,8 @@ pub struct RiskLayer {
     emit_risk_events: bool,
     nats_subject: Option<String>,
     incident: Option<IncidentConfig>,
+    /// The enricher id behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 impl RiskLayer {
@@ -111,6 +120,7 @@ impl RiskLayer {
         emit_risk_events: bool,
         nats_subject: Option<String>,
         incident: Option<IncidentConfig>,
+        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
     ) -> Self {
         RiskLayer {
             scope,
@@ -120,6 +130,7 @@ impl RiskLayer {
             emit_risk_events,
             nats_subject,
             incident,
+            enrichment_fields,
         }
     }
 
@@ -196,7 +207,22 @@ impl RiskLayer {
             }
 
             let score = self.score.resolve(&result);
-            let objects = object::extract(&result, &self.objects);
+            let unenriched = |o: &ObjectSelector| {
+                o.selector
+                    .reads_unenriched(&result, &self.enrichment_fields)
+            };
+            let objects = if self.objects.iter().any(unenriched) {
+                metrics.on_alert_identity_incomplete("risk");
+                let complete: Vec<ObjectSelector> = self
+                    .objects
+                    .iter()
+                    .filter(|o| !unenriched(o))
+                    .cloned()
+                    .collect();
+                object::extract(&result, &complete)
+            } else {
+                object::extract(&result, &self.objects)
+            };
             metrics.observe_risk_annotation_score(score as f64);
             if objects.is_empty() {
                 metrics.on_risk_annotation("no_entity");
@@ -270,7 +296,10 @@ impl RiskLayer {
         let stored_result = if matches!(cfg.include, IncludeMode::Results) {
             let mut stripped = result.clone();
             strip_event_payloads(&mut stripped);
-            serde_json::to_value(&stripped).ok()
+            serde_json::to_value(&stripped).ok().map(|mut value| {
+                crate::alert_pipeline::snapshot::bound_depth(&mut value);
+                value
+            })
         } else {
             None
         };
@@ -296,8 +325,11 @@ impl RiskLayer {
             if outcome.quota_evicted {
                 metrics.on_tenant_quota_eviction("risk_entities");
             }
-            if outcome.evicted {
-                metrics.on_risk_eviction();
+            for _ in 0..outcome.aged_evicted {
+                metrics.on_risk_eviction("aged");
+            }
+            for _ in 0..outcome.cap_evicted {
+                metrics.on_risk_eviction("cap");
             }
             if let Some(incident) = outcome.incident {
                 metrics.on_risk_incident_emitted(incident.trigger);
@@ -315,10 +347,30 @@ impl RiskLayer {
         };
         let evicted = state.tick(cfg, now);
         for _ in 0..evicted {
-            metrics.on_risk_eviction();
+            metrics.on_risk_eviction("aged");
         }
         metrics.set_risk_entities_open(state.len() as i64);
         metrics.set_risk_state_entries(state.total_entries() as i64);
+    }
+
+    /// Reclaim the lowest-scoring entities until `state` is within the
+    /// per-tenant and global entity caps, and trim each entity's samples to
+    /// `max_results_per_incident`. Run after a reload so a lowered cap takes
+    /// effect at once. A no-op when the accumulator is off.
+    pub fn enforce_caps(&self, state: &mut RiskState, metrics: &dyn MetricsHook) -> CapTrim {
+        let Some(cfg) = self.incident.as_ref() else {
+            return CapTrim::default();
+        };
+        let trim = state.enforce_caps(cfg);
+        for _ in 0..trim.tenant {
+            metrics.on_tenant_quota_eviction("risk_entities");
+        }
+        for _ in 0..trim.global {
+            metrics.on_risk_eviction("cap");
+        }
+        metrics.set_risk_entities_open(state.len() as i64);
+        metrics.set_risk_state_entries(state.total_entries() as i64);
+        trim
     }
 
     /// Capture the accumulator into a versioned persistence snapshot.
@@ -327,7 +379,8 @@ impl RiskLayer {
     }
 
     /// Restore a snapshot into `state`, pruning entries past the window at
-    /// `now`. Returns `false` on a version mismatch, or when no accumulator is
+    /// `now` and reclaiming the lowest-scoring entities beyond the caps.
+    /// Returns `false` on a version mismatch, or when no accumulator is
     /// configured to restore into (the caller starts fresh).
     pub fn restore(
         &self,
@@ -349,17 +402,7 @@ impl RiskLayer {
         tenancy: bool,
     ) -> Option<rsigma_eval::ImportStats> {
         let cfg = self.incident.as_ref()?;
-        let stats = state.restore_detailed(
-            snap,
-            cfg.window.as_secs() as i64,
-            cfg.caps.max_open_entities,
-            now,
-            tenancy,
-        )?;
-        if let Some(max) = cfg.caps.max_open_entities_per_tenant {
-            state.enforce_tenant_cap(max);
-        }
-        Some(stats)
+        state.restore_detailed(cfg, snap, now, tenancy)
     }
 }
 
@@ -443,7 +486,9 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!(ip))],
                 event: Some(serde_json::json!({"raw": "event"})),
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -509,6 +554,153 @@ mod tests {
     }
 
     #[test]
+    fn nested_result_saves_and_restores() {
+        let p = layer(
+            "score:\n  default_score: 60\nobjects:\n  - type: src_ip\n    selector: match.SourceIp\nincident:\n  score_threshold: 1000\n  include: results\n",
+        );
+        let mut deep = serde_json::json!("leaf");
+        for _ in 0..512 {
+            deep = serde_json::json!({ "k": deep });
+        }
+        let mut result = detection("10.0.0.1", Level::High, vec![]);
+        if let ResultBody::Detection(body) = &mut result.body {
+            body.matched_fields.push(FieldMatch::new("Deep", deep));
+        }
+        let mut st = RiskState::default();
+        p.process(vec![result], &mut st, 100, &NoopMetrics);
+        assert_eq!(st.len(), 1);
+
+        let json = serde_json::to_string(&p.snapshot(&st)).unwrap();
+        let (snap, skips) = RiskStateSnapshot::from_json(&json).unwrap();
+        assert_eq!(skips, RiskSnapshotSkips::default());
+        let mut fresh = RiskState::default();
+        assert!(p.restore(&mut fresh, snap, 200, false));
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&p.snapshot(&fresh)).unwrap(),
+            json,
+            "the restored state is the saved state"
+        );
+    }
+
+    #[derive(Default)]
+    struct EvictionMetrics {
+        reasons: std::sync::Mutex<HashMap<String, u64>>,
+        quota: std::sync::Mutex<u64>,
+    }
+
+    impl EvictionMetrics {
+        fn count(&self, reason: &str) -> u64 {
+            self.reasons
+                .lock()
+                .unwrap()
+                .get(reason)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl MetricsHook for EvictionMetrics {
+        fn on_parse_error(&self) {}
+        fn on_events_processed(&self, _count: u64) {}
+        fn on_detection_matches(&self, _count: u64) {}
+        fn on_correlation_matches(&self, _count: u64) {}
+        fn observe_processing_latency(&self, _seconds: f64) {}
+        fn observe_batch_size(&self, _size: u64) {}
+        fn on_input_queue_depth_change(&self, _delta: i64) {}
+        fn on_back_pressure(&self) {}
+        fn on_output_queue_depth_change(&self, _delta: i64) {}
+        fn observe_pipeline_latency(&self, _seconds: f64) {}
+        fn set_correlation_state_entries(&self, _count: u64) {}
+        fn on_risk_eviction(&self, reason: &str) {
+            *self
+                .reasons
+                .lock()
+                .unwrap()
+                .entry(reason.to_string())
+                .or_default() += 1;
+        }
+        fn on_tenant_quota_eviction(&self, _store: &'static str) {
+            *self.quota.lock().unwrap() += 1;
+        }
+    }
+
+    /// A store full of single low-score entities: a fresh entity crossing
+    /// either threshold still yields an incident, the cap reason moves, and
+    /// the ageing reason does not.
+    #[test]
+    fn a_fresh_entity_at_the_entity_cap_still_raises_an_incident() {
+        for threshold in ["score_threshold: 100", "tactic_count_threshold: 3"] {
+            let p = layer(&format!(
+                "score:\n  level_scores:\n    low: 1\n    critical: 100\n\
+                 objects:\n  - type: src_ip\n    selector: match.SourceIp\n\
+                 incident:\n  {threshold}\n  caps:\n    max_open_entities: 20\n"
+            ));
+            let metrics = EvictionMetrics::default();
+            let mut st = RiskState::default();
+            let fill: ProcessResult = (0..20)
+                .map(|i| detection(&format!("10.0.0.{i}"), Level::Low, vec![]))
+                .collect();
+            let out = p.process(fill, &mut st, 0, &metrics);
+            assert!(out.incidents.is_empty());
+            assert_eq!(st.len(), 20);
+
+            let fresh = detection(
+                "192.0.2.1",
+                Level::Critical,
+                vec![
+                    "attack.execution",
+                    "attack.persistence",
+                    "attack.privilege_escalation",
+                ],
+            );
+            let out = p.process(vec![fresh], &mut st, 1, &metrics);
+            assert_eq!(out.incidents.len(), 1, "{threshold}");
+            assert_eq!(out.incidents[0].entity_value, "192.0.2.1");
+            assert_eq!(metrics.count("cap"), 1, "{threshold}");
+            assert_eq!(metrics.count("aged"), 0, "{threshold}");
+            assert_eq!(st.len(), 20);
+        }
+    }
+
+    #[test]
+    fn ageing_and_cap_enforcement_report_their_own_reasons() {
+        let p = layer(
+            "score:\n  default_score: 1\nobjects:\n  - type: src_ip\n    selector: match.SourceIp\n\
+             incident:\n  score_threshold: 100\n  window: 1m\n",
+        );
+        let metrics = EvictionMetrics::default();
+        let mut st = RiskState::default();
+        let batch: ProcessResult = (0..4)
+            .map(|i| detection(&format!("10.0.0.{i}"), Level::Low, vec![]))
+            .collect();
+        p.process(batch, &mut st, 0, &metrics);
+        p.tick(&mut st, 61, &metrics);
+        assert_eq!((metrics.count("aged"), metrics.count("cap")), (4, 0));
+
+        let batch: ProcessResult = (0..4)
+            .map(|i| detection(&format!("10.0.1.{i}"), Level::Low, vec![]))
+            .collect();
+        p.process(batch, &mut st, 100, &metrics);
+        let mut lowered = layer(
+            "score:\n  default_score: 1\nobjects:\n  - type: src_ip\n    selector: match.SourceIp\n\
+             incident:\n  score_threshold: 100\n  window: 1m\n  caps:\n    max_open_entities: 1\n",
+        );
+        lowered.set_max_open_entities_per_tenant(Some(2));
+        let trim = lowered.enforce_caps(&mut st, &metrics);
+        assert_eq!(
+            trim,
+            CapTrim {
+                tenant: 2,
+                global: 1
+            }
+        );
+        assert_eq!(metrics.count("cap"), 1);
+        assert_eq!(*metrics.quota.lock().unwrap(), 2);
+        assert_eq!(st.len(), 1);
+    }
+
+    #[test]
     fn out_of_scope_passes_through_unannotated() {
         let p = layer(
             "scope:\n  levels: [critical]\nobjects:\n  - type: src_ip\n    selector: match.SourceIp\n",
@@ -521,6 +713,38 @@ mod tests {
         );
         assert_eq!(out.kept.len(), 1);
         assert!(out.kept[0].header.enrichments.is_none());
+    }
+
+    #[test]
+    fn risk_incomplete_entity_creates_no_entity() {
+        let file: RiskFile = yaml_serde::from_str(
+            "score:\n  default_score: 60\nobjects:\n  - type: country\n    selector: enrichment.geo.country\n  - type: src_ip\n    selector: match.SourceIp\nincident:\n  score_threshold: 100\n",
+        )
+        .unwrap();
+        let fields = HashMap::from([(vec!["geo".to_string()], "geoip".to_string())]);
+        let p = build_risk_layer(file, Arc::new(fields)).unwrap();
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let mut st = RiskState::default();
+
+        let mut shed = detection("10.0.0.1", Level::High, vec![]);
+        shed.enrichment_status.insert("geoip".to_string(), "shed");
+        shed.header.enrichments = Some(serde_json::Map::from_iter([(
+            "geo".to_string(),
+            serde_json::json!({"country": "ZZ"}),
+        )]));
+        let out = p.process(vec![shed], &mut st, 0, &metrics);
+        assert_eq!(
+            out.kept[0].header.enrichments.as_ref().unwrap()["risk.objects"],
+            serde_json::json!([{"type": "src_ip", "value": "10.0.0.1"}]),
+            "the country of a shed enricher is not an entity"
+        );
+        assert_eq!(metrics.count("risk"), 1);
+        let entities: Vec<String> = st
+            .views(p.incident_config().unwrap(), 0)
+            .into_iter()
+            .map(|e| e.entity_type)
+            .collect();
+        assert_eq!(entities, ["src_ip"]);
     }
 
     #[test]
@@ -587,7 +811,9 @@ mod tests {
                 events: Some(vec![serde_json::json!({"raw": "event"})]),
                 event_refs: None,
                 event_sources: Some(vec![rsigma_eval::EventSource::default()]),
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();

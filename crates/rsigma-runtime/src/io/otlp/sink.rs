@@ -12,10 +12,11 @@ use prost::Message;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
 
-use rsigma_eval::ProcessResult;
+use rsigma_eval::{EvaluationResult, ProcessResult};
 
 use super::convert::{evaluation_results_to_logs_request, ocsf_findings_to_logs_request};
 use crate::error::RuntimeError;
+use crate::io::delivery::{DeliveryScope, IncidentScope, TenantScope};
 use crate::io::{DeliveryContext, SinkFormat, ocsf_finding};
 use crate::log_throttle::WarnThrottle;
 use crate::metrics::{MetricsHook, NoopMetrics};
@@ -51,7 +52,7 @@ pub struct OtlpClientTls {
 
 enum Transport {
     Http {
-        client: reqwest::Client,
+        client: crate::enrichment::HttpEnricherClient,
         url: String,
         gzip: bool,
     },
@@ -138,7 +139,11 @@ impl OtlpSink {
                         .tls_config(grpc_tls_config(tls))
                         .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
                 }
-                let mut client = LogsServiceClient::new(endpoint.connect_lazy());
+                let connector = EgressConnector {
+                    policy: crate::egress::default_egress_policy(),
+                };
+                let mut client =
+                    LogsServiceClient::new(endpoint.connect_with_connector_lazy(connector));
                 if gzip {
                     client = client
                         .send_compressed(CompressionEncoding::Gzip)
@@ -208,6 +213,21 @@ impl OtlpSink {
     pub fn with_tenant_filter(mut self, tenant: Option<rsigma_eval::TenantId>) -> Self {
         self.tenant_filter = tenant;
         self
+    }
+
+    /// OTLP carries no incidents, and a tenant filter keeps one tenant's
+    /// results.
+    pub(crate) fn delivery_scope(&self) -> Option<Arc<dyn DeliveryScope>> {
+        TenantScope::of(self.tenant_filter.as_ref(), IncidentScope::None)
+    }
+
+    /// The results of a delivery the worker gave up on. An export request
+    /// succeeds or fails as a whole, so that is every result this sink
+    /// exports.
+    pub(crate) fn abandon<'r>(&self, result: &'r ProcessResult) -> Vec<&'r EvaluationResult> {
+        TenantScope::results(self.tenant_filter.as_ref(), result)
+            .map(|(_, r)| r)
+            .collect()
     }
 
     /// Serialize and export a batch of results to the collector.
@@ -390,6 +410,7 @@ impl OtlpSink {
         match &mut self.transport {
             Transport::Http { client, url, gzip } => {
                 let mut builder = client
+                    .inner()
                     .post(url.as_str())
                     .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf");
                 let body = if *gzip {
@@ -398,9 +419,12 @@ impl OtlpSink {
                 } else {
                     request.encode_to_vec()
                 };
-                let response = builder
+                let request = builder
                     .body(body)
-                    .send()
+                    .build()
+                    .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
+                let response = client
+                    .send(request)
                     .await
                     .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
                 if !response.status().is_success() {
@@ -447,31 +471,85 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Build the OTLP/HTTP `reqwest` client, applying TLS material when present.
-fn build_http_client(tls: Option<&OtlpClientTls>) -> Result<reqwest::Client, RuntimeError> {
-    let mut builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-    let Some(tls) = tls else {
-        return builder
-            .build()
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)));
+/// Connects OTLP/gRPC channels only to addresses the egress policy permits.
+#[derive(Clone)]
+struct EgressConnector {
+    policy: crate::egress::EgressPolicy,
+}
+
+impl tonic::codegen::Service<http::Uri> for EgressConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let policy = self.policy;
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or_else(|| std::io::Error::other("OTLP endpoint has no host"))?
+                .to_owned();
+            let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+                Some("https") => 443,
+                _ => 80,
+            });
+            crate::egress::connect_checked(&host, port, policy)
+                .await
+                .map(hyper_util::rt::TokioIo::new)
+        })
+    }
+}
+
+/// Build the OTLP/HTTP client under the default egress policy, applying TLS
+/// material when present.
+fn build_http_client(
+    tls: Option<&OtlpClientTls>,
+) -> Result<crate::enrichment::HttpEnricherClient, RuntimeError> {
+    let io_error = |e: reqwest::Error| RuntimeError::Io(std::io::Error::other(e));
+    let ca = tls
+        .and_then(|tls| tls.ca_pem.as_ref())
+        .map(|ca| reqwest::Certificate::from_pem(ca))
+        .transpose()
+        .map_err(io_error)?;
+    let identity = match tls {
+        Some(OtlpClientTls {
+            client_cert_pem: Some(cert),
+            client_key_pem: Some(key),
+            ..
+        }) => {
+            // reqwest's rustls identity wants a single PEM buffer of cert + key.
+            let mut pem = cert.clone();
+            pem.push(b'\n');
+            pem.extend_from_slice(key);
+            Some(reqwest::Identity::from_pem(&pem).map_err(io_error)?)
+        }
+        _ => None,
     };
-    if let Some(ca) = &tls.ca_pem {
-        let cert = reqwest::Certificate::from_pem(ca)
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
-        builder = builder.add_root_certificate(cert);
-    }
-    if let (Some(cert), Some(key)) = (&tls.client_cert_pem, &tls.client_key_pem) {
-        // reqwest's rustls identity wants a single PEM buffer of cert + key.
-        let mut pem = cert.clone();
-        pem.push(b'\n');
-        pem.extend_from_slice(key);
-        let identity = reqwest::Identity::from_pem(&pem)
-            .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))?;
-        builder = builder.identity(identity);
-    }
-    builder
-        .build()
-        .map_err(|e| RuntimeError::Io(std::io::Error::other(e)))
+    crate::egress::EgressClient::build(
+        crate::egress::default_egress_policy(),
+        &crate::egress::ProxyRoutes::from_env(),
+        |mut builder| {
+            builder = builder.connect_timeout(CONNECT_TIMEOUT);
+            if let Some(ca) = &ca {
+                builder = builder.add_root_certificate(ca.clone());
+            }
+            if let Some(identity) = &identity {
+                builder = builder.identity(identity.clone());
+            }
+            builder
+        },
+    )
+    .map(crate::enrichment::HttpEnricherClient::with_egress)
+    .map_err(io_error)
 }
 
 /// Build the OTLP/gRPC client TLS config: custom CA (or bundled webpki roots),
@@ -527,7 +605,9 @@ mod tests {
                 matched_selections: vec!["selection".to_string()],
                 matched_fields: vec![FieldMatch::new("CommandLine", serde_json::json!("malware"))],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }]
     }
 
@@ -786,6 +866,33 @@ mod tests {
         };
         let finding: serde_json::Value = serde_json::from_str(raw).unwrap();
         assert_eq!(finding["finding_info"]["uid"], ctx.finding_uid(1));
+    }
+
+    #[tokio::test]
+    async fn the_scope_takes_no_incidents_and_keeps_the_tenant_filter() {
+        let tenanted = |tenant: &str| {
+            let mut r = one_detection().remove(0);
+            r.header.tenant_id = Some(rsigma_eval::TenantId::new(tenant).unwrap());
+            r
+        };
+        let b = rsigma_eval::TenantId::new("b").unwrap();
+        let open = OtlpSink::new(OtlpProtocol::Grpc, "127.0.0.1:4317", false, None).unwrap();
+        let scope = open.delivery_scope().expect("incidents are filtered out");
+        assert!(scope.accepts_result(&tenanted("a")));
+        assert!(!scope.accepts_incident(None));
+
+        let filtered = OtlpSink::new(OtlpProtocol::Grpc, "127.0.0.1:4317", false, None)
+            .unwrap()
+            .with_tenant_filter(Some(b.clone()));
+        let scope = filtered.delivery_scope().unwrap();
+        assert!(!scope.accepts_result(&tenanted("a")));
+        assert!(scope.accepts_result(&tenanted("b")));
+        assert!(!scope.accepts_incident(Some(&b)));
+
+        let batch = vec![tenanted("a"), tenanted("b")];
+        let owed = filtered.abandon(&batch);
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].header.tenant_id.as_ref(), Some(&b));
     }
 
     #[tokio::test]

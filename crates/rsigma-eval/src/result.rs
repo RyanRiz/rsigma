@@ -18,7 +18,7 @@
 //! tests under `crates/rsigma-eval/tests/wire_shape_golden.rs` pin the
 //! new ordering for both kinds.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rsigma_parser::{CorrelationType, Level};
@@ -39,6 +39,12 @@ pub struct EvaluationResult {
     pub header: RuleHeader,
     #[serde(flatten)]
     pub body: ResultBody,
+    /// Enrichers that were not called for this result, by enricher id, each
+    /// with why: `skipped` (its circuit breaker was open) or `shed` (it got
+    /// no capacity in time). Written by downstream middleware; empty for
+    /// engine-emitted results and skipped on serialize when empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub enrichment_status: BTreeMap<String, &'static str>,
 }
 
 impl EvaluationResult {
@@ -152,6 +158,59 @@ pub struct DetectionBody {
     /// sets `rsigma.include_event: "true"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<serde_json::Value>,
+    /// How the verdict was reached when it was not decided outright. `None`,
+    /// and absent from the JSON, for a rule whose condition and filters were
+    /// all decided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluation: Option<Evaluation>,
+}
+
+/// Why a detection fired without a decided verdict.
+///
+/// ```
+/// use rsigma_eval::Evaluation;
+///
+/// assert_eq!(
+///     serde_json::to_string(&Evaluation::UndecidedBudget).unwrap(),
+///     r#""undecided_budget""#
+/// );
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evaluation {
+    /// A runtime placeholder (`expand`) or `fieldref` comparison ran out of
+    /// the rule's step budget before it could decide the rule's condition,
+    /// or a filter's. The rule fires so an inflated event cannot hide it,
+    /// and a filter that is left undecided does not exclude the detection.
+    UndecidedBudget,
+}
+
+/// Details of an absence correlation result: which rules never matched, the
+/// start of the interval in which they could have matched, and the deadline
+/// the engine waited for.
+///
+/// ```
+/// use rsigma_eval::AbsenceDetail;
+///
+/// let detail = AbsenceDetail {
+///     missing: vec!["mfa_success".into()],
+///     window_start: 1_735_689_600,
+///     deadline: 1_735_689_900,
+/// };
+/// assert_eq!(
+///     serde_json::to_string(&detail).unwrap(),
+///     r#"{"missing":["mfa_success"],"window_start":1735689600,"deadline":1735689900}"#
+/// );
+/// ```
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AbsenceDetail {
+    /// Negated rule references that never matched in the window.
+    pub missing: Vec<String>,
+    /// First timestamp of the interval in which the missing rules could have
+    /// matched.
+    pub window_start: i64,
+    /// Last second in which a missing rule could still have arrived.
+    pub deadline: i64,
 }
 
 /// Correlation-specific result fields.
@@ -175,6 +234,9 @@ pub struct CorrelationBody {
     /// index. Present exactly when one of them is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_sources: Option<Vec<EventSource>>,
+    /// Absence details, present only for an absence correlation result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absence: Option<AbsenceDetail>,
 }
 
 /// Where one event retained by a correlation came from.
@@ -396,7 +458,9 @@ mod tests {
                     serde_json::json!("powershell -enc ..."),
                 )],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -426,7 +490,9 @@ mod tests {
                 events: None,
                 event_refs: None,
                 event_sources: None,
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -448,7 +514,9 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         };
         assert!(det.is_detection());
         assert!(!det.is_correlation());
@@ -465,7 +533,9 @@ mod tests {
                 events: None,
                 event_refs: None,
                 event_sources: None,
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         assert!(corr.is_correlation());
         assert!(!corr.is_detection());

@@ -77,6 +77,11 @@ pub(crate) struct EvalArgs {
     #[arg(short = 'o', long = "output", value_name = "PATH")]
     pub output: Option<PathBuf>,
 
+    /// The project `output` came from, when `eval.output` in a project config
+    /// file set it.
+    #[arg(skip)]
+    pub output_project: Option<crate::output::ProjectOutput>,
+
     /// Finding wire shape for each fire: `native` (default) or `ocsf`.
     /// OCSF composes with `--output-format json` or `ndjson`. `table`, `csv`,
     /// and `tsv` are rejected.
@@ -151,17 +156,32 @@ pub(crate) struct EvalArgs {
 
     /// Hard cap on correlation state entries across all correlations and
     /// group keys. When reached, the stalest entries are evicted down to
-    /// 90% capacity and a warning is logged.
+    /// 90% capacity and a warning is logged. Absence groups with a pending
+    /// deadline do not count; `--max-absence-entries` bounds them.
     #[arg(long = "max-state-entries", default_value_t = crate::config::defaults::MAX_STATE_ENTRIES, value_parser = clap::value_parser!(usize))]
     pub max_state_entries: usize,
+
+    /// Hard cap on absence groups with a pending obligation or an armed
+    /// deadman. A hit that would make a group pending at the cap is refused
+    /// and counted. Must not exceed `--max-state-entries`; left at its
+    /// default, it follows a lower `--max-state-entries`.
+    #[arg(long = "max-absence-entries", default_value_t = crate::config::defaults::MAX_ABSENCE_ENTRIES, value_parser = clap::value_parser!(usize))]
+    pub max_absence_entries: usize,
 
     /// Cap on retained entries within a single correlation group's window
     /// state (timestamps, value pairs, or per-rule hits). Bounds the
     /// within-window growth of chatty groups; oldest entries are dropped
-    /// (session windows keep their span anchor). Unset = unbounded.
+    /// (session windows keep their span anchor). Unset = 10000, raised for
+    /// count conditions with a larger threshold.
     /// Equivalent to the `rsigma.max_group_entries` custom attribute.
     #[arg(long = "max-group-entries")]
     pub max_group_entries: Option<usize>,
+
+    /// How far an event timestamp may be ahead of the wall clock (e.g. 5m,
+    /// 1h). Events further ahead are skipped for correlation; a smaller lead
+    /// is clamped to the wall clock.
+    #[arg(long = "max-future-skew", default_value = crate::config::defaults::MAX_FUTURE_SKEW)]
+    pub max_future_skew: String,
 
     /// Event field name(s) to use for timestamp extraction in correlations.
     /// Can be specified multiple times; tried in order before built-in
@@ -193,6 +213,21 @@ pub(crate) struct EvalArgs {
     /// Useful in CI/CD pipelines to fail a build on detection.
     #[arg(long = "fail-on-detection")]
     pub fail_on_detection: bool,
+
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time, which an event without those fields never
+    /// matches: `allow` loads them silently, `warn` (the default) prints one
+    /// warning per rule, and `reject` refuses them as compile errors (exit 2).
+    #[arg(long = "runtime-placeholders", value_name = "POLICY", value_parser = crate::runtime_placeholders::POLICIES, default_value = "warn")]
+    pub runtime_placeholders: String,
+
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons. A comparison that runs out is undecided: a
+    /// rule left undecided fires with `evaluation: undecided_budget`, and a
+    /// filter left undecided does not suppress the detection; each rule that
+    /// ran out is named when the input ends.
+    #[arg(long = "runtime-placeholder-budget", value_name = "STEPS", default_value_t = rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET, value_parser = clap::value_parser!(u64).range(1..))]
+    pub runtime_placeholder_budget: u64,
 
     /// Enable bloom-filter pre-filtering of positive substring matchers.
     /// See `rsigma engine daemon --help` for the trade-off.
@@ -364,6 +399,8 @@ fn overlay_eval_config(
         )
     };
 
+    let origin = base.origin;
+    let global = base.global;
     if let Some(eval) = base.eval {
         let cli_rules = explicit("rules");
         let cli_rulesets = explicit("rulesets");
@@ -425,6 +462,10 @@ fn overlay_eval_config(
             && let Some(v) = eval.output
         {
             args.output = Some(v);
+            args.output_project = crate::output::ProjectOutput::from_origin(
+                origin.eval_output.clone(),
+                global.as_ref(),
+            );
         }
         if !explicit("finding_format")
             && let Some(v) = eval.finding_format
@@ -440,6 +481,20 @@ fn overlay_eval_config(
             && let Some(v) = eval.fail_on_detection
         {
             args.fail_on_detection = v;
+        }
+        if !explicit("runtime_placeholders")
+            && let Some(v) = eval.runtime_placeholders
+        {
+            args.runtime_placeholders = v;
+        }
+        if !explicit("runtime_placeholder_budget")
+            && let Some(v) = eval.runtime_placeholder_budget
+        {
+            if v == 0 {
+                eprintln!("runtime_placeholder_budget must be at least 1");
+                std::process::exit(crate::exit_code::CONFIG_ERROR);
+            }
+            args.runtime_placeholder_budget = v;
         }
         if let Some(schema) = eval.schema {
             if !explicit("schema_routing")
@@ -520,6 +575,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         event: event_json,
         pretty,
         output,
+        output_project,
         finding_format,
         ocsf_version,
         pipelines: pipeline_paths,
@@ -534,12 +590,16 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        max_future_skew,
         timestamp_fields,
         input_format,
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -633,7 +693,9 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        &max_future_skew,
         timestamp_fields,
         "wallclock",
     );
@@ -687,7 +749,7 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
     let output = output.map(|path| {
         ensure_output_is_not_input(&path, &event_source);
-        OutputFile::create(path)
+        OutputFile::open(path, output_project.as_ref())
     });
     let mut renderer = MatchRenderer::new(
         ctx,
@@ -698,6 +760,21 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
         false,
     );
 
+    let engine_options = EngineOptions {
+        runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
+            &runtime_placeholders,
+        ),
+        runtime_placeholder_budget,
+        quiet: renderer.ctx().quiet,
+        include_event,
+        match_detail,
+        bloom_prefilter,
+        bloom_max_bytes,
+        #[cfg(feature = "daachorse-index")]
+        cross_rule_ac,
+        logsource_extractor,
+    };
+
     if schema_routing {
         let mut router = build_schema_router(
             &collection,
@@ -706,9 +783,11 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             corr_config,
             include_event,
             match_detail,
-            logsource_extractor,
+            engine_options.logsource_extractor.clone(),
             schema_partition_rules,
         );
+        engine_options.apply_to_router(&mut router);
+        engine_options.report_runtime_placeholders(&router.rules_with_runtime_placeholders());
         let had_matches = cmd_eval_routed(
             event_source,
             &mut renderer,
@@ -719,22 +798,13 @@ pub(crate) fn cmd_eval(args: EvalArgs, ctx: OutputCtx) -> bool {
             syslog_strip_bom,
             observe_ref,
         );
+        engine_options.report_budget_run_outs(&router.runtime_placeholder_budget_exceeded_rules());
         renderer.flush();
         if let Some(octx) = observe_ref {
             render_field_report(octx);
         }
         return had_matches;
     }
-
-    let engine_options = EngineOptions {
-        include_event,
-        match_detail,
-        bloom_prefilter,
-        bloom_max_bytes,
-        #[cfg(feature = "daachorse-index")]
-        cross_rule_ac,
-        logsource_extractor,
-    };
 
     let had_matches = if has_correlations {
         cmd_eval_with_correlations(
@@ -789,6 +859,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         event: event_json,
         pretty,
         output,
+        output_project,
         finding_format,
         ocsf_version,
         pipelines: pipeline_paths,
@@ -803,12 +874,16 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        max_future_skew,
         timestamp_fields,
         input_format,
         syslog_tz,
         syslog_strip_bom,
         fail_on_detection: _,
+        runtime_placeholders,
+        runtime_placeholder_budget,
         bloom_prefilter,
         bloom_max_bytes,
         #[cfg(feature = "daachorse-index")]
@@ -912,7 +987,9 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         correlation_event_mode,
         max_correlation_events,
         max_state_entries,
+        max_absence_entries,
         max_group_entries,
+        &max_future_skew,
         timestamp_fields,
         "wallclock",
     );
@@ -945,7 +1022,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
     }
     let output = output.map(|path| {
         ensure_output_is_not_input(&path, &event_source);
-        OutputFile::create(path)
+        OutputFile::open(path, output_project.as_ref())
     });
     let mut renderer = MatchRenderer::new(
         ctx,
@@ -957,6 +1034,11 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
     );
 
     let engine_options = EngineOptions {
+        runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy::parse_or_exit(
+            &runtime_placeholders,
+        ),
+        runtime_placeholder_budget,
+        quiet: renderer.ctx().quiet,
         include_event,
         match_detail,
         bloom_prefilter,
@@ -989,7 +1071,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
         let resolved = crate::ruleset::resolve_or_exit(name, &spec, renderer.ctx());
         let collection = resolved.collection;
-        let router = build_schema_router(
+        let mut router = build_schema_router(
             &collection,
             schema_config.as_deref(),
             on_unknown.as_deref(),
@@ -999,6 +1081,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
             engine_options.logsource_extractor.clone(),
             schema_partition_rules,
         );
+        engine_options.apply_to_router(&mut router);
         let field_set = RuleFieldSet::collect(&collection, &[], true);
         observe_field_set.extend(field_set.clone());
         units.push(RulesetUnit {
@@ -1073,6 +1156,12 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
     };
 
+    engine_options.report_runtime_placeholders(&rsigma_eval::RuntimePlaceholderRule::merge(
+        engines
+            .units()
+            .iter()
+            .map(|unit| unit.engine.rules_with_runtime_placeholders()),
+    ));
     if dynamic_pipelines && renderer.ctx().show_progress() {
         eprintln!("{DYNAMIC_SOURCES_NOTE}");
     }
@@ -1108,7 +1197,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
 
     match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1130,6 +1219,11 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
                     count_ruleset_match(&mut counts, &name_to_index, m);
                     renderer.emit(m);
                 }
+            }
+            for m in &engines.finalize() {
+                had_matches = true;
+                count_ruleset_match(&mut counts, &name_to_index, m);
+                renderer.emit(m);
             }
         }
         EventSource::NdjsonFile(path) => {
@@ -1224,6 +1318,12 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
         }
         print_schema_pruning(&engines.schema_pruning_summary());
     }
+    engine_options.report_budget_run_outs(&rsigma_eval::BudgetRunOut::merge(
+        engines
+            .units()
+            .iter()
+            .map(|unit| unit.engine.runtime_placeholder_budget_exceeded_rules()),
+    ));
 
     renderer.flush();
     if let Some(octx) = observe_ref {
@@ -1233,7 +1333,7 @@ fn cmd_eval_rulesets(args: EvalArgs, ctx: OutputCtx) -> bool {
 }
 
 fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
-    let (signatures, _) = match schema_config {
+    let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
             Ok(value) => value,
             Err(error) => {
@@ -1243,10 +1343,14 @@ fn load_schema_classifier(schema_config: Option<&Path>) -> SchemaClassifier {
         },
         None => (Vec::new(), None),
     };
-    if signatures.is_empty() {
+    let classifier = if signatures.is_empty() {
         SchemaClassifier::builtin()
     } else {
         SchemaClassifier::with_user_signatures(signatures)
+    };
+    match routing {
+        Some(routing) => classifier.with_aliases(&routing.aliases),
+        None => classifier,
     }
 }
 
@@ -1359,7 +1463,7 @@ fn cmd_eval_routed(
     match event_source {
         EventSource::SingleJson(json_str) => {
             events = 1;
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1385,6 +1489,14 @@ fn cmd_eval_routed(
                     }
                     renderer.emit(m);
                 }
+            }
+            for m in &router.finalize() {
+                if m.is_correlation() {
+                    corr_count += 1;
+                } else {
+                    det_count += 1;
+                }
+                renderer.emit(m);
             }
         }
         EventSource::NdjsonFile(path) => {
@@ -1501,6 +1613,9 @@ fn count_ruleset_match(
 /// Engine tuning shared by every evaluation path.
 #[derive(Clone)]
 struct EngineOptions {
+    runtime_placeholders: crate::runtime_placeholders::RuntimePlaceholderPolicy,
+    runtime_placeholder_budget: u64,
+    quiet: bool,
     include_event: bool,
     match_detail: MatchDetailLevel,
     bloom_prefilter: bool,
@@ -1512,6 +1627,8 @@ struct EngineOptions {
 
 impl EngineOptions {
     fn apply_to_engine(&self, engine: &mut Engine) {
+        engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1523,7 +1640,51 @@ impl EngineOptions {
         engine.set_logsource_extractor(self.logsource_extractor.clone());
     }
 
+    /// Warn about, or under `reject` refuse, the loaded rules that fill
+    /// `expand` placeholders from event fields at match time.
+    fn report_runtime_placeholders(&self, rules: &[rsigma_eval::RuntimePlaceholderRule]) {
+        self.runtime_placeholders.report(rules, self.quiet);
+    }
+
+    /// Name each rule whose runtime placeholder matches ran out of budget.
+    fn report_budget_run_outs(&self, run_outs: &[rsigma_eval::BudgetRunOut]) {
+        if self.quiet {
+            return;
+        }
+        for run_out in run_outs {
+            let id = run_out
+                .id
+                .as_deref()
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            let events = if run_out.evaluations == 1 {
+                "1 event".to_string()
+            } else {
+                format!("{} events", run_out.evaluations)
+            };
+            eprintln!(
+                "warning: rule '{}'{id} ran out of its runtime placeholder budget of {} steps on \
+                 {events}; a rule left undecided fired with evaluation undecided_budget and a \
+                 filter left undecided did not suppress it. Raise --runtime-placeholder-budget to \
+                 let them finish.",
+                run_out.title, self.runtime_placeholder_budget
+            );
+        }
+    }
+
+    fn apply_to_router(&self, router: &mut SchemaRouter) {
+        router.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
+        if let Some(budget) = self.bloom_max_bytes {
+            router.set_bloom_max_bytes(budget);
+        }
+        router.set_bloom_prefilter(self.bloom_prefilter);
+        #[cfg(feature = "daachorse-index")]
+        router.set_cross_rule_ac(self.cross_rule_ac);
+    }
+
     fn apply_to_correlation(&self, engine: &mut CorrelationEngine) {
+        engine.set_reject_runtime_placeholders(self.runtime_placeholders.rejects());
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         engine.set_include_event(self.include_event);
         engine.set_match_detail(self.match_detail);
         if let Some(budget) = self.bloom_max_bytes {
@@ -1562,6 +1723,7 @@ fn cmd_eval_with_correlations(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
     if renderer.ctx().show_progress() {
         eprintln!(
@@ -1580,7 +1742,7 @@ fn cmd_eval_with_correlations(
 
     let had_matches = match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1606,6 +1768,10 @@ fn cmd_eval_with_correlations(
                         renderer.emit(m);
                     }
                 }
+            }
+            for m in &engine.finalize() {
+                had_matches = true;
+                renderer.emit(m);
             }
             had_matches
         }
@@ -1711,6 +1877,7 @@ fn cmd_eval_with_correlations(
     if dump_correlation_state {
         dump_correlation_snapshot(&engine);
     }
+    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
     had_matches
 }
 
@@ -1749,6 +1916,7 @@ fn cmd_eval_detection_only(
         eprintln!("Error compiling rules: {e}");
         process::exit(crate::exit_code::RULE_ERROR);
     }
+    options.report_runtime_placeholders(&engine.rules_with_runtime_placeholders());
 
     if renderer.ctx().show_progress() {
         eprintln!("Loaded {} rules from {}", engine.rule_count(), rules_label);
@@ -1760,9 +1928,9 @@ fn cmd_eval_detection_only(
         "Rules loaded",
     );
 
-    match event_source {
+    let had_matches = match event_source {
         EventSource::SingleJson(json_str) => {
-            let value: serde_json::Value = match serde_json::from_str(&json_str) {
+            let value: serde_json::Value = match rsigma_eval::event::parse_json(&json_str) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Invalid JSON event: {e}");
@@ -1868,7 +2036,9 @@ fn cmd_eval_detection_only(
             }
             match_count > 0
         }
-    }
+    };
+    options.report_budget_run_outs(&engine.runtime_placeholder_budget_exceeded_rules());
+    had_matches
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,6 +2110,8 @@ fn render_field_report(ctx: &ObserveContext) {
             "unique_keys_observed": snapshot.unique_keys,
             "rule_fields_loaded": ctx.rule_field_set.len(),
             "overflow_dropped": snapshot.overflow_dropped,
+            "oversized_keys": snapshot.oversized_keys,
+            "truncated_events": snapshot.truncated_events,
             "max_keys": snapshot.max_keys,
             "uptime_seconds": snapshot.uptime_seconds,
             "intersection_count": coverage.intersection_count,
@@ -2240,11 +2412,14 @@ impl EvalRow {
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let detail = if group.is_empty() {
+                let mut detail = if group.is_empty() {
                     format!("agg={}", c.aggregated_value)
                 } else {
                     format!("{group} | agg={}", c.aggregated_value)
                 };
+                if let Some(absence) = &c.absence {
+                    detail.push_str(&format!(" | missing={}", absence.missing.join(",")));
+                }
                 (c.correlation_type.as_str().to_string(), truncate(detail))
             }
         };
@@ -2350,6 +2525,48 @@ mod tests {
 
     fn partial(yaml: &str) -> config::RsigmaConfigPartial {
         yaml_serde::from_str(yaml).expect("valid partial")
+    }
+
+    #[test]
+    fn runtime_placeholder_budget_flag_beats_config_file() {
+        let (mut args, matches) = parse(&["eval", "--rules", "/r"]);
+        assert_eq!(
+            args.runtime_placeholder_budget,
+            rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET
+        );
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholder_budget: 500\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 500);
+        let (mut args, matches) =
+            parse(&["eval", "--rules", "/r", "--runtime-placeholder-budget", "7"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholder_budget: 500\n"),
+        );
+        assert_eq!(args.runtime_placeholder_budget, 7);
+    }
+
+    #[test]
+    fn runtime_placeholders_flag_beats_config_file() {
+        let (mut args, matches) = parse(&["eval", "--rules", "/r"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholders: reject\n"),
+        );
+        assert_eq!(args.runtime_placeholders, "reject");
+        let (mut args, matches) =
+            parse(&["eval", "--rules", "/r", "--runtime-placeholders", "allow"]);
+        overlay_eval_config(
+            &mut args,
+            &matches,
+            partial("eval:\n  runtime_placeholders: reject\n"),
+        );
+        assert_eq!(args.runtime_placeholders, "allow");
     }
 
     #[test]

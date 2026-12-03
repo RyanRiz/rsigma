@@ -676,6 +676,8 @@ fn test_hard_cap_evicts_the_stalest_groups() {
     // the two groups with the oldest latest timestamps go.
     let v = json!({"action": "click", "User": "newcomer"});
     engine.process_event_at(&JsonEvent::borrow(&v), 200);
+    assert_eq!(engine.take_cap_evictions(), 2);
+    assert_eq!(engine.take_cap_evictions(), 0, "the counter drains");
 
     let users: std::collections::HashSet<String> = engine
         .state
@@ -707,32 +709,131 @@ fn test_hard_cap_evicts_the_stalest_groups() {
 }
 
 #[test]
-fn test_long_window_without_group_cap_is_flagged() {
-    let flagged = |window_lines: &str, config: CorrelationConfig| {
-        let collection = parse_sigma_yaml(&window_mode_yaml(window_lines)).unwrap();
-        let mut engine = CorrelationEngine::new(config);
+fn test_default_group_cap_fits_count_thresholds() {
+    let cap = |correlation_type: &str, condition: &str| {
+        let yaml = window_mode_yaml("    timespan: 1h")
+            .replace("type: event_count", &format!("type: {correlation_type}"))
+            .replace("        gte: 3", condition);
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
         engine.add_collection(&collection).unwrap();
-        engine.has_unbounded_long_window(&engine.correlations[0])
+        default_group_cap(&engine.correlations[0])
     };
-    assert!(flagged("    timespan: 2h", CorrelationConfig::default()));
-    assert!(!flagged("    timespan: 1h", CorrelationConfig::default()));
-    assert!(!flagged(
-        "    timespan: 2h",
-        CorrelationConfig {
-            max_group_entries: Some(10_000),
-            ..Default::default()
-        }
-    ));
+    assert_eq!(
+        cap("event_count", "        gte: 3"),
+        DEFAULT_MAX_GROUP_ENTRIES
+    );
+    assert_eq!(cap("event_count", "        gte: 20000"), 20_001);
+    assert_eq!(cap("event_count", "        gt: 20000"), 20_001);
+    assert_eq!(cap("event_count", "        lt: 50000"), 50_001);
+    assert_eq!(
+        cap("event_count", "        gte: 100\n        lte: 30000"),
+        30_001
+    );
+    assert_eq!(
+        cap("value_count", "        field: User\n        gte: 15000"),
+        15_001
+    );
+    assert_eq!(
+        cap("value_sum", "        field: Bytes\n        gte: 1000000"),
+        DEFAULT_MAX_GROUP_ENTRIES
+    );
+}
 
-    let yaml = window_mode_yaml("    timespan: 24h").replace(
-        "id: corr-win\n",
-        "id: corr-win\nrsigma.max_group_entries: '10000'\n",
+#[test]
+fn test_suppression_active_window() {
+    assert!(suppression_active(100, 100, 60));
+    assert!(suppression_active(100, 159, 60));
+    assert!(!suppression_active(100, 160, 60));
+    assert!(
+        !suppression_active(100, 99, 60),
+        "negative elapsed is expired"
+    );
+    assert!(!suppression_active(100, 100, 0));
+    assert!(!suppression_active(i64::MAX, i64::MIN, u64::MAX));
+    assert!(suppression_active(0, i64::MAX / 2, u64::MAX));
+}
+
+#[test]
+fn test_evict_all_drops_alerts_ahead_of_now() {
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        suppress: Some(60),
+        ..Default::default()
+    });
+    engine
+        .add_collection(&parse_sigma_yaml(&window_mode_yaml("    timespan: 60s")).unwrap())
+        .unwrap();
+    let v = json!({"action": "click", "User": "admin"});
+    for ts in [100, 101, 102] {
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    let key = engine.last_alert.keys().next().unwrap().clone();
+    engine.last_alert.insert(key.clone(), 10_000);
+    engine.evict_expired(200);
+    assert!(!engine.last_alert.contains_key(&key));
+}
+
+#[test]
+fn test_evict_all_floors_now_at_the_high_water_mark() {
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        suppress: Some(600),
+        ..Default::default()
+    });
+    engine
+        .add_collection(&parse_sigma_yaml(&window_mode_yaml("    timespan: 60s")).unwrap())
+        .unwrap();
+    let v = json!({"action": "click", "User": "admin"});
+    for ts in [1000, 1001, 1002] {
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    assert_eq!(engine.last_alert.len(), 1);
+    // An older "now" keeps the alert: it is not ahead of the newest event.
+    engine.evict_expired(500);
+    assert_eq!(engine.last_alert.len(), 1);
+    // Stale windows still go once the floor is past their timespan.
+    let other = json!({"action": "click", "User": "other"});
+    engine.process_event_at(&JsonEvent::borrow(&other), 2000);
+    engine.evict_expired(0);
+    assert_eq!(engine.state_count(), 1, "admin's window aged out");
+}
+
+#[test]
+fn test_wall_clock_is_read_only_when_an_event_passes_it() {
+    let mut engine = windowed_engine("    timespan: 60s");
+    let v = json!({"action": "click", "User": "admin"});
+    engine.process_event_at(&JsonEvent::borrow(&v), 1000);
+    let first = engine.wall_clock;
+    assert!(first >= Utc::now().timestamp() - 5);
+    engine.wall_clock = 5000;
+    engine.process_event_at(&JsonEvent::borrow(&v), 1001);
+    assert_eq!(
+        engine.wall_clock, 5000,
+        "a past event reuses the cached clock"
+    );
+    engine.process_event_at(&JsonEvent::borrow(&v), 6000);
+    assert!(engine.wall_clock >= first);
+}
+
+#[test]
+fn test_future_skip_counts_only_events_that_feed_a_correlation() {
+    let yaml = format!(
+        "{}---\ntitle: Unrelated\nid: unrelated\nlogsource:\n    category: test\ndetection:\n    selection:\n        action: other\n    condition: selection\n",
+        window_mode_yaml("    timespan: 60s")
     );
     let mut engine = CorrelationEngine::new(CorrelationConfig::default());
     engine
         .add_collection(&parse_sigma_yaml(&yaml).unwrap())
         .unwrap();
-    assert!(!engine.has_unbounded_long_window(&engine.correlations[0]));
+    let far = Utc::now().timestamp() + 86_400;
+    let unrelated = json!({"action": "other", "User": "admin"});
+    let r = engine.process_event_at(&JsonEvent::borrow(&unrelated), far);
+    assert_eq!(r.detection_count(), 1, "detections still fire");
+    assert_eq!(engine.future_skipped(), 0);
+    let click = json!({"action": "click", "User": "admin"});
+    engine.process_event_at(&JsonEvent::borrow(&click), far);
+    assert_eq!(engine.future_skipped(), 1);
+    assert_eq!(engine.state_count(), 0);
+    assert!(engine.high_water < far);
 }
 
 #[test]
@@ -859,6 +960,108 @@ level: medium
         fired += engine.process_event_at(&event, ts).correlation_count();
     }
     assert_eq!(fired, 0);
+}
+
+const VALUE_COUNT_SPRAY: &str = r#"
+title: Login
+id: base-vc-spray
+logsource:
+    category: test
+detection:
+    selection:
+        action: login
+    condition: selection
+---
+title: Password Spray
+id: corr-vc-spray
+correlation:
+    type: value_count
+    rules:
+        - base-vc-spray
+    group-by:
+        - Host
+    timespan: 1h
+    condition:
+        field: User
+        gte: 50
+level: high
+"#;
+
+#[test]
+fn test_value_count_duplicates_do_not_fill_the_group_cap() {
+    let collection = parse_sigma_yaml(VALUE_COUNT_SPRAY).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+
+    // 50 distinct users, with 300 more logins by the first one after each:
+    // 14,700 duplicates in one window, more than the default 10,000 cap.
+    let noisy = json!({"action": "login", "Host": "srv01", "User": "user0"});
+    let mut fired = Vec::new();
+    let mut ts = 1_000;
+    for user in 0..49 {
+        let v = json!({"action": "login", "Host": "srv01", "User": format!("user{user}")});
+        fired.push(
+            engine
+                .process_event_at(&JsonEvent::borrow(&v), ts)
+                .correlation_count(),
+        );
+        for _ in 0..300 {
+            engine.process_event_at(&JsonEvent::borrow(&noisy), ts);
+        }
+        ts += 1;
+    }
+    assert_eq!(fired.iter().sum::<usize>(), 0, "49 distinct users so far");
+    let last = json!({"action": "login", "Host": "srv01", "User": "user49"});
+    let result = engine.process_event_at(&JsonEvent::borrow(&last), ts);
+    assert_eq!(
+        result.correlation_count(),
+        1,
+        "the 50th distinct user fires"
+    );
+    assert_eq!(
+        result
+            .correlations()
+            .next()
+            .unwrap()
+            .as_correlation()
+            .unwrap()
+            .aggregated_value,
+        50.0
+    );
+    assert_eq!(engine.take_window_truncations(), 0);
+}
+
+#[test]
+fn test_window_truncation_is_counted() {
+    let yaml = VALUE_COUNT_SPRAY.replace(
+        "id: corr-vc-spray",
+        "id: corr-vc-spray\nrsigma.max_group_entries: '3'",
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    for (ts, user) in [(1, "a"), (2, "b"), (3, "a"), (4, "c"), (5, "d"), (6, "e")] {
+        let v = json!({"action": "login", "Host": "srv01", "User": user});
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    assert_eq!(engine.take_window_truncations(), 2, "b, then a, fell out");
+    assert_eq!(engine.take_window_truncations(), 0, "the counter drains");
+
+    let mut engine = windowed_engine_with_group_cap("    timespan: 100s", 2);
+    let v = json!({"action": "click", "User": "admin"});
+    for ts in 0..5 {
+        engine.process_event_at(&JsonEvent::borrow(&v), ts);
+    }
+    assert_eq!(engine.take_window_truncations(), 3);
+}
+
+#[test]
+fn test_temporal_hits_in_one_second_are_one_entry() {
+    let mut state = WindowState::new_for(CorrelationType::Temporal);
+    for ts in [5, 5, 3, 5, 3, 7] {
+        state.push_temporal(ts, "a");
+    }
+    assert_eq!(state.entry_count(), 3);
 }
 
 // =========================================================================
@@ -988,6 +1191,73 @@ level: high
         fired,
         "value_count with multi-field key should fire when 3 distinct (User, SrcIp) tuples are seen"
     );
+}
+
+#[test]
+fn test_value_count_multi_field_separator_in_a_value_stays_distinct() {
+    // ("a\x1fb", "c") and ("a", "b\x1fc") used to join into the same key, so
+    // three distinct tuples counted as two.
+    let yaml = r#"
+title: Failed Login
+id: failed-login-004
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: failed_login
+    condition: selection
+level: low
+---
+title: Distinct (User, SrcIp) With Separators
+id: corr-vc-004
+correlation:
+    type: value_count
+    rules:
+        - failed-login-004
+    group-by:
+        - Host
+    timespan: 60s
+    condition:
+        field: [User, SrcIp]
+        gte: 3
+level: high
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+
+    let events = [("a\u{1f}b", "c"), ("a", "b\u{1f}c"), ("x", "y")];
+    let mut fired = 0;
+    for (i, (user, ip)) in events.iter().enumerate() {
+        let v = json!({
+            "EventType": "failed_login",
+            "Host": "srv01",
+            "User": user,
+            "SrcIp": ip,
+        });
+        let event = JsonEvent::borrow(&v);
+        fired += engine
+            .process_event_at(&event, 1000 + i as i64)
+            .correlation_count();
+    }
+    assert_eq!(fired, 1, "three distinct tuples reach the threshold");
+}
+
+#[test]
+fn test_composite_value_count_key_forms() {
+    let fields = ["A".to_string(), "B".to_string()];
+    let key = |a: &str, b: &str| {
+        let v = json!({"A": a, "B": b});
+        composite_value_count_key(&JsonEvent::borrow(&v), &fields).unwrap()
+    };
+    assert_eq!(
+        key("x", "y"),
+        "x\u{1f}y",
+        "keys without a separator are unchanged"
+    );
+    assert_eq!(key("a\u{1f}b", "c"), "\u{1f}\u{1f}\u{1f}3:a\u{1f}b1:c");
+    assert_ne!(key("a\u{1f}b", "c"), key("a", "b\u{1f}c"));
+    assert_ne!(key("", "\u{1f}"), key("\u{1f}", ""));
 }
 
 #[test]
@@ -2197,6 +2467,14 @@ level: medium
     let r3 = engine.process_event_at(&JsonEvent::borrow(&ev3), ts + 2);
     // Detection doesn't fire for this event since expand resolves to C:\Users\bob\Temp
     assert_eq!(r3.detection_count(), 0);
+
+    // No User field: the placeholder is unresolved, so nothing matches.
+    let ev4 = json!({"FilePath": "C:\\Users\\\\Temp"});
+    for offset in 3..6 {
+        let r4 = engine.process_event_at(&JsonEvent::borrow(&ev4), ts + offset);
+        assert_eq!(r4.detection_count(), 0);
+        assert_eq!(r4.correlation_count(), 0);
+    }
 }
 
 // =========================================================================
@@ -5483,7 +5761,23 @@ fn test_parent_with_unbuildable_group_key_merges_nothing() {
         "        - corr-a\n    group-by:\n        - User",
         "        - corr-a\n    group-by:\n        - Host",
     );
-    let mut engine = chain_events_engine(&yaml, CorrelationConfig::default());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    assert!(
+        CorrelationEngine::new(CorrelationConfig::default())
+            .add_collection(&collection)
+            .is_err(),
+        "a collection whose parent groups by a field the child lacks is rejected"
+    );
+
+    // Correlations added one by one skip that check; the chain still drops the
+    // child's firings instead of merging them into an unrelated group.
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let mut detections = collection.clone();
+    detections.correlations.clear();
+    engine.add_collection(&detections).unwrap();
+    for corr in &collection.correlations {
+        engine.add_correlation(corr).unwrap();
+    }
     let r = click(&mut engine, 1000, 1);
     assert!(fired(&r, "correlation B").is_none());
     assert!(engine.event_buffers.keys().all(|k| k.corr_idx == 0));
@@ -5718,4 +6012,1774 @@ fn test_no_event_mode_emits_no_sources() {
     let a = fired(&r, "correlation A").unwrap();
     assert!(a.event_sources.is_none());
     assert!(fired(&r, "correlation B").unwrap().event_sources.is_some());
+}
+
+#[test]
+fn test_chained_and_direct_correlations_share_suppression_and_reset() {
+    let detection = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+"#;
+    let direct = format!(
+        "{detection}---
+title: Direct
+correlation:
+    type: temporal
+    rules: [login-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule
+rsigma.suppress: 10m
+rsigma.action: reset
+"
+    );
+    let chained = format!(
+        "{detection}---
+title: Child
+name: child
+correlation:
+    type: temporal
+    rules: [login-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule
+---
+title: Parent
+correlation:
+    type: event_count
+    rules: [child]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        gte: 1
+rsigma.suppress: 10m
+rsigma.action: reset
+"
+    );
+
+    fn fires(yaml: &str, title: &str) -> usize {
+        let collection = parse_sigma_yaml(yaml).unwrap();
+        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+        engine.add_collection(&collection).unwrap();
+        let mut count = 0;
+        for ts in [100, 110, 120] {
+            let v = json!({"EventType": "login", "User": "alice"});
+            let r = engine.process_event_at(&JsonEvent::borrow(&v), ts);
+            count += r.iter().filter(|m| m.header.rule_title == title).count();
+        }
+        count
+    }
+
+    let direct_fires = fires(&direct, "Direct");
+    assert_eq!(direct_fires, 1);
+    assert_eq!(fires(&chained, "Parent"), direct_fires);
+}
+
+// =========================================================================
+// Absence state
+// =========================================================================
+
+fn absence_detections() -> &'static str {
+    r#"
+title: A
+id: a
+logsource:
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    category: test
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: C
+id: c
+logsource:
+    category: test
+detection:
+    selection:
+        Action: c
+    condition: selection
+---
+title: D
+id: d
+logsource:
+    category: test
+detection:
+    selection:
+        Action: d
+    condition: selection
+"#
+}
+
+fn absence_engine(correlation: &str, config: CorrelationConfig) -> CorrelationEngine {
+    let yaml = format!("{}{correlation}", absence_detections());
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    assert!(
+        collection.diagnostics.is_empty(),
+        "{:?}",
+        collection.diagnostics
+    );
+    let mut engine = CorrelationEngine::new(config);
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn hit(engine: &mut CorrelationEngine, action: &str, user: &str, ts: i64) {
+    let event = json!({"Action": action, "User": user});
+    let results = engine.process_event_at(&JsonEvent::borrow(&event), ts);
+    assert!(
+        results
+            .iter()
+            .all(|r| r.is_detection() || r.is_correlation())
+    );
+}
+
+fn absence_state<'a>(
+    engine: &'a CorrelationEngine,
+    title: &str,
+    user: &str,
+) -> Option<&'a WindowState> {
+    let corr_idx = engine
+        .correlations
+        .iter()
+        .position(|c| c.title == title)
+        .unwrap();
+    let key = StateKey {
+        tenant: None,
+        corr_idx,
+        group_key: GroupKey(vec![Some(user.to_string())]),
+    };
+    engine.state.get(&key)
+}
+
+fn obligations(engine: &CorrelationEngine, title: &str, user: &str) -> Vec<crate::Obligation> {
+    match absence_state(engine, title, user) {
+        Some(WindowState::Absence { obligations, .. }) => obligations.iter().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn deadman(engine: &CorrelationEngine, title: &str, user: &str) -> Option<crate::Deadman> {
+    match absence_state(engine, title, user) {
+        Some(WindowState::Absence { deadman, .. }) => deadman.clone(),
+        _ => None,
+    }
+}
+
+const TEMPORAL: &str = r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+"#;
+
+#[test]
+fn absence_obligation_cancellation_boundaries() {
+    for (b_ts, cancelled) in [(40, true), (39, false), (160, true)] {
+        let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+        hit(&mut engine, "a", "alice", 100);
+        let pending = obligations(&engine, "Missing", "alice");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].cancel_lo, 40);
+        assert_eq!(pending[0].deadline, 160);
+        hit(&mut engine, "b", "alice", b_ts);
+        assert_eq!(
+            obligations(&engine, "Missing", "alice").is_empty(),
+            cancelled,
+            "b at {b_ts}"
+        );
+    }
+
+    // One second past the deadline, the obligation fires before B is applied.
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let results = engine.process_event_at(
+        &JsonEvent::borrow(&json!({"Action": "b", "User": "alice"})),
+        161,
+    );
+    assert!(results.iter().any(|r| r.header.rule_title == "Missing"));
+}
+
+#[test]
+fn negated_hit_before_a_is_pre_empted_for_temporal() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "b", "alice", 50);
+    hit(&mut engine, "a", "alice", 100);
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+}
+
+#[test]
+fn ordered_negated_hit_before_a_does_not_cancel() {
+    let ordered = TEMPORAL.replace("type: temporal", "type: temporal_ordered");
+    let mut engine = absence_engine(&ordered, CorrelationConfig::default());
+    hit(&mut engine, "b", "alice", 50);
+    hit(&mut engine, "a", "alice", 100);
+    let pending = obligations(&engine, "Missing", "alice");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].cancel_lo, 101);
+}
+
+#[test]
+fn each_positive_hit_opens_its_own_obligation() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 0);
+    hit(&mut engine, "a", "alice", 4);
+    let pending = obligations(&engine, "Missing", "alice");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].key, 0);
+    assert_eq!(pending[1].key, 4);
+}
+
+#[test]
+fn duplicate_positive_hit_dedupes_by_key() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 10);
+    hit(&mut engine, "a", "alice", 10);
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
+}
+
+#[test]
+fn positive_disjunction_minimizes_the_satisfying_set() {
+    let yaml = r#"---
+title: Either
+correlation:
+    type: temporal
+    rules: [a, b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: (a or c) and not b
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "c", "alice", 90);
+    hit(&mut engine, "a", "alice", 100);
+    let pending = obligations(&engine, "Either", "alice");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1].s_min, 100);
+    assert_eq!(pending[1].s_max, 100);
+    assert_eq!(pending[1].positives, 1);
+}
+
+#[test]
+fn ordered_satisfying_set_uses_the_latest_start() {
+    let yaml = r#"---
+title: Sequence
+correlation:
+    type: temporal_ordered
+    rules: [a, c, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and c and not b
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 10);
+    hit(&mut engine, "c", "alice", 20);
+    hit(&mut engine, "a", "alice", 30);
+    hit(&mut engine, "c", "alice", 40);
+    let pending = obligations(&engine, "Sequence", "alice");
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[1].s_min, 30);
+    assert_eq!(pending[1].s_max, 40);
+    assert_eq!(pending[1].positives, 2);
+}
+
+#[test]
+fn tumbling_obligation_cancels_until_the_bucket_end() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 60s\n    window: tumbling");
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let pending = obligations(&engine, "Missing", "alice");
+    assert_eq!(pending[0].key, 60);
+    assert_eq!(pending[0].cancel_lo, 60);
+    assert_eq!(pending[0].deadline, 119);
+    hit(&mut engine, "b", "alice", 119);
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+}
+
+#[test]
+fn late_negated_hit_cancels_an_earlier_bucket() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 60s\n    window: tumbling")
+        + "rsigma.absence_grace: 10s\n";
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "alice", 125);
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 2);
+    hit(&mut engine, "b", "alice", 110);
+    let pending = obligations(&engine, "Missing", "alice");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].key, 120);
+}
+
+#[test]
+fn deadman_arms_and_slides() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let armed = deadman(&engine, "Silent", "alice").expect("armed");
+    assert_eq!(armed.last_heartbeat, 100);
+    assert_eq!(armed.deadline, 160);
+    hit(&mut engine, "a", "alice", 120);
+    let armed = deadman(&engine, "Silent", "alice").expect("slid");
+    assert_eq!(armed.last_heartbeat, 120);
+    assert_eq!(armed.deadline, 180);
+    assert_eq!(engine.absence_pending(), 1);
+}
+
+#[test]
+fn global_absence_cap_refuses_a_new_pending_group() {
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            max_absence_entries: 1,
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "bob", 100);
+    let counters = engine.take_absence_counters();
+    assert_eq!(counters.refused_global_cap, 1);
+    assert_eq!(engine.absence_pending(), 1);
+}
+
+#[test]
+fn tenant_quota_refuses_a_new_absence_group() {
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(1),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    let alice = json!({"Action": "a", "User": "alice"});
+    let bob = json!({"Action": "a", "User": "bob"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&alice), 100, Some(&tenant));
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&bob), 100, Some(&tenant));
+    let counters = engine.take_absence_counters();
+    assert_eq!(counters.refused_tenant_quota, 1);
+}
+
+#[test]
+fn group_cap_refuses_another_obligation() {
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            max_group_entries: Some(1),
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 10);
+    hit(&mut engine, "a", "alice", 20);
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
+    assert_eq!(engine.take_absence_counters().refused_group_cap, 1);
+}
+
+const SLOW_AND_FAST: &str = r#"---
+title: Slow
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 1h
+    condition: a and not b
+---
+title: Fast
+correlation:
+    type: temporal
+    rules: [c, d]
+    group-by: [User]
+    timespan: 60s
+    condition: c and not d
+"#;
+
+#[test]
+fn global_absence_cap_reclaims_the_group_that_fires_last() {
+    let config = CorrelationConfig {
+        max_absence_entries: 1,
+        ..CorrelationConfig::default()
+    };
+    let mut engine = absence_engine(SLOW_AND_FAST, config.clone());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "c", "bob", 100);
+    let counters = engine.take_absence_counters();
+    assert_eq!(
+        (counters.evicted_global_cap, counters.refused_global_cap),
+        (1, 0)
+    );
+    assert_eq!(engine.absence_pending(), 1);
+    assert!(obligations(&engine, "Slow", "alice").is_empty());
+    assert_eq!(obligations(&engine, "Fast", "bob").len(), 1);
+    engine.assert_absence_index_consistent();
+
+    // The other way round, the newcomer fires last and is refused.
+    let mut engine = absence_engine(SLOW_AND_FAST, config);
+    hit(&mut engine, "c", "bob", 100);
+    hit(&mut engine, "a", "alice", 100);
+    let counters = engine.take_absence_counters();
+    assert_eq!(
+        (counters.evicted_global_cap, counters.refused_global_cap),
+        (0, 1)
+    );
+    assert_eq!(obligations(&engine, "Fast", "bob").len(), 1);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_deadman_that_fires_sooner_reclaims_a_global_absence_slot() {
+    let yaml = r#"---
+title: Slow
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 1h
+    condition: a and not b
+---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not c
+"#;
+    let mut engine = absence_engine(
+        yaml,
+        CorrelationConfig {
+            max_absence_entries: 1,
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "c", "host", 100);
+    assert_eq!(engine.take_absence_counters().evicted_global_cap, 1);
+    assert!(deadman(&engine, "Silent", "host").is_some());
+    assert!(obligations(&engine, "Slow", "alice").is_empty());
+    assert_eq!(engine.absence_pending(), 1);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn absence_group_cap_defaults_to_one_thousand() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 1h");
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    for i in 0..=DEFAULT_ABSENCE_GROUP_ENTRIES as i64 {
+        hit(&mut engine, "a", "alice", i);
+    }
+    assert_eq!(
+        obligations(&engine, "Missing", "alice").len(),
+        DEFAULT_ABSENCE_GROUP_ENTRIES
+    );
+    assert_eq!(engine.take_absence_counters().refused_group_cap, 1);
+}
+
+#[test]
+fn stalest_eviction_skips_pending_absence_groups() {
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            max_state_entries: 1,
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "bob", 101);
+    assert!(absence_state(&engine, "Missing", "alice").is_some());
+    assert_eq!(engine.absence_pending(), 2);
+}
+
+// =========================================================================
+// Absence firing
+// =========================================================================
+
+fn absence_results(
+    engine: &mut CorrelationEngine,
+    title: &str,
+    clock: i64,
+) -> Vec<EvaluationResult> {
+    engine
+        .advance_clock(None, clock)
+        .into_iter()
+        .filter(|r| r.header.rule_title == title)
+        .collect()
+}
+
+#[test]
+fn absence_fires_strictly_after_the_deadline() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    assert!(absence_results(&mut engine, "Missing", 160).is_empty());
+    let fired = absence_results(&mut engine, "Missing", 161);
+    assert_eq!(fired.len(), 1);
+    let body = fired[0].as_correlation().unwrap();
+    assert_eq!(body.absence.as_ref().unwrap().missing, ["b"]);
+    assert_eq!(body.absence.as_ref().unwrap().deadline, 160);
+    assert_eq!(body.absence.as_ref().unwrap().window_start, 40);
+    assert_eq!(body.aggregated_value, 1.0);
+}
+
+#[test]
+fn absence_grace_delays_firing() {
+    let yaml = format!("{TEMPORAL}rsigma.absence_grace: 10s\n");
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    assert!(absence_results(&mut engine, "Missing", 169).is_empty());
+    assert_eq!(absence_results(&mut engine, "Missing", 171).len(), 1);
+}
+
+#[test]
+fn absence_suppression_uses_the_deadline() {
+    let yaml = format!("{TEMPORAL}rsigma.suppress: 30s\n");
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "alice", 110);
+    // The first obligation fires at 161 and records its deadline as the alert.
+    assert_eq!(absence_results(&mut engine, "Missing", 161).len(), 1);
+    // The second deadline (170) is inside the suppression window opened at 160.
+    assert!(absence_results(&mut engine, "Missing", 171).is_empty());
+}
+
+#[test]
+fn absence_alert_keeps_other_obligations_and_reset_clears_them() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "alice", 110);
+    assert_eq!(absence_results(&mut engine, "Missing", 161).len(), 1);
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
+
+    let reset = format!("{TEMPORAL}rsigma.action: reset\n");
+    let mut engine = absence_engine(&reset, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "a", "alice", 110);
+    assert_eq!(absence_results(&mut engine, "Missing", 161).len(), 1);
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+}
+
+#[test]
+fn deadman_fires_drops_and_rearms() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let fired = absence_results(&mut engine, "Silent", 161);
+    assert_eq!(fired.len(), 1);
+    let body = fired[0].as_correlation().unwrap();
+    let absence = body.absence.as_ref().unwrap();
+    assert_eq!(absence.window_start, 100);
+    assert_eq!(absence.deadline, 160);
+    assert_eq!(body.aggregated_value, 0.0);
+    assert!(deadman(&engine, "Silent", "alice").is_none());
+
+    hit(&mut engine, "a", "alice", 200);
+    let armed = deadman(&engine, "Silent", "alice").expect("re-armed");
+    assert_eq!(armed.deadline, 260);
+}
+
+#[test]
+fn fired_deadman_groups_do_not_accumulate_last_alert() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+"#;
+    let groups = 10_000;
+    for suppress in [None, Some(300)] {
+        let config = CorrelationConfig {
+            suppress,
+            ..CorrelationConfig::default()
+        };
+        let mut engine = absence_engine(yaml, config);
+        assert!(groups < engine.config.max_state_entries);
+        for i in 0..groups {
+            hit(&mut engine, "a", &format!("user{i}"), 100);
+        }
+        assert_eq!(engine.advance_clock(None, 161).len(), groups);
+        assert_eq!(engine.state_count(), 0);
+        // A group keeps its alert only for its suppress window.
+        let kept = if suppress.is_some() { groups } else { 0 };
+        assert_eq!(engine.last_alert.len(), kept, "suppress {suppress:?}");
+
+        assert!(engine.advance_clock(None, 460).is_empty());
+        assert_eq!(engine.last_alert.len(), 0, "suppress {suppress:?}");
+    }
+}
+
+#[test]
+fn suppression_still_honored_before_expiry() {
+    let yaml = r#"---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+rsigma.suppress: 300s
+---
+title: Many B
+correlation:
+    type: event_count
+    rules: [b]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 1000
+"#;
+    let tenant_a = TenantId::new("a").unwrap();
+    let tenant_b = TenantId::new("b").unwrap();
+    let send = |engine: &mut CorrelationEngine, tenant: &TenantId, action: &str, user: &str, ts| {
+        let event = json!({"Action": action, "User": user});
+        engine
+            .process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, Some(tenant))
+            .into_iter()
+            .filter(|r| r.header.rule_title == "Silent")
+            .count()
+    };
+    let tick = |engine: &mut CorrelationEngine, tenant: &TenantId, ts| {
+        engine
+            .advance_clock(Some(tenant), ts)
+            .into_iter()
+            .filter(|r| r.header.rule_title == "Silent")
+            .count()
+    };
+
+    // Tenant B running far ahead does not end tenant A's suppression early.
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    send(&mut engine, &tenant_a, "a", "host", 100);
+    assert_eq!(tick(&mut engine, &tenant_a, 161), 1);
+    send(&mut engine, &tenant_b, "a", "host", 900);
+    assert_eq!(tick(&mut engine, &tenant_b, 1000), 1);
+    assert_eq!(send(&mut engine, &tenant_a, "a", "host", 200), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_a, 261),
+        0,
+        "A's 160 alert still suppresses 260"
+    );
+    assert_eq!(send(&mut engine, &tenant_a, "a", "host", 500), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_a, 561),
+        1,
+        "suppression ends at 460"
+    );
+
+    // An alert fired by an idle tick lies ahead of every event so far. A
+    // lagging tenant's events and ticks, which also reclaim through the
+    // state cap, must not treat it as expired.
+    let mut engine = absence_engine(
+        yaml,
+        CorrelationConfig {
+            max_state_entries: 2,
+            max_absence_entries: 2,
+            ..CorrelationConfig::default()
+        },
+    );
+    send(&mut engine, &tenant_a, "a", "host", 300);
+    send(&mut engine, &tenant_b, "a", "host", 500);
+    assert_eq!(tick(&mut engine, &tenant_b, 561), 1);
+    for (user, ts) in [("u1", 301), ("u2", 302), ("u3", 303)] {
+        send(&mut engine, &tenant_a, "b", user, ts);
+    }
+    assert_eq!(tick(&mut engine, &tenant_a, 304), 0);
+    assert_eq!(send(&mut engine, &tenant_b, "a", "host", 600), 0);
+    assert_eq!(
+        tick(&mut engine, &tenant_b, 661),
+        0,
+        "B's 560 alert still suppresses 660"
+    );
+}
+
+#[test]
+fn fallback_timestamps_do_not_advance_the_clock() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    let event = json!({"Action": "a", "User": "alice"});
+    engine.process_event(&JsonEvent::borrow(&event));
+    assert_eq!(engine.clock(None), None);
+}
+
+#[test]
+fn absence_tenant_isolation() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    let tenant_a = TenantId::new("a").unwrap();
+    let tenant_b = TenantId::new("b").unwrap();
+    let event = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), 100, Some(&tenant_a));
+    assert_eq!(engine.advance_clock(Some(&tenant_b), 161).len(), 0);
+    assert_eq!(engine.advance_clock(Some(&tenant_a), 161).len(), 1);
+}
+
+#[test]
+fn deadlines_fire_before_the_events_own_correlations() {
+    let yaml = format!(
+        "{TEMPORAL}---
+title: Many B
+correlation:
+    type: event_count
+    rules: [b]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        gte: 1
+"
+    );
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let results = engine.process_event_at(
+        &JsonEvent::borrow(&json!({"Action": "b", "User": "alice"})),
+        200,
+    );
+    let titles: Vec<&str> = results
+        .iter()
+        .map(|r| r.header.rule_title.as_str())
+        .collect();
+    assert_eq!(titles, ["Missing", "Many B"]);
+}
+
+#[test]
+fn an_overdue_obligation_fires_after_the_hit_is_applied() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    // Advance the tenant clock through another group.
+    hit(&mut engine, "b", "bob", 300);
+    // A late positive hit opens an obligation whose deadline already passed.
+    let results = engine.process_event_at(
+        &JsonEvent::borrow(&json!({"Action": "a", "User": "alice"})),
+        100,
+    );
+    let titles: Vec<&str> = results
+        .iter()
+        .map(|r| r.header.rule_title.as_str())
+        .collect();
+    assert_eq!(titles, ["Missing"]);
+}
+
+#[test]
+fn finalize_fires_obligations_and_leaves_deadmen_armed() {
+    let yaml = r#"---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    group-by: [User]
+    timespan: 60s
+    condition: a and not b
+---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let fired = engine.finalize();
+    let titles: Vec<&str> = fired.iter().map(|r| r.header.rule_title.as_str()).collect();
+    assert_eq!(titles, ["Missing"]);
+    assert!(deadman(&engine, "Silent", "alice").is_some());
+    assert!(obligations(&engine, "Missing", "alice").is_empty());
+}
+
+#[test]
+fn absence_index_stays_consistent() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    engine.assert_absence_index_consistent();
+    hit(&mut engine, "a", "alice", 100);
+    engine.assert_absence_index_consistent();
+    hit(&mut engine, "b", "alice", 120);
+    engine.assert_absence_index_consistent();
+    hit(&mut engine, "a", "bob", 130);
+    engine.assert_absence_index_consistent();
+    let _ = absence_results(&mut engine, "Missing", 161);
+    engine.assert_absence_index_consistent();
+    engine.evict_expired(500);
+    engine.assert_absence_index_consistent();
+    let snapshot = engine.export_state();
+    assert!(engine.import_state(snapshot));
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn absence_clocks_are_listed_per_tenant() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    let tenant = TenantId::new("t1").unwrap();
+    let event = json!({"Action": "a", "User": "alice"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), 100, Some(&tenant));
+    assert_eq!(engine.clock(Some(&tenant)), Some(100));
+    assert_eq!(engine.clocks(), vec![(Some(tenant.clone()), 100)]);
+    assert_eq!(engine.absence_tenants(), vec![Some(tenant)]);
+}
+
+#[test]
+fn absence_pending_counter_matches_introspection_after_firing() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 1_000_000);
+    assert_eq!(engine.absence_pending(), 1);
+    assert_eq!(
+        engine
+            .introspect()
+            .groups
+            .iter()
+            .filter(|g| g.absence.as_ref().is_some_and(|a| a.pending > 0))
+            .count(),
+        1
+    );
+    let fired = engine.advance_clock(None, 1_000_061);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        engine.absence_pending(),
+        0,
+        "{:?}",
+        engine.introspect().groups
+    );
+
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            require_tenant: true,
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t0").unwrap();
+    engine.process_event_at_for_tenant(
+        &JsonEvent::borrow(&json!({"Action": "a", "User": "g0"})),
+        1_000_000,
+        Some(&tenant),
+    );
+    assert_eq!(engine.absence_pending(), 1);
+    let fired = engine.advance_clock(Some(&tenant), 1_000_061);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        engine.absence_pending(),
+        0,
+        "{:?}",
+        engine.introspect().groups
+    );
+}
+
+#[test]
+fn fuzz_seed_negated_disjunction_pending_counter() {
+    let yaml = r#"---
+title: A
+id: a-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: D
+id: d-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: d
+    condition: selection
+---
+title: A without B or D
+correlation:
+    type: temporal
+    rules: [a-rule, b-rule, d-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: a-rule and not (b-rule or d-rule)
+"#;
+    let mut engine = absence_engine(
+        yaml,
+        CorrelationConfig {
+            require_tenant: true,
+            emit_detections: true,
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t0").unwrap();
+    engine.process_event_at_for_tenant(
+        &JsonEvent::borrow(&json!({"@timestamp": 1_000_000, "Action": "a", "User": "g0"})),
+        1_000_000,
+        Some(&tenant),
+    );
+    assert_eq!(engine.absence_pending(), 1);
+    engine.advance_clock(Some(&tenant), 1_000_005);
+    assert_eq!(engine.absence_pending(), 1);
+    engine.advance_clock(Some(&tenant), 1_000_061);
+    assert_eq!(
+        engine.absence_pending(),
+        0,
+        "{:?}",
+        engine.introspect().groups
+    );
+}
+
+#[test]
+fn cancelling_an_obligation_decrements_the_pending_count() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    assert_eq!(engine.absence_pending(), 1);
+    hit(&mut engine, "b", "alice", 110);
+    assert_eq!(engine.absence_pending(), 0);
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn deadman_snapshot_round_trip_preserves_the_group() {
+    let yaml = r#"---
+title: A
+id: a-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: Silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a-rule
+"#;
+    let mut engine = absence_engine(
+        yaml,
+        CorrelationConfig {
+            require_tenant: true,
+            emit_detections: true,
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t0").unwrap();
+    engine.process_event_at_for_tenant(
+        &JsonEvent::borrow(&json!({"Action": "a", "User": "g0"})),
+        1_000_000,
+        Some(&tenant),
+    );
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.window_entries(), 1);
+    let mut restored = absence_engine(
+        yaml,
+        CorrelationConfig {
+            require_tenant: true,
+            emit_detections: true,
+            ..CorrelationConfig::default()
+        },
+    );
+    assert!(restored.import_state(snapshot));
+    assert_eq!(restored.state_count(), 1);
+}
+
+#[test]
+fn a_late_positive_hit_after_an_obligation_is_retained() {
+    let yaml = r#"---
+title: Either
+correlation:
+    type: temporal
+    rules: [a, b, c]
+    group-by: [User]
+    timespan: 60s
+    condition: (a or c) and not b
+"#;
+    let mut engine = absence_engine(yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    hit(&mut engine, "c", "alice", 90);
+    match absence_state(&engine, "Either", "alice") {
+        Some(WindowState::Absence { positive_hits, .. }) => {
+            assert_eq!(positive_hits.get("c").map(|hits| hits.len()), Some(1));
+        }
+        other => panic!("expected absence state, got {other:?}"),
+    }
+}
+
+#[test]
+fn time_eviction_keeps_a_pending_tumbling_obligation() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 60s\n    window: tumbling")
+        + "rsigma.absence_grace: 5m\n";
+    let mut engine = absence_engine(&yaml, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    // Another tenant's newer event time drives eviction while alice's
+    // obligation still waits out its grace.
+    engine.evict_expired(300);
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
+    assert_eq!(engine.absence_pending(), 1);
+    engine.assert_absence_index_consistent();
+    assert_eq!(absence_results(&mut engine, "Missing", 420).len(), 1);
+    assert_eq!(engine.absence_pending(), 0);
+}
+
+#[test]
+fn tenant_quota_eviction_keeps_a_pending_tumbling_obligation() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 60s\n    window: tumbling")
+        + "rsigma.absence_grace: 5m\n";
+    let mut engine = absence_engine(
+        &yaml,
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(1),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    let alice = json!({"Action": "a", "User": "alice"});
+    let bob = json!({"Action": "a", "User": "bob"});
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&alice), 100, Some(&tenant));
+    engine.process_event_at_for_tenant(&JsonEvent::borrow(&bob), 300, Some(&tenant));
+    assert_eq!(engine.absence_pending(), 1);
+    engine.assert_absence_index_consistent();
+    let fired = engine.advance_clock(Some(&tenant), 420);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(engine.absence_pending(), 0);
+}
+
+#[test]
+fn a_tumbling_reset_keeps_the_evidence_of_a_pending_obligation() {
+    let yaml = TEMPORAL.replace("timespan: 60s", "timespan: 60s\n    window: tumbling")
+        + "rsigma.absence_grace: 30s\n";
+    let mut engine = absence_engine(
+        &yaml,
+        CorrelationConfig {
+            correlation_event_mode: CorrelationEventMode::Refs,
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 100);
+    // The next bucket's first hit resets the window before the first
+    // obligation's grace has passed.
+    hit(&mut engine, "a", "alice", 125);
+    let fired = absence_results(&mut engine, "Missing", 150);
+    assert_eq!(fired.len(), 1);
+    let refs = fired[0]
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .clone()
+        .unwrap();
+    assert_eq!(refs.iter().map(|r| r.timestamp).collect::<Vec<_>>(), [100]);
+    let fired = absence_results(&mut engine, "Missing", 210);
+    let refs = fired[0]
+        .as_correlation()
+        .unwrap()
+        .event_refs
+        .clone()
+        .unwrap();
+    assert_eq!(refs.iter().map(|r| r.timestamp).collect::<Vec<_>>(), [125]);
+}
+
+#[test]
+fn stalest_eviction_drops_absence_groups_without_a_deadline() {
+    let mut engine = absence_engine(
+        TEMPORAL,
+        CorrelationConfig {
+            max_state_entries: 10,
+            ..CorrelationConfig::default()
+        },
+    );
+    hit(&mut engine, "a", "alice", 100);
+    for i in 0..50 {
+        hit(&mut engine, "b", &format!("user{i}"), 101 + i);
+    }
+    assert!(
+        engine.state_count() - engine.absence_pending() <= 10,
+        "{}",
+        engine.state_count()
+    );
+    assert_eq!(obligations(&engine, "Missing", "alice").len(), 1);
+    assert_eq!(engine.absence_pending(), 1);
+}
+
+#[test]
+fn importing_clocks_without_absence_rules_drops_them() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 100);
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.version, 3);
+
+    let threshold = TEMPORAL.replace("a and not b", "a and b");
+    let mut restored = absence_engine(&threshold, CorrelationConfig::default());
+    assert!(restored.import_state(snapshot));
+    assert!(restored.clocks().is_empty());
+    assert_eq!(restored.export_state().version, 2);
+}
+
+#[test]
+fn a_negated_hit_between_two_triggers_covers_both_only_under_temporal() {
+    let five_minutes = TEMPORAL.replace("timespan: 60s", "timespan: 5m");
+    let mut engine = absence_engine(&five_minutes, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 0);
+    hit(&mut engine, "b", "alice", 60);
+    hit(&mut engine, "a", "alice", 240);
+    assert!(engine.finalize().is_empty());
+
+    let ordered = five_minutes.replace("type: temporal", "type: temporal_ordered");
+    let mut engine = absence_engine(&ordered, CorrelationConfig::default());
+    hit(&mut engine, "a", "alice", 0);
+    hit(&mut engine, "b", "alice", 60);
+    hit(&mut engine, "a", "alice", 240);
+    let fired = engine.finalize();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        fired[0]
+            .as_correlation()
+            .unwrap()
+            .absence
+            .as_ref()
+            .unwrap()
+            .deadline,
+        540
+    );
+}
+
+#[test]
+fn an_invalid_absence_grace_fails_to_compile_only_on_an_absence_correlation() {
+    for grace in ["30seconds", "30"] {
+        let yaml = format!(
+            "{}{TEMPORAL}rsigma.absence_grace: {grace}\n",
+            absence_detections()
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+        let error = engine.add_collection(&collection).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid rsigma.absence_grace"),
+            "{grace}: {error}"
+        );
+    }
+
+    let threshold = TEMPORAL.replace("a and not b", "a and b") + "rsigma.absence_grace: 30\n";
+    absence_engine(&threshold, CorrelationConfig::default());
+}
+
+#[test]
+fn the_latest_event_decides_whether_a_tenant_follows_the_wall_clock() {
+    let mut engine = absence_engine(TEMPORAL, CorrelationConfig::default());
+    let untimed = json!({"Action": "z", "User": "alice"});
+    engine.process_event(&JsonEvent::borrow(&untimed));
+    assert!(engine.follows_wall_clock(None));
+    assert_eq!(engine.clock(None), None);
+
+    let timed = json!({"Action": "z", "User": "alice", "@timestamp": 1_000});
+    engine.process_event(&JsonEvent::borrow(&timed));
+    assert!(!engine.follows_wall_clock(None));
+    assert_eq!(engine.clock(None), Some(1_000));
+
+    let mut plain = absence_engine(
+        &TEMPORAL.replace("a and not b", "a and b"),
+        CorrelationConfig::default(),
+    );
+    plain.process_event(&JsonEvent::borrow(&untimed));
+    assert!(!plain.follows_wall_clock(None));
+}
+
+// =========================================================================
+// Chained value-aggregating parents and empty windows
+// =========================================================================
+
+/// A detection, a child `event_count` that fires on every event and groups by
+/// `child_group_by`, and `parent` (a correlation over the child).
+fn chained_collection(child_group_by: &str, parent: &str) -> String {
+    format!(
+        r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: child
+id: child
+correlation:
+    type: event_count
+    rules:
+        - det-transfer
+    group-by: {child_group_by}
+    timespan: 5m
+    condition:
+        gte: 1
+---
+{parent}
+"#
+    )
+}
+
+/// Feed one `transfer` event per `(field, value)` and return the step (1-based)
+/// at which the correlation titled `parent` first fired, with its value.
+fn first_parent_firing(yaml: &str, events: &[serde_json::Value]) -> Option<(usize, f64)> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(emit_every_hop());
+    engine.add_collection(&collection).unwrap();
+    for (step, event) in events.iter().enumerate() {
+        let r = engine.process_event_at(&JsonEvent::borrow(event), 1_000 + step as i64);
+        if let Some(body) = r
+            .correlations()
+            .find(|c| c.header.rule_title == "parent")
+            .and_then(|c| c.as_correlation())
+        {
+            return Some((step + 1, body.aggregated_value));
+        }
+    }
+    None
+}
+
+fn transfers(field: &str, values: &[&str]) -> Vec<serde_json::Value> {
+    values
+        .iter()
+        .map(|v| json!({"action": "transfer", "User": "alice", field: v}))
+        .collect()
+}
+
+#[test]
+fn chained_value_count_counts_distinct_values_from_child_firings() {
+    let yaml = chained_collection(
+        "[User, SourceIp]",
+        r#"title: parent
+correlation:
+    type: value_count
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3"#,
+    );
+    let events = transfers(
+        "SourceIp",
+        &["10.0.0.1", "10.0.0.1", "10.0.0.2", "10.0.0.3"],
+    );
+    assert_eq!(first_parent_firing(&yaml, &events), Some((4, 3.0)));
+}
+
+#[test]
+fn chained_numeric_aggregations_use_values_from_child_firings() {
+    let cases = [
+        (
+            "value_sum",
+            "gte: 300",
+            vec!["100", "150", "100"],
+            (3, 350.0),
+        ),
+        ("value_avg", "gte: 120", vec!["100", "150"], (2, 125.0)),
+        ("value_median", "gte: 20", vec!["10", "30"], (2, 20.0)),
+        (
+            "value_percentile",
+            "percentile: 100\n        gte: 40",
+            vec!["10", "40"],
+            (2, 40.0),
+        ),
+    ];
+    for (corr_type, condition, values, expected) in cases {
+        let yaml = chained_collection(
+            "[User, Bytes]",
+            &format!(
+                r#"title: parent
+correlation:
+    type: {corr_type}
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        {condition}"#
+            ),
+        );
+        assert_eq!(
+            first_parent_firing(&yaml, &transfers("Bytes", &values)),
+            Some(expected),
+            "{corr_type}"
+        );
+    }
+}
+
+#[test]
+fn chained_parent_condition_field_missing_from_the_child_is_rejected() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: value_count
+    rules:
+        - child
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3"#,
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let error = engine.add_collection(&collection).unwrap_err().to_string();
+    assert!(
+        error.contains("'parent'") && error.contains("SourceIp") && error.contains("'child'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn chained_parent_group_by_missing_from_the_child_is_rejected() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: event_count
+    rules:
+        - child
+    group-by:
+        - Host
+    timespan: 5m
+    condition:
+        gte: 2"#,
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let error = engine.add_collection(&collection).unwrap_err().to_string();
+    assert!(
+        error.contains("Host") && error.contains("'child'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn chained_parent_resolves_its_group_by_alias_for_the_child() {
+    let yaml = chained_collection(
+        "[User]",
+        r#"title: parent
+correlation:
+    type: event_count
+    rules:
+        - child
+    aliases:
+        account:
+            child: User
+    group-by:
+        - account
+    timespan: 5m
+    condition:
+        gte: 2"#,
+    );
+    let events = transfers("SourceIp", &["10.0.0.1", "10.0.0.2"]);
+    assert_eq!(first_parent_firing(&yaml, &events), Some((2, 2.0)));
+}
+
+#[test]
+fn an_upper_bound_condition_does_not_fire_on_an_empty_window() {
+    for (corr_type, condition) in [
+        ("value_count", "lt: 3"),
+        ("value_count", "lte: 0"),
+        ("value_sum", "lt: 10"),
+        ("value_avg", "lte: 5"),
+        ("value_median", "lt: 10"),
+        ("value_percentile", "lt: 10"),
+    ] {
+        let yaml = format!(
+            r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: parent
+correlation:
+    type: {corr_type}
+    rules:
+        - det-transfer
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        {condition}
+"#
+        );
+        let without_field = vec![json!({"action": "transfer", "User": "alice"}); 3];
+        assert_eq!(
+            first_parent_firing(&yaml, &without_field),
+            None,
+            "{corr_type} {condition}: no event contributed a value"
+        );
+    }
+}
+
+#[test]
+fn an_upper_bound_condition_fires_once_a_value_contributes() {
+    let yaml = r#"
+title: transfer
+id: det-transfer
+logsource:
+    product: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: parent
+correlation:
+    type: value_count
+    rules:
+        - det-transfer
+    group-by:
+        - User
+    timespan: 5m
+    condition:
+        field: Bytes
+        lt: 3
+"#;
+    let events = vec![
+        json!({"action": "transfer", "User": "alice"}),
+        json!({"action": "transfer", "User": "alice", "Bytes": "7"}),
+    ];
+    assert_eq!(first_parent_firing(yaml, &events), Some((2, 1.0)));
+}
+
+// =========================================================================
+// Pending absence groups and the state caps
+// =========================================================================
+
+/// Captures `log` warnings per thread, so a test sees only its own.
+mod warnings {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CAPTURED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Capture;
+
+    impl log::Log for Capture {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                CAPTURED.with(|c| c.borrow_mut().push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Install the capturing logger once and clear this thread's warnings.
+    pub(super) fn start() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&Capture).is_ok() {
+                log::set_max_level(log::LevelFilter::Warn);
+            }
+        });
+        CAPTURED.with(|c| c.borrow_mut().clear());
+    }
+
+    pub(super) fn take() -> Vec<String> {
+        CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
+/// `TEMPORAL` plus an `event_count` correlation on `c` that fires on its
+/// second hit.
+fn absence_and_pair() -> String {
+    format!(
+        "{TEMPORAL}---
+title: Pair
+correlation:
+    type: event_count
+    rules: [c]
+    group-by: [User]
+    timespan: 1h
+    condition:
+        gte: 2
+"
+    )
+}
+
+/// Open four pending absence groups, then hit `Pair` for carol, dave, and
+/// carol again, returning whether the third hit fired.
+fn pair_fires_after_pending_groups(
+    engine: &mut CorrelationEngine,
+    tenant: Option<&TenantId>,
+) -> bool {
+    let mut send = |action: &str, user: &str, ts: i64| {
+        let event = json!({"Action": action, "User": user});
+        engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, tenant)
+    };
+    for user in ["u0", "u1", "u2", "u3"] {
+        send("a", user, 100);
+    }
+    send("c", "carol", 101);
+    send("c", "dave", 102);
+    send("c", "carol", 103)
+        .iter()
+        .any(|r| r.header.rule_title == "Pair")
+}
+
+#[test]
+fn pending_absence_at_cap_does_not_sweep_windows() {
+    warnings::start();
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries: 4,
+            max_absence_entries: 4,
+            ..CorrelationConfig::default()
+        },
+    );
+    assert!(pair_fires_after_pending_groups(&mut engine, None));
+    assert_eq!(engine.absence_pending(), 4);
+    assert_eq!(engine.take_cap_evictions(), 0);
+    assert_eq!(warnings::take(), Vec::<String>::new());
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn pending_absence_at_tenant_quota_does_not_sweep_windows() {
+    warnings::start();
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(4),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    assert!(pair_fires_after_pending_groups(&mut engine, Some(&tenant)));
+    assert_eq!(engine.absence_pending(), 4);
+    assert_eq!(engine.take_tenant_quota_evictions(), 0);
+    assert_eq!(warnings::take(), Vec::<String>::new());
+    engine.assert_absence_index_consistent();
+}
+
+#[test]
+fn a_full_tenant_still_makes_room_for_an_absence_group() {
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries_per_tenant: Some(2),
+            ..CorrelationConfig::default()
+        },
+    );
+    let tenant = TenantId::new("t1").unwrap();
+    for (action, user, ts) in [("c", "carol", 100), ("c", "dave", 101), ("a", "alice", 102)] {
+        let event = json!({"Action": action, "User": user});
+        engine.process_event_at_for_tenant(&JsonEvent::borrow(&event), ts, Some(&tenant));
+    }
+    assert_eq!(engine.absence_pending(), 1);
+    assert_eq!(engine.take_absence_counters().refused_tenant_quota, 0);
+    assert_eq!(engine.take_tenant_quota_evictions(), 1);
+}
+
+#[test]
+fn windows_are_still_capped_beside_pending_absence_groups() {
+    let mut engine = absence_engine(
+        &absence_and_pair(),
+        CorrelationConfig {
+            max_state_entries: 10,
+            max_absence_entries: 10,
+            ..CorrelationConfig::default()
+        },
+    );
+    for i in 0..4 {
+        hit(&mut engine, "a", &format!("u{i}"), 100);
+    }
+    for i in 0..30 {
+        hit(&mut engine, "c", &format!("w{i}"), 100 + i);
+    }
+    assert_eq!(engine.absence_pending(), 4);
+    assert!(engine.state_count() - engine.absence_pending() <= 10);
+    assert!(engine.take_cap_evictions() > 0);
+}
+
+#[test]
+fn absence_cap_above_state_cap_is_rejected() {
+    let config = |absence, state| CorrelationConfig {
+        max_absence_entries: absence,
+        max_state_entries: state,
+        ..CorrelationConfig::default()
+    };
+    let err = config(11, 10).validate().unwrap_err().to_string();
+    assert!(
+        err.contains("max_absence_entries (11) must not be larger than max_state_entries (10)"),
+        "{err}"
+    );
+    assert!(config(10, 10).validate().is_ok());
+    assert!(CorrelationConfig::default().validate().is_ok());
+}
+
+// =========================================================================
+// Non-finite numbers
+// =========================================================================
+
+const SUM: &str = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Large Upload
+id: large-upload
+correlation:
+    type: value_sum
+    rules: [upload]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+
+fn sum_engine() -> CorrelationEngine {
+    let collection = parse_sigma_yaml(SUM).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    engine.add_collection(&collection).unwrap();
+    engine
+}
+
+fn upload(engine: &mut CorrelationEngine, bytes: serde_json::Value, ts: i64) -> Option<f64> {
+    let event = json!({"action": "upload", "User": "alice", "bytes": bytes});
+    engine
+        .process_event_at(&JsonEvent::borrow(&event), ts)
+        .correlations()
+        .next()
+        .map(|r| r.as_correlation().unwrap().aggregated_value)
+}
+
+#[test]
+fn nan_inf_values_are_ignored() {
+    for bad in ["NaN", "nan", "inf", "-Infinity", "1e999"] {
+        let mut engine = sum_engine();
+        assert_eq!(upload(&mut engine, json!(60), 1000), None, "{bad}");
+        assert_eq!(upload(&mut engine, json!(bad), 1001), None, "{bad}");
+        assert_eq!(upload(&mut engine, json!(50), 1002), Some(110.0), "{bad}");
+    }
+}
+
+#[test]
+fn finite_values_still_reach_threshold() {
+    let mut engine = sum_engine();
+    assert_eq!(upload(&mut engine, json!("40.5"), 1000), None);
+    assert_eq!(upload(&mut engine, json!(1e300), 1001), Some(1e300 + 40.5));
+    let mut engine = sum_engine();
+    assert_eq!(upload(&mut engine, json!(-5), 1000), None);
+    assert_eq!(upload(&mut engine, json!(105), 1001), Some(100.0));
+}
+
+#[test]
+fn as_f64_rejects_non_finite_values() {
+    for text in [
+        "NaN",
+        "nan",
+        "inf",
+        "-inf",
+        "Infinity",
+        "-Infinity",
+        "1e999",
+    ] {
+        assert_eq!(EventValue::Str(text.into()).as_f64(), None, "{text}");
+    }
+    assert_eq!(EventValue::Float(f64::NAN).as_f64(), None);
+    assert_eq!(EventValue::Float(f64::INFINITY).as_f64(), None);
+    assert_eq!(EventValue::Str("2.5".into()).as_f64(), Some(2.5));
+    assert_eq!(EventValue::Int(-3).as_f64(), Some(-3.0));
+}
+
+#[test]
+fn chained_non_finite_contributions_are_ignored() {
+    let yaml = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Per Size
+id: per-size
+correlation:
+    type: event_count
+    rules: [upload]
+    group-by: [User, bytes]
+    timespan: 60s
+    condition:
+        gte: 1
+---
+title: Total
+id: total
+correlation:
+    type: value_sum
+    rules: [per-size]
+    group-by: [User]
+    timespan: 60s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let mut engine = CorrelationEngine::new(CorrelationConfig {
+        emit_detections: true,
+        ..CorrelationConfig::default()
+    });
+    engine.add_collection(&collection).unwrap();
+    let mut total = |bytes: &str, ts: i64| {
+        let event = json!({"action": "upload", "User": "alice", "bytes": bytes});
+        engine
+            .process_event_at(&JsonEvent::borrow(&event), ts)
+            .correlations()
+            .find(|r| r.header.rule_title == "Total")
+            .map(|r| r.as_correlation().unwrap().aggregated_value)
+    };
+    assert_eq!(total("60", 1000), None);
+    assert_eq!(total("NaN", 1001), None);
+    assert_eq!(total("inf", 1002), None);
+    assert_eq!(total("50", 1003), Some(110.0));
 }

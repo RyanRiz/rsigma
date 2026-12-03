@@ -111,6 +111,11 @@ pub(crate) struct BacktestArgs {
     #[arg(long = "findings", value_name = "PATH")]
     pub findings: Option<PathBuf>,
 
+    /// The project `findings` came from, when `backtest.findings` in a
+    /// project config file set it.
+    #[arg(skip)]
+    pub findings_project: Option<crate::output::ProjectOutput>,
+
     /// Finding wire shape written to `--findings`: `native` (default) or `ocsf`.
     #[arg(long = "finding-format", value_parser = ["native", "ocsf"])]
     pub finding_format: Option<String>,
@@ -145,6 +150,8 @@ fn overlay_backtest_config(
         )
     };
 
+    let origin = base.origin;
+    let global = base.global;
     if let Some(bt) = base.backtest {
         let cli_rules = explicit("rules");
         let cli_ruleset = explicit("ruleset");
@@ -219,6 +226,10 @@ fn overlay_backtest_config(
             && let Some(v) = bt.findings
         {
             args.findings = Some(v);
+            args.findings_project = crate::output::ProjectOutput::from_origin(
+                origin.backtest_findings.clone(),
+                global.as_ref(),
+            );
         }
         if !explicit("finding_format")
             && let Some(v) = bt.finding_format
@@ -262,7 +273,10 @@ pub(crate) fn cmd_backtest(args: BacktestArgs, ctx: OutputCtx) -> i32 {
         if let Some(code) = findings_path_collision(findings, &args) {
             return code;
         }
-        Some(crate::output::OutputFile::create(findings.clone()))
+        Some(crate::output::OutputFile::open(
+            findings.clone(),
+            args.findings_project.as_ref(),
+        ))
     } else {
         None
     };
@@ -603,41 +617,31 @@ fn collect_corpus_files(roots: &[PathBuf]) -> Result<Vec<CorpusFile>, String> {
                 path: root.clone(),
             });
         } else if root.is_dir() {
-            walk_dir(root, root, &mut out)?;
+            walk_dir(root, &mut out)?;
         }
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(out)
 }
 
-fn walk_dir(root: &Path, dir: &Path, out: &mut Vec<CorpusFile>) -> Result<(), String> {
-    let read = std::fs::read_dir(dir)
-        .map_err(|e| format!("could not read corpus directory {}: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for entry in read {
-        let entry = entry.map_err(|e| {
-            format!(
-                "could not read corpus directory entry in {}: {e}",
-                dir.display()
-            )
-        })?;
-        paths.push(entry.path());
+fn walk_dir(root: &Path, out: &mut Vec<CorpusFile>) -> Result<(), String> {
+    let options = crate::walk_options().accept(rsigma_parser::walk::any_file);
+    let walk = rsigma_parser::walk::walk_files(root, &options)
+        .map_err(|e| format!("could not read corpus directory {}: {e}", root.display()))?;
+    for skipped in &walk.skipped {
+        eprintln!("Warning: {skipped}");
     }
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            walk_dir(root, &path, out)?;
-        } else if path.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            let key = rel
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            out.push(CorpusFile {
-                key,
-                kind: classify(&path),
-                path,
-            });
-        }
+    for file in walk.files {
+        let path = file.path;
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let key = rel
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        out.push(CorpusFile {
+            key,
+            kind: classify(&path),
+            path,
+        });
     }
     Ok(())
 }

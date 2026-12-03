@@ -30,10 +30,10 @@ A detection key made only of modifiers, such as `'|all':`, applies its values to
 
 | Key | Matches when |
 |---|---|
-| `'|all': [a, b]` | every value occurs somewhere in the event, in one event value or in several |
-| `'|neq': [a, b]` | no event value contains any of the values |
-| `'|startswith': a` | some event value starts with `a` |
-| `'|re': 'a.*b'` | some event value matches the regular expression |
+| `'\|all': [a, b]` | every value occurs somewhere in the event, in one event value or in several |
+| `'\|neq': [a, b]` | no event value contains any of the values |
+| `'\|startswith': a` | some event value starts with `a` |
+| `'\|re': 'a.*b'` | some event value matches the regular expression |
 
 ```yaml
 detection:
@@ -44,11 +44,13 @@ detection:
     condition: keywords
 ```
 
+A field-less boolean is the word, as in a keyword list, so `'': true` matches `flag is TRUE now` and `'|neq': true` matches events without the word. A modifier that compares one typed value, `cidr`, `fieldref`, `gt`, `gte`, `lt`, `lte`, or a time part such as `hour`, has nothing to compare against without a field, and neither does a null check, so `'|cidr': 10.0.0.0/8` or `'': null` fails to parse, as `'|exists': true` does. pySigma rejects these keys too. In an array body, `ips[any]|cidr: 10.0.0.0/8` or `vals[any]: null` compares each member, and stays valid.
+
 Inside an array body, such as `tags[any]: 'admin'`, a field-less value matches the array member itself rather than any value in the event. See [Array Matching](../guide/array-matching.md).
 
 ## Converting keywords
 
-Backends render each keyword value as one full-text term. A field-less `|all` list becomes the terms joined with `AND`, and `|neq` negates them. A field-less value with `startswith` or `endswith` has no full-text equivalent and fails conversion with `UnsupportedKeyword`.
+Backends render each keyword value as one full-text term. The test backend adds `*` around a field-less `contains` value, as pySigma does, and leaves a keyword list as written. {{ added "unreleased" }} A field-less `|all` list becomes the terms joined with `AND`, and `|neq` negates them. A field-less value with `startswith` or `endswith` has no full-text equivalent and fails conversion with `UnsupportedKeyword`. A field-less value with `cased` matches case-sensitively where the backend can do so, as LynxDB does with a regex, and fails conversion where its full-text search ignores case, as PostgreSQL's does. {{ added "unreleased" }} A field-less value with `base64` or `base64offset` encodes to fragments of a longer base64 string, so PostgreSQL and LynxDB match each fragment as a substring rather than as a whole word. {{ added "unreleased" }}
 
 Full-text engines may match keywords differently from the evaluator: PostgreSQL matches whole tokens rather than substrings (see [PostgreSQL keywords](backends/postgres.md)), and Fibratus has no full-text search, so keyword rules fail to convert.
 

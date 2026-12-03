@@ -15,13 +15,16 @@ CLI flags and library API calls always take precedence over `custom_attributes` 
 
 | Attribute | Effect | Equivalent CLI flag | Scope |
 |-----------|--------|---------------------|-------|
-| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. | `--timestamp-field` | Engine |
+| `rsigma.timestamp_field` | Prepends a field name to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`. The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "unreleased" }} | `--timestamp-field` | Engine |
 | `rsigma.suppress` | Suppression window for repeated correlation alerts. Duration string: `5m`, `1h`, `30s`. | `--suppress` | Engine + per-correlation |
 | `rsigma.action` | Post-fire action: `alert` (keep state, re-alert) or `reset` (clear window). | `--action` | Engine + per-correlation |
+| `rsigma.window` | Correlation window mode: `sliding`, `tumbling`, or `session`. Overrides `correlation.window`. See [Correlation Rules](../guide/correlations.md#time-windows). {{ added "unreleased" }} | None | Per-correlation |
+| `rsigma.gap` | Inactivity gap that closes a session window. Duration string: `5m`, `30s`. Required with `rsigma.window: session`. On any other window mode, a gap set by a pipeline or overlay is dropped, and one written in the rule is an error. Overrides `correlation.gap`. {{ added "unreleased" }} | None | Per-correlation |
 | `rsigma.include_event` | Embed the full event JSON in detection output for this rule. `"true"` or `"false"`. | `--include-event` | Per-rule |
 | `rsigma.correlation_event_mode` | Correlation event inclusion: `none`, `full` (deflate-compressed bodies), `refs` (timestamp + ID only). On a chained parent, also makes its child correlations retain events for it, while their own output keeps their own mode. {{ added "0.28.0" }} | `--correlation-event-mode` | Per-correlation |
 | `rsigma.max_correlation_events` | Cap on events stored per correlation window for this rule. Integer. On a chained parent, also raises its child correlations' retention cap to at least this value. {{ added "0.28.0" }} | `--max-correlation-events` | Per-correlation |
-| `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. | `--max-group-entries` | Per-correlation |
+| `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. Without it or the flag, the cap is 10,000, raised to one more than the largest threshold of an `event_count` or `value_count` condition. {{ added "unreleased" }} For `value_count` an entry is a distinct value, and for the temporal types hits in the same second are one entry. {{ added "unreleased" }} | `--max-group-entries` | Per-correlation |
+| `rsigma.absence_grace` | Delay past an absence correlation's deadline before it fires. Duration string such as `30s`; `0s` is allowed and is the default. Read at compile time, so it works at the top level, in this block, and from pipelines and overlays. An unparseable value on an absence correlation is a compile error; on any other correlation it has no effect. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities). {{ added "unreleased" }} | None | Per-correlation |
 | `rsigma.exemplars` | Embedded example events that should or should not match this rule. The engine never interprets them at match time; [`rule test`](../cli/rule/test.md) executes them. | `rule test` | Per-rule |
 
 ### Example: keep full events for a brute-force rule, default for everything else
@@ -166,6 +169,24 @@ custom_attributes:
 ```
 
 The generated SQL targets `siem.process_events` instead of the default `security_events`.
+
+## Names that match a standard key
+
+{{ added "unreleased" }}
+
+A custom attribute named after a standard key of a detection, correlation, or filter rule (such as `title`, `level`, `correlation`, or `filter`), or after the collection key `action`, never sets that key. Inside the `custom_attributes:` block, the parser keeps it as a custom attribute and reports a `CustomAttribute` warning, the same for all three document kinds. A top-level key that is standard only for another document kind, such as the `logsource` an `action: global` template merges into a correlation, is kept as a custom attribute without a warning. When RSigma writes a rule back out (for example `ruleset build` or reverse conversion), such an attribute goes under the `custom_attributes:` block so it reads back unchanged; every other custom attribute stays a top-level key. Ruleset overlays refuse to set these names.
+
+## Writing attributes back out
+
+{{ added "unreleased" }}
+
+When RSigma writes a rule back out (`ruleset build`, reverse conversion, drafts, and the rules it stages for sigma-cli), every custom attribute reads back as the same value:
+
+- A YAML tag such as `!foo` keeps its name. Every byte outside the URI characters libyaml and PyYAML both accept in a tag (ASCII letters and digits and `-_;/?:@&=+$.~*'()`) is percent-encoded, so `!a b` is written `!a%20b`, and `!`, `#`, `,`, `[`, `]`, `{`, `}`, line breaks, and non-ASCII characters are encoded too. YAML readers decode the escapes, so the tag reads back unchanged.
+- A key of 1024 bytes or more is written in the explicit `? key` form, because YAML readers do not read a longer implicit key. The same applies to logsource keys, detection and selection names, and correlation aliases.
+- A mapping key that is itself a mapping, a sequence, or a tagged value is written in YAML flow style, for example `{a: b}: 1`.
+
+Each document RSigma writes for `ruleset build` or for sigma-cli is parsed again and must read back with the same id, name, title, and custom attributes. A value YAML cannot carry fails that check with an error naming the rule instead of being written: a tag on a value that is already tagged, or a tag holding a NUL character, which libyaml reads as the end of the tag. Parsing YAML never produces either; only a library caller can build one.
 
 ## Other namespaces
 

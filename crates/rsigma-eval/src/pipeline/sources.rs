@@ -35,6 +35,31 @@ pub struct DynamicSource {
     pub required: bool,
     /// Fallback value if the source cannot be resolved.
     pub default: Option<yaml_serde::Value>,
+    /// Whether values expanded from this source keep Sigma wildcard meaning.
+    ///
+    /// `false` (the default) escapes `\`, `*`, and `?` in every value spliced
+    /// into a pipeline variable, so a feed value matches only identical text.
+    /// `true` passes values through, so `*` and `?` act as wildcards.
+    /// Values from a source that [escapes its own values](Self::escapes_values)
+    /// are always passed through, and such a source rejects `true`.
+    pub wildcards: bool,
+}
+
+impl DynamicSource {
+    /// Whether the source escapes its own values: a TAXII source or one with
+    /// `format: stix` escapes `\`, `*`, and `?` in its observable arrays, so
+    /// its values are spliced into pipeline variables as built.
+    pub fn escapes_values(&self) -> bool {
+        match &self.source_type {
+            SourceType::Taxii { .. } => true,
+            SourceType::Http { format, .. } | SourceType::File { format, .. } => {
+                *format == DataFormat::Stix
+            }
+            SourceType::Command { .. } | SourceType::Nats { .. } | SourceType::Watchlist { .. } => {
+                false
+            }
+        }
+    }
 }
 
 /// Type-specific configuration for a dynamic source.
@@ -100,10 +125,15 @@ pub enum SourceType {
         auth: TaxiiAuthConfig,
         /// Page size sent as the TAXII `limit`.
         page_size: usize,
+        /// Wall-clock cap on one poll, across its pages, preflight requests, and retries.
+        poll_timeout: Duration,
         /// Which indicators become source values.
         stix: StixOptions,
     },
 }
+
+/// Default wall-clock cap on one TAXII poll (`poll_timeout`).
+pub const DEFAULT_TAXII_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Credential environment-variable names for a TAXII source.
 ///
@@ -293,6 +323,23 @@ pub fn scan_source_templates(text: &str) -> impl Iterator<Item = SourceTemplate<
             sub_path: caps.get(2).map(|m| m.as_str()),
         }
     })
+}
+
+/// Append `fragment` to the Sigma value text `out` so that neither changes how
+/// the other parses.
+///
+/// A backslash escapes the character after it. When `out` ends in an odd
+/// number of backslashes, its last one escapes nothing in `out`, so it is a
+/// literal backslash, but appended as is it would escape the first character
+/// of `fragment`: `C:\` followed by `\*` reads as `\\` and a wildcard. That
+/// backslash is doubled first, which keeps it literal and leaves `fragment`
+/// to parse on its own.
+pub fn push_sigma_text(out: &mut String, fragment: &str) {
+    let trailing = out.bytes().rev().take_while(|&b| b == b'\\').count();
+    if !fragment.is_empty() && !trailing.is_multiple_of(2) {
+        out.push('\\');
+    }
+    out.push_str(fragment);
 }
 
 /// Where in the pipeline a source reference appears.

@@ -6,7 +6,7 @@
 //! duplicated here. Explicit `--config` keeps every test hermetic (it bypasses
 //! the system/user discovery chain).
 
-mod common;
+use crate::common;
 
 use common::{rsigma, temp_file};
 use predicates::prelude::*;
@@ -532,11 +532,11 @@ fn validate_reports_semantic_errors_by_config_path() {
         ),
         (
             "convert.groups.b",
-            "convert groups 'a' and 'b' both write ./build/a.sql",
+            "convert groups 'a' and 'b' write the same file ./build/a.sql",
         ),
         (
             "convert.groups.c",
-            "convert groups 'a' and 'c' both write build/a.sql.manifest.json",
+            "convert groups 'a' and 'c' write the same file build/a.sql.manifest.json",
         ),
     ];
     assert_eq!(
@@ -775,4 +775,26 @@ fn documented_rsigma_yaml_examples_validate() {
         "expected at least 26 documented rsigma.yaml examples, found {}",
         blocks.len()
     );
+}
+
+#[test]
+fn config_template_and_schema_include_max_absence_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("rsigma.yaml");
+    rsigma()
+        .args(["config", "init", "-o", cfg.to_str().unwrap()])
+        .assert()
+        .success();
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("max_absence_entries"), "{text}");
+
+    let output = rsigma()
+        .args(["config", "schema"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let schema = String::from_utf8(output).unwrap();
+    assert!(schema.contains("max_absence_entries"), "{schema}");
 }

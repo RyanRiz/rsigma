@@ -35,7 +35,7 @@ All bodies are JSON unless otherwise noted. All responses include a `Content-Typ
 | `/api/v1/sources/{source_id}/indicators` | POST | `sources:write` | Add or refresh indicators. Audited. |
 | `/api/v1/sources/{source_id}/indicators` | PUT | `sources:write` | Replace the unexpired set. Audited. |
 | `/api/v1/sources/{source_id}/indicators` | DELETE | `sources:write` | Delete named indicators. Audited. |
-| `/api/v1/sources/cache/{source_id}` | DELETE | `sources:write` | Invalidate one source's cache so the next read fetches fresh. |
+| `/api/v1/sources/cache/{source_id}` | DELETE | `sources:write` | Invalidate one source's cache and re-resolve it. |
 | `/api/v1/fields` | GET | `fields:read` | Combined gap + broken-coverage report. Requires `--observe-fields`. |
 | `/api/v1/fields/unknown` | GET | `fields:read` | Fields seen in events that no rule references. Requires `--observe-fields`. |
 | `/api/v1/fields/missing` | GET | `fields:read` | Fields referenced by rules that have never appeared in an event. Requires `--observe-fields`. |
@@ -56,6 +56,10 @@ Endpoint details are split across three pages:
 - This page: probes, authentication, reload, event ingest, dynamic sources, and OTLP ingest.
 - [HTTP API: Detection State](http-api-state.md): status and counters, correlations, incidents and incident bundles, risk, silences, the audit trail, dispositions, and rules.
 - [HTTP API: Live Observability](http-api-observability.md): field and schema observability, the live event tap, and the live detection tail.
+
+## Host and Origin checks
+
+{{ added "unreleased" }} Before authentication and routing, a TCP listener refuses a request whose `Host` is not an accepted host (`403`, or `400` when it is missing or malformed) or whose `Origin` names another site (`403`). Both answer with a JSON body such as `{"error": "Host header is not allowed"}`. Probes and `unix://` listeners skip the checks. See [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation) for the accepted hosts and `--api-allowed-host`.
 
 ## Authentication
 
@@ -126,6 +130,12 @@ curl -sS http://127.0.0.1:9090/readyz
 {"status":"not_ready","rules_loaded":false}
 ```
 
+Once a stdin source has stopped on a read error, `/readyz` stays at 503 with `"input_failed": true`, whatever later reloads do, until the daemon exits. {{ added "unreleased" }}
+
+```json
+{"status":"not_ready","rules_loaded":true,"input_failed":true}
+```
+
 ## Reload
 
 ### `POST /api/v1/reload`
@@ -160,6 +170,8 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/events \
 ```
 
 Lines that fail to parse increment `rsigma_events_parse_errors_total` and are dropped silently. To inspect parse errors, scrape `/metrics` or watch the daemon's stderr log.
+
+A line that is not valid UTF-8 is queued with the invalid bytes replaced by `U+FFFD` and counted in `rsigma_input_invalid_utf8_total{source="http"}`. A line over 1 MiB refuses the whole request with `413` before any line is queued, so a retried request never duplicates events. {{ added "unreleased" }}
 
 ## Dynamic sources
 
@@ -228,7 +240,7 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/sources/resolve/ip_blocklist
 {"status":"resolve_triggered","source_id":"ip_blocklist"}
 ```
 
-Returns `404 {"error":"no dynamic sources configured"}` when no sources are registered, and `429 {"status":"resolve_already_pending"}` if a refresh for the same `source_id` is still in flight.
+Returns `404 {"error":"no dynamic sources configured"}` when no sources are registered, and `404 {"error":"unknown source"}` when no source has that id. {{ added "unreleased" }} A request is never dropped: requests for a source that is still resolving coalesce into one more resolve after the current one, so both resolve endpoints always answer `200` and no longer return `429`. {{ added "unreleased" }}
 
 ### `DELETE /api/v1/sources/cache/{source_id}`
 
@@ -244,11 +256,13 @@ curl -sS -X DELETE http://127.0.0.1:9090/api/v1/sources/cache/ip_blocklist
 
 The endpoint returns `200 OK` for any source ID regardless of whether that ID is currently configured; nonexistent IDs are a no-op. If you need a strict check, list `/api/v1/sources` first and confirm the source is registered before invalidating.
 
+After invalidating, the daemon re-resolves the source the same way `POST /api/v1/sources/resolve/{source_id}` does, so the cache is filled again without a second request. Until it is, a watchlist's `GET /api/v1/sources/{source_id}/indicators` reports `pending: true` and `rsigma_watchlist_refresh_pending` is `1`. A rule rebuild in that window keeps the value the running rules were built with for an optional source, and reads a watchlist from its indicator set, so invalidating a cache never empties the rules that use it. {{ added "unreleased" }}
+
 ### Watchlist indicators
 
 {{ added "0.28.0" }}
 
-`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs.
+`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "unreleased" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs.
 
 `POST` and `PUT` take:
 
@@ -263,11 +277,11 @@ The endpoint returns `200 OK` for any source ID regardless of whether that ID is
 }
 ```
 
-`ttl` is optional. `POST` answers `{"source_id","added","updated","total"}`. `PUT` answers `{"source_id","total","removed"}` and drops every unexpired value the body does not name.
+`ttl` is optional. `POST` answers `{"source_id","added","updated","total","revision"}`. `PUT` answers `{"source_id","total","removed","revision"}` and drops every unexpired value the body does not name.
 
-`DELETE` takes `{"indicators":["198.51.100.7"]}` and answers `{"source_id","removed","not_found","total"}`. When `--state-db` is set, the audit trail records a SHA-256 digest of that body. The body itself is not stored.
+`DELETE` takes `{"indicators":["198.51.100.7"]}` and answers `{"source_id","removed","not_found","total","revision"}`. When `--state-db` is set, the audit trail records a SHA-256 digest of that body. The body itself is not stored.
 
-`GET` accepts `limit` (default 1000, at most 10000) and `offset` (default 0). The answer is `{"source_id","total","indicators":[{"value","added_at","expires_at"}]}`, sorted by value. `expires_at` is `null` when the indicator does not expire.
+`GET` accepts `limit` (default 1000, at most 10000) and `offset` (default 0). The answer is `{"source_id","total","revision","applied_revision","pending","indicators":[{"value","added_at","expires_at"}]}`, sorted by value. `expires_at` is `null` when the indicator does not expire. `applied_revision` is the latest revision the source cache holds, which rule rebuilds and `lookup` enrichers read; `pending` is `true` while a change has not reached it. A change still pending after 30 seconds is logged, and `rsigma_watchlist_refresh_pending` and `rsigma_watchlist_refresh_delay_seconds` track the wait. {{ added "unreleased" }}
 
 | Status | When |
 |--------|------|
@@ -291,6 +305,8 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/sources/c2_ips/indicators \
 OTLP log ingestion over HTTP. Accepts `application/x-protobuf` or `application/json`, optionally gzip-encoded. Returns `application/x-protobuf` (or `application/json` matching the request) with the standard OTLP `ExportLogsServiceResponse`. Requires the daemon to be built with `daemon-otlp`.
 
 The request body is limited to 2 MiB as sent. A gzip-encoded body is also limited to 4 MiB after decompression, the same limit the gRPC transport applies, and a larger body is rejected with `413 Payload Too Large`. {{ added "0.25.0" }}
+
+A request with more log records than `--otlp-max-records` (default 10,000) is rejected with `413` before it is decoded, and log records past the flattening limits are reported in the response's partial success. See [OTLP Integration: Request limits](../guide/otlp-integration.md#request-limits). {{ added "unreleased" }}
 
 ### gRPC `LogsService/Export`
 

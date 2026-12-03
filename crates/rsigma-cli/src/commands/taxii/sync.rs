@@ -1,4 +1,4 @@
-//! `rsigma taxii sync`: import a TAXII collection into an on-disk [`FsStore`].
+//! `rsigma taxii sync`: import a TAXII collection into an on-disk [`FsStore`](rstix::store::FsStore).
 
 use std::path::PathBuf;
 use std::process;
@@ -7,14 +7,15 @@ use std::time::Duration;
 use clap::Args;
 use rstix::core::StixId;
 use rstix::model::ParseOptions;
-use rstix::store::FsStore;
 use rstix::taxii::{
     ApiKeyHeader, BasicAuth, BearerAuth, CapabilityPolicy, ClientCertificate,
-    DEFAULT_INGEST_BUNDLE_ID, IngestError, IngestOptions, PostSubmitPolicy, PreflightPolicy,
-    TaxiiClient, TaxiiClientConfig, TaxiiError, TaxiiFilter, ingest_collection_with_bundle_id,
+    DEFAULT_INGEST_BUNDLE_ID, DEFAULT_MAX_OBJECTS_PER_SYNC, DEFAULT_MAX_PAGES_PER_SYNC,
+    IngestError, IngestOptions, PostSubmitPolicy, PreflightPolicy, TaxiiClient, TaxiiClientConfig,
+    TaxiiError, TaxiiFilter, ingest_collection_with_bundle_id,
 };
 use serde::Serialize;
 
+use super::store::{open_store, warn_marking_conflicts};
 use crate::exit_code;
 use crate::output::{OutputCtx, Tabular, render_report};
 
@@ -33,7 +34,7 @@ pub struct TaxiiSyncArgs {
     #[arg(long)]
     pub collection: String,
 
-    /// Local [`FsStore`] root directory (created when missing).
+    /// Local [`FsStore`](rstix::store::FsStore) root directory (created when missing).
     #[arg(long, value_name = "DIR")]
     pub store: PathBuf,
 
@@ -41,9 +42,18 @@ pub struct TaxiiSyncArgs {
     #[arg(long = "bundle-id", default_value = DEFAULT_INGEST_BUNDLE_ID)]
     pub bundle_id: String,
 
-    /// TAXII page size (`limit` query parameter).
+    /// TAXII page size (`limit` query parameter). A page with more than
+    /// twice this many objects fails the sync.
     #[arg(long, default_value_t = 64)]
     pub limit: usize,
+
+    /// Most objects pages one sync fetches before it fails.
+    #[arg(long = "max-pages", default_value_t = DEFAULT_MAX_PAGES_PER_SYNC)]
+    pub max_pages: usize,
+
+    /// Most objects one sync receives before it fails.
+    #[arg(long = "max-objects", default_value_t = DEFAULT_MAX_OBJECTS_PER_SYNC)]
+    pub max_objects: usize,
 
     /// Parse MITRE ATT&CK and other custom SDOs (`x_*` types).
     #[arg(long)]
@@ -148,7 +158,9 @@ struct ImportSummary {
     objects_added: usize,
     objects_updated: usize,
     objects_deduplicated: usize,
+    versions_dropped: usize,
     fingerprint_conflicts: usize,
+    marking_conflicts: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +200,10 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         eprintln!("invalid --limit: must be greater than zero");
         process::exit(exit_code::CONFIG_ERROR);
     }
+    if args.max_pages == 0 || args.max_objects == 0 {
+        eprintln!("invalid --max-pages or --max-objects: must be greater than zero");
+        process::exit(exit_code::CONFIG_ERROR);
+    }
 
     if args.basic_user.is_some() ^ args.basic_password.is_some() {
         eprintln!("--basic-user and --basic-password must be supplied together");
@@ -221,10 +237,12 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         process::exit(exit_code::CONFIG_ERROR);
     });
 
+    let policy = rsigma_runtime::default_egress_policy();
     let mut config = TaxiiClientConfig::new(&args.server)
         .timeout(timeout)
         .allow_insecure_http(args.allow_insecure_http)
-        .parse_options(ParseOptions::default().allow_custom(args.allow_custom));
+        .parse_options(ParseOptions::default().allow_custom(args.allow_custom))
+        .address_filter(std::sync::Arc::new(move |ip| policy.permit_ip(ip).is_ok()));
 
     if args.no_preflight {
         config = config.preflight(PreflightPolicy::Disabled);
@@ -266,10 +284,7 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         process::exit(exit_code::CONFIG_ERROR);
     });
 
-    let store = FsStore::open(&args.store).unwrap_or_else(|err| {
-        eprintln!("failed to open store at {}: {err}", args.store.display());
-        process::exit(exit_code::CONFIG_ERROR);
-    });
+    let store = open_store(&args.store, args.allow_custom);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -283,7 +298,9 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         let api_root = resolve_api_root(&client, args.api_root.as_deref())
             .await
             .map_err(|err| IngestError::Taxii(*err))?;
-        let mut ingest_options = IngestOptions::producer_strict();
+        let mut ingest_options = IngestOptions::producer_strict()
+            .max_pages_per_sync(args.max_pages)
+            .max_objects_per_sync(args.max_objects);
         if args.allow_invalid {
             ingest_options = ingest_options.allow_invalid_objects();
         }
@@ -313,7 +330,9 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
             objects_added: report.import.objects_added,
             objects_updated: report.import.objects_updated,
             objects_deduplicated: report.import.objects_deduplicated,
+            versions_dropped: report.import.versions_dropped,
             fingerprint_conflicts: report.import.fingerprint_conflicts.len(),
+            marking_conflicts: report.import.marking_conflicts.len(),
         },
         validation: ValidationSummary {
             objects_validated: report.validation.objects_validated,
@@ -332,6 +351,14 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         SyncMetricRow::new(
             "objects_deduplicated",
             report.import.objects_deduplicated.to_string(),
+        ),
+        SyncMetricRow::new(
+            "versions_dropped",
+            report.import.versions_dropped.to_string(),
+        ),
+        SyncMetricRow::new(
+            "marking_conflicts",
+            report.import.marking_conflicts.len().to_string(),
         ),
         SyncMetricRow::new(
             "objects_validated",
@@ -361,6 +388,7 @@ pub fn cmd_taxii_sync(args: TaxiiSyncArgs, ctx: OutputCtx) {
         }
     }
 
+    warn_marking_conflicts(&report.import.marking_conflicts);
     render_report(&ctx, &envelope, &rows);
 
     if args.strict && !report.validation.is_valid() {

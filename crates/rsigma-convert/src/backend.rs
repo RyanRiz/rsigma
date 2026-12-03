@@ -6,7 +6,7 @@ use rsigma_ir::{IrDetection, IrDetectionItem, IrPattern, IrPatternPart, IrStrOp,
 use rsigma_parser::*;
 
 use crate::error::{ConvertError, Result};
-use crate::state::{ConversionState, ConvertResult};
+use crate::state::{ConversionScope, ConversionState, ConvertResult};
 
 /// Process-wide cache for compiled regexes keyed by pattern string.
 static REGEX_CACHE: Mutex<Option<HashMap<&'static str, regex::Regex>>> = Mutex::new(None);
@@ -140,6 +140,22 @@ pub trait Backend: Send + Sync {
         output_format: &str,
         pipeline_state: &PipelineState,
     ) -> Result<Vec<String>>;
+
+    /// [`convert_rule`](Self::convert_rule) for a rule converted as part of
+    /// a collection, where `scope` holds the named objects that the queries
+    /// of the collection's earlier rules create. A backend whose queries
+    /// create named objects, such as views, records them in `scope` and
+    /// keeps its names apart from earlier ones. The default ignores `scope`.
+    fn convert_rule_in_scope(
+        &self,
+        rule: &SigmaRule,
+        output_format: &str,
+        pipeline_state: &PipelineState,
+        scope: &mut ConversionScope,
+    ) -> Result<Vec<String>> {
+        let _ = scope;
+        self.convert_rule(rule, output_format, pipeline_state)
+    }
 
     // --- Condition combinators ---
 
@@ -319,6 +335,51 @@ pub trait Backend: Send + Sync {
         state: &mut ConversionState,
     ) -> Result<String>;
 
+    /// Case-sensitive keyword (unbound) string term, for `|cased`. The
+    /// default rejects it, since a full-text search usually ignores case.
+    fn convert_keyword_str_cased(
+        &self,
+        _pattern: &IrPattern,
+        _state: &mut ConversionState,
+    ) -> Result<String> {
+        Err(ConvertError::UnsupportedModifier(
+            "cased on a keyword, which this backend can't match case-sensitively".into(),
+        ))
+    }
+
+    /// Field-less string with `contains`, such as `'|contains': oami`. pySigma
+    /// adds `*` around it as it does for a field; the default renders it as
+    /// any other keyword term, since a keyword already matches a substring.
+    fn convert_keyword_contains(
+        &self,
+        pattern: &IrPattern,
+        case_insensitive: bool,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        if case_insensitive {
+            self.convert_keyword_str(pattern, state)
+        } else {
+            self.convert_keyword_str_cased(pattern, state)
+        }
+    }
+
+    /// Keyword (unbound) string term that can sit inside a word, such as a
+    /// `base64offset` fragment of an encoded value. A full-text search over
+    /// whole words misses it, so such backends override this; the default
+    /// renders it as any other keyword term.
+    fn convert_keyword_substr(
+        &self,
+        pattern: &IrPattern,
+        case_insensitive: bool,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        if case_insensitive {
+            self.convert_keyword_str(pattern, state)
+        } else {
+            self.convert_keyword_str_cased(pattern, state)
+        }
+    }
+
     /// Keyword (unbound) numeric term.
     fn convert_keyword_num(
         &self,
@@ -379,6 +440,23 @@ pub trait Backend: Send + Sync {
     /// The correlation method used when the converting user selects none.
     fn default_correlation_method(&self) -> &str {
         "default"
+    }
+
+    /// The query a correlation embeds for a detection rule it references,
+    /// which [`crate::convert_collection`] passes to the correlation in the
+    /// `_rule_queries` state.
+    ///
+    /// `None` (the default) reuses the first query [`Backend::convert_rule`]
+    /// returned for `output_format`. PostgreSQL overrides this because its
+    /// correlations read every column of the matched events, which a rule's
+    /// `fields` projection or a `view` wrapper would hide.
+    fn correlation_source_query(
+        &self,
+        _rule: &SigmaRule,
+        _output_format: &str,
+        _pipeline_state: &PipelineState,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Convert a correlation rule, discarding any non-fatal warnings.
@@ -524,6 +602,9 @@ pub struct TextQueryConfig {
 
     // --- Field-to-field comparison ---
     pub field_eq_field_expression: Option<&'static str>,
+    pub field_eq_field_startswith_expression: Option<&'static str>,
+    pub field_eq_field_endswith_expression: Option<&'static str>,
+    pub field_eq_field_contains_expression: Option<&'static str>,
     pub field_eq_field_escaping_quoting: bool,
 
     // --- Deferred query parts ---
@@ -690,6 +771,16 @@ pub fn render_query_template(template: &str, lookup: impl Fn(&str) -> Option<Str
     out
 }
 
+/// [`render_query_template`] with a fixed set of `(placeholder, text)` pairs.
+pub(crate) fn fill_placeholders(template: &str, values: &[(&str, &str)]) -> String {
+    render_query_template(template, |key| {
+        values
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, text)| (*text).to_string())
+    })
+}
+
 /// Assemble the final query from the main condition string and any deferred parts.
 pub fn text_finish_query(
     cfg: &TextQueryConfig,
@@ -706,8 +797,11 @@ pub fn text_finish_query(
     // State defaults take precedence over state values.
     let mut result = render_query_template(cfg.query_expression, |key| match key {
         "query" => Some(main_query.to_string()),
-        "rule.title" => Some(rule.title.clone()),
-        "rule.id" => rule.id.clone(),
+        "rule.title" => Some(sanitize_single_line(&rule.title).into_owned()),
+        "rule.id" => rule
+            .id
+            .as_deref()
+            .map(|id| sanitize_single_line(id).into_owned()),
         _ => cfg
             .state_defaults
             .iter()
@@ -819,62 +913,61 @@ pub fn text_convert_field_str_ir(
 
     if is_cased {
         if is_contains && let Some(expr) = cfg.case_sensitive_contains_expression {
-            return Ok(ConvertResult::Query(
-                expr.replace("{field}", &escaped_field)
-                    .replace("{value}", &value_str),
-            ));
+            return Ok(ConvertResult::Query(fill_placeholders(
+                expr,
+                &[("field", &escaped_field), ("value", &value_str)],
+            )));
         }
         if is_startswith && let Some(expr) = cfg.case_sensitive_startswith_expression {
-            return Ok(ConvertResult::Query(
-                expr.replace("{field}", &escaped_field)
-                    .replace("{value}", &value_str),
-            ));
+            return Ok(ConvertResult::Query(fill_placeholders(
+                expr,
+                &[("field", &escaped_field), ("value", &value_str)],
+            )));
         }
         if is_endswith && let Some(expr) = cfg.case_sensitive_endswith_expression {
-            return Ok(ConvertResult::Query(
-                expr.replace("{field}", &escaped_field)
-                    .replace("{value}", &value_str),
-            ));
+            return Ok(ConvertResult::Query(fill_placeholders(
+                expr,
+                &[("field", &escaped_field), ("value", &value_str)],
+            )));
         }
         if let Some(expr) = cfg.case_sensitive_match_expression {
-            return Ok(ConvertResult::Query(
-                expr.replace("{field}", &escaped_field)
-                    .replace("{value}", &value_str),
-            ));
+            return Ok(ConvertResult::Query(fill_placeholders(
+                expr,
+                &[("field", &escaped_field), ("value", &value_str)],
+            )));
         }
     }
 
     if is_contains && let Some(expr) = cfg.contains_expression {
-        return Ok(ConvertResult::Query(
-            expr.replace("{field}", &escaped_field)
-                .replace("{value}", &value_str),
-        ));
+        return Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", &escaped_field), ("value", &value_str)],
+        )));
     }
     if is_startswith && let Some(expr) = cfg.startswith_expression {
-        return Ok(ConvertResult::Query(
-            expr.replace("{field}", &escaped_field)
-                .replace("{value}", &value_str),
-        ));
+        return Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", &escaped_field), ("value", &value_str)],
+        )));
     }
     if is_endswith && let Some(expr) = cfg.endswith_expression {
-        return Ok(ConvertResult::Query(
-            expr.replace("{field}", &escaped_field)
-                .replace("{value}", &value_str),
-        ));
+        return Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", &escaped_field), ("value", &value_str)],
+        )));
     }
 
     if pattern.has_wildcards()
         && let Some(expr) = cfg.wildcard_match_expression
     {
-        return Ok(ConvertResult::Query(
-            expr.replace("{field}", &escaped_field)
-                .replace("{value}", &value_str),
-        ));
+        return Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", &escaped_field), ("value", &value_str)],
+        )));
     }
 
     let result = if let Some(expr) = cfg.eq_expression {
-        expr.replace("{field}", &escaped_field)
-            .replace("{value}", &value_str)
+        fill_placeholders(expr, &[("field", &escaped_field), ("value", &value_str)])
     } else {
         format!("{escaped_field}{}{value_str}", cfg.eq_token)
     };
@@ -909,5 +1002,26 @@ mod tests {
         );
         assert_eq!(render_query_template("", lookup), "");
         assert_eq!(render_query_template("{query", lookup), "{query");
+    }
+
+    #[test]
+    fn text_finish_query_keeps_rule_metadata_on_one_line() {
+        static CONFIG: super::TextQueryConfig = super::TextQueryConfig {
+            query_expression: "# {rule.title} {rule.id}\n{query}",
+            ..crate::backends::test::TEXT_QUERY_TEST_CONFIG
+        };
+        let mut rule = rsigma_parser::parse_sigma_yaml(
+            "title: T\nlogsource:\n    category: test\ndetection:\n    selection:\n        a: b\n    condition: selection\n",
+        )
+        .unwrap()
+        .rules
+        .remove(0);
+        rule.title = "a\nb\r\u{85}c\u{2028}d".to_string();
+        rule.id = Some("x\u{2029}y".to_string());
+        let state = crate::state::ConversionState::new(Default::default());
+        assert_eq!(
+            super::text_finish_query(&CONFIG, "q", &state, &rule),
+            "# a b  c d x y\nq"
+        );
     }
 }

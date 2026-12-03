@@ -6,7 +6,7 @@ description: "rstix Rust crate for STIX 2.1: typed objects for all built-in STIX
 
 {{ added "0.15.0" }}
 
-`rstix` is the RSigma workspace crate for STIX 2.1. It provides typed Rust objects for all 42 built-in STIX types (3 meta, 19 SDO, 2 SRO, 18 SCO), bundle ingestion with streaming, extension round-trip, T1 advisory validation via `Bundle::validate()` (default `serde`), and an optional T2 Validation Pipeline (`validate` feature).
+`rstix` is the RSigma workspace crate for [STIX 2.1](https://oasis-open.github.io/cti-documentation/stix/intro). It provides typed Rust objects for all 42 built-in STIX types (3 meta, 19 SDO, 2 SRO, 18 SCO), bundle ingestion with streaming, extension round-trip, T1 advisory validation via `Bundle::validate()` (default `serde`), and an optional T2 Validation Pipeline (`validate` feature).
 
 API reference: [docs.rs/rstix](https://docs.rs/rstix), the [crate README](https://github.com/timescale/rsigma/blob/main/crates/rstix/README.md), and the [crate source](https://github.com/timescale/rsigma/tree/main/crates/rstix).
 
@@ -100,12 +100,12 @@ flowchart LR
 | Component | Role | Status |
 | --------- | ---- | ------ |
 | Lexer | Tokenizer; 64 KiB input cap | Done |
-| Parser | Recursive-descent parser | Done |
+| Parser | Recursive-descent parser; 64-level depth (parentheses, `NOT`, `IN` lists, and qualifiers), 256 observations, and 256 comparisons per observation, all enforced while parsing {{ added "unreleased" }} | Done |
 | SCO type checker | SCO schema + extension paths | Done |
-| Evaluator | Level 1-3 evaluation | Done |
+| Evaluator | Level 1-3 evaluation; each observation expression is matched against each observation once, within a step limit {{ added "unreleased" }} | Done |
 | Observation context | `ObservationContext`, observed-data builder | Done |
-| Regex safety | Regex compile size limit + PCRE DOTALL for `MATCHES` | Done |
-| Path resolver | Object-path resolution, CIDR, `_ref` via bundle | Done |
+| Regex safety | Regex compile size limit + PCRE DOTALL for `MATCHES`; regexes compiled once and shared by every pattern, within a 64 MiB cache {{ added "unreleased" }} | Done |
+| Path resolver | Object-path resolution, CIDR, `_ref` via bundle; each dereference step keeps every object once and is capped {{ added "unreleased" }} | Done |
 | Canonical printer | `Pattern::canonical` | Done |
 
 ```rust
@@ -142,6 +142,19 @@ Evaluation notes (STIX §9):
 - **`extensions.'…'`**: predefined SCO extension paths (e.g. `windows-pebinary-ext.sections[*].entropy`).
 - **`ISSUBSET`/`ISSUPERSET` on string**: IP/CIDR subset checks per §9.6.
 
+### Evaluation limits
+
+{{ added "unreleased" }}
+
+| Limit | Value | When exceeded |
+| ----- | ----- | ------------- |
+| `MAX_REF_DEREFERENCES` | 8 `_ref` or `_refs` dereferences in one object path | `Pattern::parse` fails with `PatternError::TypeError`. |
+| `MAX_PATH_TARGETS` | 10,000 distinct objects reached by one dereference step | Evaluation fails with `PatternMatchError::PathTooWide`. |
+| `MAX_EVAL_STEPS` | 10,000,000 steps in one evaluation | Evaluation fails with `PatternMatchError::StepLimitExceeded`. |
+| `MATCHES_REGEX_CACHE_BYTES_GLOBAL` | 64 MiB of compiled `MATCHES` regexes kept for every pattern in the process | The least recently used regexes are dropped and compiled again when next used. |
+
+Each dereference step keeps every object it reaches once, so a chain of `_refs[*]` over objects that reference each other visits each object once per step instead of once per path. Evaluation records whether each observation expression matches each observation, so nested `AND`, `OR`, `FOLLOWEDBY`, `WITHIN`, `REPEATS`, and `START`/`STOP` do not re-evaluate their operands. A step is one object visited on a path, one observation expression checked against one observation, one `IN` list item, or 64 bytes of a string scanned by `LIKE`. A `MATCHES` search walks the regex's lazy DFA with a fresh cache and costs one step per 64 bytes of the string it reads (at least one) and one per 16 bytes of DFA states it builds, charged every 4 KiB, so a long search stops at the limit as it goes and the same search always costs the same steps. When the lazy DFA quits (on a non-ASCII byte next to a Unicode word boundary) or gives up (when it keeps rebuilding its states), the search falls back to the full regex engine, whose work per byte grows with the regex's NFA states active at once: it costs one step per 64 bytes of the string for every 16 NFA states of the regex (at least one), charged before it starts, so it does not start when that does not fit in the steps left. Over 107 distinct `MATCHES` regexes from published STIX content (the OASIS elevator and slider idioms, the STIX 2.1 specification examples, the OASIS pattern validator tests, and the spuc examples) and common detection shapes (Unicode `\w`, `\d`, and `\b`, large repetitions, alternations), each evaluated against 1, 16, and 256 observations of 1 KiB to 64 KiB strings, ASCII or not, none reaches `MAX_EVAL_STEPS`. In a release build, regexes built to defeat the lazy DFA stop at it after 0.6 to 1.3 s when the lazy DFA gives up on them, and after 1.2 to 4 s when a Unicode `\b` sends non-ASCII strings to the full engine, the longest for the largest such regex a pattern can hold (`[ab]*a[ab]{14000}\b`, which keeps up to 14,000 NFA states active at once). Compiling a `MATCHES` regex costs one step per 8 bytes of the size limit it compiles under: 64 KiB, or 1 MiB for larger regexes. `MATCHES` regexes are compiled on first use and kept in one cache shared by every pattern, measured by the heap bytes of each compiled regex and its lazy DFA, and each fallback search reuses a search cache that no other search is using. `LIKE` places each `%`-separated segment at its leftmost match in one pass.
+
 Tests: `tests/fixtures/pattern/` (STIX §9.8), `tests/fixtures/pattern/sco-fields/` (SCO field manifest, 276 cases), `tests/pattern_parse.rs`, `tests/pattern_spec_eval.rs`, `tests/pattern_eval_operators.rs`, `tests/pattern_eval_sco_fields.rs`, `tests/pattern_eval_errors.rs`, `tests/pattern_eval_security.rs`, `tests/pattern_indicator.rs` (requires `pattern` feature).
 
 Downstream tooling may index indicators by `Pattern::observed_types()` without reimplementing pattern grammar.
@@ -152,7 +165,7 @@ Optional `taxii` feature: a TAXII 2.1 HTTP client for all normative endpoint gro
 
 | Feature | Key API | Highlights |
 | ------- | ------- | ---------- |
-| `taxii` | `TaxiiClient`, `TaxiiEnvelope` | TAXII 2.1 HTTP client (rustls TLS 1.2+1.3, PEM and PKCS#12 mTLS, SPKI pin/DANE, auth, pagination, SRV + `dns_nameserver()`). `address_filter` drops rejected destination addresses, checks IP literals on every request, and disables redirects and proxies. With no filter, resolution, redirects, and proxies stay at their defaults. Envelope parsing applies `ParseOptions` depth, string, and object-count limits. `PollBudget` is non-exhaustive (`new` or `for_indicators`). `poll_object_pages` delivers each page and returns when the budget is reached, with that page's `X-TAXII-Date-Added-Last` so the caller can resume. `poll_objects` collects those pages and fails at that stop, when the cursor does not advance, or when HTTP 416 recovery would repeat the same filter. {{ added "0.28.0" }} Covers Discovery, API Root, Collections, Objects, Manifests, and Status. |
+| `taxii` | `TaxiiClient`, `TaxiiEnvelope` | TAXII 2.1 HTTP client (rustls TLS 1.2+1.3, PEM and PKCS#12 mTLS, SPKI pin/DANE, auth, pagination, SRV + `dns_nameserver()`). `address_filter` drops rejected destination addresses and checks IP literals on every request. {{ added "unreleased" }} Under a filter the client still goes through the proxy the environment or `TaxiiClientConfig::proxies` names, checking each destination before the proxy sees it, and follows redirects one hop at a time with a check per hop; a redirect it cannot follow is `TaxiiError::Redirect`. With no filter, resolution, redirects, and proxies stay at their defaults. Envelope parsing applies `ParseOptions` depth, string, and object-count limits. `PollBudget` is non-exhaustive (`new` or `for_indicators`). `poll_object_pages` delivers each page and returns when the budget is reached, with that page's `X-TAXII-Date-Added-Last` so the caller can resume. `poll_objects` collects those pages and fails at that stop, when the cursor does not advance, or when HTTP 416 recovery would repeat the same filter. {{ added "0.28.0" }} Covers Discovery, API Root, Collections, Objects, Manifests, and Status. |
 
 ```rust
 use rstix::taxii::{BearerAuth, TaxiiClient, TaxiiClientConfig, TaxiiFilter};
@@ -167,6 +180,20 @@ while let Some(obj) = stream.next().await {
     let _obj = obj?;
 }
 ```
+
+### Server trust, retries, and timestamps
+
+{{ added "unreleased" }}
+
+- With `ServerTrustPolicy::Dane` and `dane_require_dnssec(true)` (the default), only TLSA and SRV records the resolver proves DNSSEC Secure are used; an answer with none is `TaxiiError::InvalidServerTrust` before any connection.
+- A TLSA usage 0 (PKIX-TA) record must match an intermediate or the trust anchor of the PKIX-validated path. A matching certificate the server sends outside that path does not count.
+- `discover_via_srv` checks the certificate against the queried domain unless the SRV record is DNSSEC-validated. `TaxiiClientConfig::server_identity(name)` sets the name explicitly; the connection, SNI, and `Host` header keep the URL host.
+- A `Retry-After` longer than `RetryPolicy::max_delay` ends the retries with the server's error, and no backoff wait exceeds `max_delay`.
+- `TaxiiClientConfig::clock_skew_correction(b)` (default `true`) shifts only a caller-supplied `added_after` by the server's `Date` offset; cursors from `X-TAXII-Date-Added-Last` are sent unchanged, and an offset over 24 hours is ignored.
+- `TaxiiTimestamp::adjust_seconds` and `adjust_micros` saturate at the RFC 3339 range; `checked_adjust_*` return `None` instead. Digits past the microsecond are dropped at parse.
+- Every paginated call, including the streams and `ingest_collection`, ends with `RepeatedPaginationCursor` when a page does not advance the filter.
+- Envelope pages are parsed on the Tokio blocking pool, and paging reads `X-TAXII-Date-Added-Last` without copying the page. {{ added "unreleased" }}
+- Each objects page must parse within the client's `timeout`, or within `ParseOptions::deadline` when that is earlier; a page past it fails with `TaxiiError::StixParseError(ParseError::DeadlineExceeded)`. Other JSON responses over 64 KiB (discovery, collections, manifests, versions, status) are parsed on the blocking pool too. {{ added "unreleased" }}
 
 ```bash
 cargo test -p rstix --features taxii --test taxii_client
@@ -201,6 +228,16 @@ let report = ingest_collection_with_bundle_id(
 
 Default ingest does not validate. With `validate`, each object is checked as a one-object synthetic bundle; use `IngestOptions::producer_strict()` (skips References). `interop_strict` has zero leniency and still checks refs as a closed bundle, so it does not suit paginated ingest. Invalid objects are rejected by default when a validator is attached. Unresolved refs are audited after all pages against the store.
 
+{{ added "unreleased" }} Ingest limits:
+
+| Limit | Default | When exceeded |
+| ----- | ------- | ------------- |
+| `IngestOptions::max_pages_per_sync` | 10,000 objects pages (`DEFAULT_MAX_PAGES_PER_SYNC`) | The ingest fails with `TaxiiError::SyncLimitExceeded`; the pages already imported stay in the store. |
+| `IngestOptions::max_objects_per_sync` | 1,000,000 objects (`DEFAULT_MAX_OBJECTS_PER_SYNC`) | The ingest fails with `TaxiiError::SyncLimitExceeded` before importing the page that would pass it. |
+| Page size | Twice the filter's `limit` objects on one page | The ingest fails with `TaxiiError::OversizedPage` before the page's objects are parsed. |
+
+Set the two options with `IngestOptions::max_pages_per_sync(n)` and `max_objects_per_sync(n)`.
+
 ```bash
 cargo test -p rstix --features taxii-store --test taxii_store --locked
 cargo test -p rstix --features taxii-store,validate --test taxii_store --locked
@@ -213,9 +250,9 @@ Four optional feature flags (each implies `serde`; `store-fs` also implies `stor
 | Feature | Key API | Highlights |
 | ------- | ------- | ---------- |
 | `graph` | `StixGraph`, `RelationshipExpander` | `StixGraph::from_bundle`, sighting + relationship SRO edges, `in_refs`/incoming traversal, `EdgeTraversal` chain, `expand_from`, `unresolved_references` |
-| `marking` | `MarkingResolver`, `TlpV2Level` | Effective TLP (incl. AMBER+STRICT), granular selector resolution, `permits_disclosure`, `EffectiveMarking::language_tags` |
-| `store` | `StixStore`, `MemoryStore` | Type-indexed queries, full-text search, pagination, export/delete, SCO fingerprint conflicts in `ImportReport` |
-| `store-fs` | `FsStore` | Filesystem-backed durable store (implies `store`) |
+| `marking` | `MarkingResolver`, `TlpV2Level` | Effective TLP (incl. AMBER+STRICT), granular selector resolution, `permits_disclosure`, `EffectiveMarking::language_tags`. Disclosure fails closed: see [Marking resolution](#marking-resolution). `permits_property_disclosure`, `EffectiveMarking::permits_disclosure`, `is_resolved`, `unrecognized_tlp_refs`, and `invalid_marking_refs`. {{ added "unreleased" }} |
+| `store` | `StixStore`, `MemoryStore` | Type-indexed queries, full-text search, pagination, export/delete, SCO fingerprint conflicts in `ImportReport`. `StixQuery::text_match` compares `text_search` as a substring (the default), a token bounded by characters other than letters, digits, `_`, `-`, and non-ASCII, or an exact indexed value. A query filters borrowed objects and clones only the returned page. `StixStore::contains` checks for an id without cloning. `import_objects` and `import_bundle` report the fingerprint conflicts of the SCOs they import, so paginated ingest lists each conflict once. {{ added "unreleased" }} Versions of an SDO, SRO, or custom object are kept in `modified` order: storing a version whose `modified` time is already stored deduplicates or replaces it, and an older version joins the history without becoming the latest, so importing a collection's history again cannot bring back a revoked object. {{ added "unreleased" }} Every match mode reads an object's indexed text in one pass, and a token search finds overlapping occurrences without rescanning. A query fails with `StoreError::Budget` past `MAX_QUERY_STEPS` (10,000,000) steps, one per object checked and one per 64 bytes of indexed text compared, or past `StixQuery::step_limit`. At most `MAX_VERSIONS_PER_ID` (1,000) versions are kept per id: storing another drops the oldest, a version older than all of them is not stored, and `ImportReport::versions_dropped` counts both. A marking definition is never versioned (STIX §7.2.1): one arriving under a stored definition's id with different content is not stored and is listed in `ImportReport::marking_conflicts`, so a permissive definition cannot replace a restrictive one. {{ added "unreleased" }} Each stored object keeps the properties its parse captured beside the typed fields (`x_*`, top-level extension, and other unknown top-level properties), as `Bundle::objects_with_extra_properties` gives them, and `export_bundle` hands them back to the bundle, so an export serializes and resolves markings as the bundle it came from. A replacing version brings its own properties. {{ added "unreleased" }} |
+| `store-fs` | `FsStore` | Filesystem-backed durable store (implies `store`). Each file holds an object's versions as written, custom and extension properties included. {{ added "unreleased" }} Open and `reload_from_disk` skip a file they cannot read or parse and list it in `LoadReport` (`load_report()`); the other files still load. `LoadReport::versions_loaded` counts the versions kept: entries of one file that share a `modified` time are one version, and the last of them is kept. {{ added "unreleased" }} A write whose stored form would not parse back under the store's `ParseOptions` is refused with `StoreError::NotReloadable`. {{ added "unreleased" }} `import_objects` and `import_bundle` write each id's file once per call. A file with more than `MAX_VERSIONS_PER_ID` versions loads the newest and counts the rest in `LoadReport::versions_dropped`; a file with differing entries for one marking definition loads the first and lists the id in `LoadReport::marking_conflicts`. {{ added "unreleased" }} |
 
 ```rust
 use rstix::graph::{EdgePredicate, StixGraph};
@@ -231,6 +268,20 @@ store.import_bundle(&bundle)?;
 ```
 
 Acceptance: `cargo test -p rstix --features graph --test graph`; `--features marking --test marking`; `--features store --test store`; `--features store-fs --test store_fs`.
+
+### Marking resolution
+
+{{ added "unreleased" }}
+
+`MarkingResolver` reads the TLP level of every marking an object carries and refuses disclosure whenever it cannot tell what a marking allows:
+
+- The nine predefined TLP 1.x and 2.0 marking-definition ids resolve to their levels from a built-in table, whether or not the bundle holds their definitions, so a bundle parsed with `ParseOptions::interop_bundle()` or built with `Bundle::from_objects` still gets TLP:RED and TLP:AMBER+STRICT right. A definition stored under one of those ids cannot change its level.
+- A custom marking definition claims a TLP level through the TLP 2.0 extension, a legacy `tlp` definition, or a name starting with `TLP:`. When the claimed level is not one of CLEAR (or WHITE), GREEN, AMBER, AMBER+STRICT, or RED, the ref is listed in `EffectiveMarking::unrecognized_tlp_refs`.
+- A ref that neither the bundle nor the predefined table resolves is listed in `EffectiveMarking::unresolved_marking_refs`. Markings on a marking definition apply to the objects that use it, transitively, and their refs must resolve too.
+- On a custom object, an `object_marking_refs` entry that is not a marking-definition id, or a `granular_markings` entry that does not parse, is listed as written in `EffectiveMarking::invalid_marking_refs`. Parsing rejects both on typed objects.
+- `EffectiveMarking::is_resolved` is false while any of those lists is non-empty, and `EffectiveMarking::permits_disclosure` then returns false whatever the level.
+- `MarkingResolver::permits_disclosure` counts the object-level markings and every granular marking, since disclosing an object discloses each marked property. `permits_property_disclosure` checks only the content a selector picks out.
+- `effective_for_selector` (and `effective_for_property`) combines the object-level markings with the granular markings whose selectors cover the selector; the most restrictive level wins, so a granular marking cannot lower an object-level one. Selectors resolve against the object together with the custom (`x_*`) and extension properties the bundle captured for it, the view parse-time validation checks them against.
 
 Full API and invariant tables: [crate README](https://github.com/timescale/rsigma/blob/main/crates/rstix/README.md).
 
@@ -278,7 +329,7 @@ Grouped by Cargo feature (phase name). Rust module paths are an implementation d
 | Symbol | Role |
 | ------ | ---- |
 | `parse_bundle(&str)` | Parse a bundle JSON string with default `ParseOptions`. |
-| `Bundle` | Typed container; navigation, serialize, T1 `validate()`. |
+| `Bundle` | Typed container; navigation, serialize, T1 `validate()`. `into_objects()` takes the parsed objects without cloning them. {{ added "unreleased" }} |
 | `StixObject` | Top-level enum: SDO, SCO, SRO, Meta, or Custom. |
 | `ParseOptions`, `TypeRegistry` | Limits, custom type registration. |
 | `ValidationReport`, `ValidationCode`, `ValidationFinding` | T1 advisory validation output. |
@@ -294,6 +345,7 @@ SDO/SRO/SCO families (19 SDOs, 2 SROs, 18 SCOs + 12 extensions), `IndicatorPatte
 | `Pattern::evaluate`, `matches_single`, `matches_single_with_bundle`, `evaluate_observed_data` | Level 1-3 evaluation. |
 | `pattern::ObservationContext`, `pattern::TimestampedObservation` | Evaluation context. |
 | `PatternError`, `PatternMatchError` | Lex/parse/type-check/match errors. |
+| `pattern::MAX_REF_DEREFERENCES`, `MAX_PATH_TARGETS`, `MAX_EVAL_STEPS`, `MATCHES_REGEX_CACHE_BYTES_GLOBAL` | Evaluation limits (see [Evaluation limits](#rstix-pattern-engine-stix-9-evaluation-limits)). `PatternMatchError::PathTooWide` and `StepLimitExceeded` report the two evaluation-time limits. {{ added "unreleased" }} |
 
 ### `validate`: Validation Pipeline
 
@@ -323,6 +375,8 @@ See [Graph + Marking + Store](#rstix-graph-marking-store) and [TAXII Client](#rs
 | `max_bundle_bytes` | 256 MiB | Max bytes read from a stream or checked for a string parse. |
 | `max_object_count` | `usize::MAX` | Max objects in one bundle. |
 | `allow_custom` | `false` | Unknown `type` → error unless registered or allowed. |
+| `decode_email_encoded_words` | `true` | Decode RFC 2047 encoded-words in `email-message` headers while parsing. Turn off for STIX JSON whose values are already decoded. Decoding takes time linear in the header's length. {{ added "unreleased" }} |
+| `deadline` | `None` | Stop the parse with `ParseError::DeadlineExceeded` once this `Instant` has passed. Checked before each object and before reference validation. `FsStore` drops it, since every later reload would pass it. Set it with `ParseOptions::deadline(instant)`. {{ added "unreleased" }} |
 
 ### Navigation
 
@@ -332,7 +386,9 @@ See [Graph + Marking + Store](#rstix-graph-marking-store) and [TAXII Client](#rs
 | `bundle.get(&StixId)` | Untyped lookup by id. |
 | `bundle.get_typed::<T>(&StixId)` | Typed lookup (`Malware`, custom types, …). |
 | `bundle.objects_of_type::<T>()` | Iterator over all objects of type `T`. |
-| `bundle.extra_properties(&StixId)` | Top-level `x_*` and hoisted extension keys peeled at parse. |
+| `bundle.extra_properties(&StixId)` | Properties captured beside the typed fields at parse: top-level `x_*` keys, top-level extension properties, and other unknown top-level keys. |
+| `bundle.objects_with_extra_properties()` | Every object with its captured properties carried on the object itself, the form stores keep. {{ added "unreleased" }} |
+| `Bundle::from_objects(id, objects)` | Build a bundle without reference validation. A typed object's captured properties move to `extra_properties`; a custom object keeps all of its properties. {{ added "unreleased" }} |
 | `bundle.validate_refs()` | Re-run in-bundle ref existence and ref-kind checks (normally called during parse). |
 | `bundle.validate()` | Collect T1 SHOULD-level semantic warnings. |
 
@@ -410,12 +466,13 @@ STIX MUST rules for `domain-name.value` (RFC 1034 and RFC 5890), `email-addr.val
 
 The Validation Pipeline re-runs the same checks on typed objects during the schema phase.
 
-SCO `*_enc` properties (§3.1, §3.9.1) MUST be IANA character-set names and MUST NOT appear without their base property. Spec-defined properties are `file.name_enc` and `directory.path_enc`; other `_enc` keys in `common.extra` follow the same rules. `email-message` RFC 2047 encoded-words are decoded on ingest (§6.6). Pattern evaluation can address vendor `_enc` siblings via `common.extra` when present on the wire object.
+SCO `*_enc` properties (§3.1, §3.9.1) MUST be IANA character-set names and MUST NOT appear without their base property. Spec-defined properties are `file.name_enc` and `directory.path_enc`; other `_enc` keys in `common.extra` follow the same rules. `email-message` RFC 2047 encoded-words in `subject`, `message_id`, `received_lines`, and `additional_header_fields` are decoded once, on wire ingest (§6.6); `body` is not decoded, serde deserialization never decodes, and `FsStore` loads with decoding off, so a saved message reloads unchanged. {{ added "unreleased" }} Pattern evaluation can address vendor `_enc` siblings via `common.extra` when present on the wire object.
 
 ## Extensions and round-trip
 
 - Top-level `x_*` keys are peeled into `Bundle::extra_properties()` before typed deserialize and merged back on serialize.
-- `toplevel-property-extension` keys are hoisted from `extensions` the same way.
+- A `toplevel-property-extension` entry stays in `extensions`, and its properties at the top level land in `extra_properties` with the other unknown top-level keys. A property nested in the entry that the top level lacks is copied there. Serializing writes every captured property back at the top level, so a parsed bundle writes back the objects it read; before, properties other than `x_*` moved into an `extension-definition--unknown` entry. {{ added "unreleased" }}
+- Stores, `FsStore` files, and TAXII envelope objects keep each object with its captured properties; see the store row above. {{ added "unreleased" }}
 - Standalone leaf deserialize stores unknown keys in `common.extra` (SDO/SRO/SCO) or `MarkingDefinition.extra`, drained into `extra_properties` during bundle parse.
 - Deprecated observed-data `objects` maps accept embedded SCO or SRO members (`ObservedDataEmbeddedObject`).
 

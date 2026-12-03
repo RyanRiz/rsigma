@@ -70,6 +70,22 @@ helr run | rsigma engine eval -r rules/ -p ecs.yml
 
 Use eval for one-shot pipes and batch replay. For a long-lived service, start [`engine daemon`](streaming-detection.md#start-the-daemon) with `--input http` (or NATS/unix) and post events with curl or a collector; a finite stdin pipe into the daemon also ends the process once the writer closes. Collectors such as [Helr](../ecosystem/helr.md) and [Vector](otlp-integration.md) fit either path depending on whether you want a one-shot run or a service.
 
+## Loading rule directories
+
+{{ added "unreleased" }}
+
+`-r` takes a rule file or a directory. A directory is walked recursively for `.yml` and `.yaml` files, the same way by `engine eval`, `engine daemon`, `rule validate`, `rule lint`, `backend convert`, and the MCP server:
+
+- Each real directory is visited once and each real file loads once. A symlink or Windows junction back to the directory or to one of its ancestors does not loop, and two links to the same rule do not load it twice.
+- A link that resolves outside the directory is skipped. The command prints a warning naming the link, never its target, and the file is not read. `rule validate` counts it as a parse warning and `rule lint` reports it as `skipped_path`.
+- Pass the global `--follow-external-links` to load linked rules from elsewhere, such as a shared SigmaHQ checkout linked into a rules tree:
+
+```bash
+rsigma engine eval --follow-external-links -r rules/ -e @events.ndjson
+```
+
+A rule whose `|windash` values expand past the [windash budget](../reference/modifiers.md#the-windash-expansion-budget) is rejected when it loads; the first parse errors are printed on stderr with the rule's title.
+
 ## Pipelines and field mapping
 
 Real event schemas almost never match Sigma field names directly. Pass any number of `--pipeline NAME_OR_PATH` (or `-p`) flags; they apply to each rule in priority order before compilation:
@@ -112,7 +128,7 @@ See [Input Formats](input-formats.md) for the full matrix and flags.
 
 ## Correlation in eval mode
 
-Correlation rules build state in memory for the duration of the run. That state is discarded when eval exits; use the daemon with `--state-db` when windows must survive restarts.
+Correlation rules build state in memory for the duration of the run. That state is discarded when eval exits; use the daemon with `--state-db` when windows must survive restarts. [Correlation Rules](correlations.md) explains the correlation types, windows, and chaining.
 
 ```bash
 rsigma engine eval -r rules/ --suppress 5m < events.ndjson
@@ -152,6 +168,8 @@ Every correlation result that carries `events` or `event_refs` also carries `eve
 
 When a tumbling or session parent window resets, the parent clears its events, but a child that fires in the new window can deliver older events it still holds, because they contributed to that firing. {{ added "0.28.0" }}
 
+At the end of the input, eval fires every pending absence obligation, regardless of the clock, because a finite input is the whole observation; this matches a converted query over the same dataset. Armed deadman entities are not fired at the end: a host that went silent mid-file alerts, and a host still alive at the end does not. Output is deterministic for the same input file: absence deadlines come from event time, not the run time, so two runs produce byte-identical results. {{ added "unreleased" }} `--dump-correlation-state` prints after this finalization.
+
 | Flag | Purpose |
 |------|---------|
 | `--suppress 5m` | Suppress duplicate correlation alerts within the window. |
@@ -160,9 +178,11 @@ When a tumbling or session parent window resets, the parent clears its events, b
 | `--no-detections` | Deprecated compatibility flag. Correlation-only detections are already suppressed by default. |
 | `--correlation-event-mode <none,full,refs>` | Include contributing events: `none` (zero overhead), `full` (deflate-compressed bodies), `refs` (timestamp + ID only). Chained parents carry the events their child correlations retained, with `event_sources`. {{ added "0.28.0" }} |
 | `--max-correlation-events N` | Cap events stored per correlation window. Default 10. A chained parent applies its own cap to the events it receives. {{ added "0.28.0" }} |
-| `--max-state-entries N` | Hard cap on correlation state entries across all correlations and group keys. Default 100,000. |
-| `--max-group-entries N` | Cap retained entries within a single group's window. Unset = unbounded. |
-| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`). |
+| `--max-state-entries N` | Hard cap on correlation state entries across all correlations and group keys. Default 100,000. Absence groups with a pending deadline do not count. {{ added "unreleased" }} |
+| `--max-group-entries N` | Cap retained entries within a single group's window. Unset = 10,000, raised for an `event_count` or `value_count` condition with a larger threshold. {{ added "unreleased" }} |
+| `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "unreleased" }} Must not be larger than `--max-state-entries`; left at its default, it follows a lower one. {{ added "unreleased" }} |
+| `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "unreleased" }} |
+| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "unreleased" }} |
 
 For continuous correlation, see [streaming detection](streaming-detection.md).
 
@@ -184,6 +204,8 @@ Each match prints one JSON `EvaluationResult` on stdout. Detection and correlati
 ```
 
 `matched_selections` lists, once each, the selections whose match decides the condition, and `matched_fields` comes from those selections only. A selection that matched but did not make the rule fire is left out: `(s1 and s2) or s3` firing on `s3` reports only `s3` even when `s1` matched, and `a and not b` never reports `b`. {{ added "0.25.0" }}
+
+A detection also carries `"evaluation": "undecided_budget"` when the rule fired because its `expand` or `fieldref` comparisons ran out of the [runtime placeholder budget](../reference/modifiers.md#runtime-placeholder-budget) before they could decide its condition, or a filter's. The field is absent from every decided detection. {{ added "unreleased" }}
 
 ### Including the event body
 

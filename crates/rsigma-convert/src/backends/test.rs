@@ -77,7 +77,7 @@ pub static TEXT_QUERY_TEST_CONFIG: TextQueryConfig = TextQueryConfig {
     re_expression: Some("{field}=/{regex}/"),
     not_re_expression: None,
     re_escape_char: Some("\\"),
-    re_escape: &["/"],
+    re_escape: &["/", "bar"],
     re_escape_escape_char: Some("\\"),
 
     cidr_expression: Some("cidrmatch('{field}', \"{value}\")"),
@@ -109,6 +109,9 @@ pub static TEXT_QUERY_TEST_CONFIG: TextQueryConfig = TextQueryConfig {
     unbound_value_re_expression: Some("_=/{value}/"),
 
     field_eq_field_expression: Some("{field1}=fieldref({field2})"),
+    field_eq_field_startswith_expression: Some("{field1}=fieldref_startswith({field2})"),
+    field_eq_field_endswith_expression: Some("{field1}=fieldref_endswith({field2})"),
+    field_eq_field_contains_expression: Some("{field1}=fieldref_contains({field2})"),
     field_eq_field_escaping_quoting: true,
 
     deferred_start: Some(" | "),
@@ -350,12 +353,14 @@ impl TextQueryTestBackend {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(
-            c.field_in_list_expression?
-                .replace("{field}", &text_escape_and_quote_field(c, field))
-                .replace("{op}", op?)
-                .replace("{list}", &list.join(c.list_separator)),
-        )
+        Some(fill_placeholders(
+            c.field_in_list_expression?,
+            &[
+                ("field", &text_escape_and_quote_field(c, field)),
+                ("op", op?),
+                ("list", &list.join(c.list_separator)),
+            ],
+        ))
     }
 
     /// A value list of one item as an in-list.
@@ -599,10 +604,13 @@ impl Backend for TextQueryTestBackend {
         } else {
             ("{field}={value}", &value[..])
         };
-        Ok(ConvertResult::Query(
-            expr.replace("{field}", &text_escape_and_quote_field(c, field))
-                .replace("{value}", &quote_value(c, value)),
-        ))
+        Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[
+                ("field", &text_escape_and_quote_field(c, field)),
+                ("value", &quote_value(c, value)),
+            ],
+        )))
     }
 
     fn convert_field_eq_num(
@@ -657,9 +665,10 @@ impl Backend for TextQueryTestBackend {
             .config
             .re_expression
             .ok_or_else(|| ConvertError::UnsupportedModifier("regex".into()))?;
-        Ok(ConvertResult::Query(
-            expr.replace("{field}", &f).replace("{regex}", &re_val),
-        ))
+        Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", &f), ("regex", &re_val)],
+        )))
     }
 
     fn convert_field_eq_cidr(
@@ -672,9 +681,10 @@ impl Backend for TextQueryTestBackend {
             .config
             .cidr_expression
             .ok_or_else(|| ConvertError::UnsupportedModifier("cidr".into()))?;
-        Ok(ConvertResult::Query(
-            expr.replace("{field}", field).replace("{value}", cidr),
-        ))
+        Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field", field), ("value", cidr)],
+        )))
     }
 
     fn convert_field_compare_op(
@@ -705,10 +715,10 @@ impl Backend for TextQueryTestBackend {
             .ok_or_else(|| ConvertError::UnsupportedModifier("compare".into()))?;
 
         let val_str = value.to_string();
-        Ok(expr
-            .replace("{field}", &f)
-            .replace("{op}", op_token)
-            .replace("{value}", &val_str))
+        Ok(fill_placeholders(
+            expr,
+            &[("field", &f), ("op", op_token), ("value", &val_str)],
+        ))
     }
 
     fn convert_field_exists(
@@ -757,30 +767,32 @@ impl Backend for TextQueryTestBackend {
                 "cased field reference (fieldref|cased)".into(),
             ));
         }
-        if !matches!(op, IrStrOp::Exact) {
-            let f1 = text_escape_and_quote_field(self.config, field1);
-            let f2 = text_escape_and_quote_field(self.config, field2);
-            let token = match op {
-                IrStrOp::Contains => "contains",
-                IrStrOp::StartsWith => "startswith",
-                IrStrOp::EndsWith => "endswith",
-                IrStrOp::Exact => unreachable!("exact handled below"),
-            };
-            return Ok(ConvertResult::Query(format!("{f1} {token} {f2}")));
-        }
-        let expr = self
-            .config
-            .field_eq_field_expression
-            .ok_or_else(|| ConvertError::UnsupportedModifier("fieldref".into()))?;
+        let (expr, modifier) = match op {
+            IrStrOp::Exact => (self.config.field_eq_field_expression, "fieldref"),
+            IrStrOp::StartsWith => (
+                self.config.field_eq_field_startswith_expression,
+                "fieldref|startswith",
+            ),
+            IrStrOp::EndsWith => (
+                self.config.field_eq_field_endswith_expression,
+                "fieldref|endswith",
+            ),
+            IrStrOp::Contains => (
+                self.config.field_eq_field_contains_expression,
+                "fieldref|contains",
+            ),
+        };
+        let expr = expr.ok_or_else(|| ConvertError::UnsupportedModifier(modifier.into()))?;
         let f1 = text_escape_and_quote_field(self.config, field1);
         let f2 = if self.config.field_eq_field_escaping_quoting {
             text_escape_and_quote_field(self.config, field2)
         } else {
             field2.to_string()
         };
-        Ok(ConvertResult::Query(
-            expr.replace("{field1}", &f1).replace("{field2}", &f2),
-        ))
+        Ok(ConvertResult::Query(fill_placeholders(
+            expr,
+            &[("field1", &f1), ("field2", &f2)],
+        )))
     }
 
     fn convert_keyword_str(
@@ -794,6 +806,31 @@ impl Backend for TextQueryTestBackend {
             .unbound_value_str_expression
             .ok_or(ConvertError::UnsupportedKeyword)?;
         Ok(expr.replace("{value}", &v))
+    }
+
+    /// pySigma renders a cased keyword as the plain term.
+    fn convert_keyword_str_cased(
+        &self,
+        pattern: &IrPattern,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        self.convert_keyword_str(pattern, state)
+    }
+
+    fn convert_keyword_contains(
+        &self,
+        pattern: &IrPattern,
+        _case_insensitive: bool,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        let mut parts = pattern.parts.clone();
+        if parts.first() != Some(&IrPatternPart::WildcardMulti) {
+            parts.insert(0, IrPatternPart::WildcardMulti);
+        }
+        if parts.last() != Some(&IrPatternPart::WildcardMulti) {
+            parts.push(IrPatternPart::WildcardMulti);
+        }
+        self.convert_keyword_str(&IrPattern { parts }, state)
     }
 
     fn convert_keyword_num(
@@ -1018,6 +1055,24 @@ impl Backend for MandatoryPipelineTestBackend {
         self.0.convert_keyword_str(pattern, state)
     }
 
+    fn convert_keyword_str_cased(
+        &self,
+        pattern: &IrPattern,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        self.0.convert_keyword_str_cased(pattern, state)
+    }
+
+    fn convert_keyword_contains(
+        &self,
+        pattern: &IrPattern,
+        case_insensitive: bool,
+        state: &mut ConversionState,
+    ) -> Result<String> {
+        self.0
+            .convert_keyword_contains(pattern, case_insensitive, state)
+    }
+
     fn convert_keyword_num(
         &self,
         value: NumericLiteral,
@@ -1104,6 +1159,29 @@ detection:
 "#,
         );
         assert_eq!(queries, vec!["CommandLine=\"{rule.title}\""]);
+    }
+
+    #[test]
+    fn placeholders_in_field_names_stay_literal() {
+        let queries = convert_rule_yaml(
+            r#"
+title: Test
+logsource:
+    category: test
+detection:
+    regex:
+        'a{regex}|re': 'x'
+    compare:
+        'n{op}{value}|gt': 5
+    cidr:
+        'ip{value}|cidr': 10.0.0.0/8
+    condition: regex and compare and cidr
+"#,
+        );
+        assert_eq!(
+            queries,
+            vec!["'a{regex}'=/x/ and 'n{op}{value}'>5 and cidrmatch('ip{value}', \"10.0.0.0/8\")"]
+        );
     }
 
     #[test]
@@ -1615,6 +1693,22 @@ detection:
     }
 
     #[test]
+    fn test_cased_keyword_converts_as_the_plain_term() {
+        let queries = convert_rule_yaml(
+            r#"
+title: Test
+logsource:
+    category: test
+detection:
+    keywords:
+        '|cased': WhoAmI
+    condition: keywords
+"#,
+        );
+        assert_eq!(queries, vec!["_=\"WhoAmI\""]);
+    }
+
+    #[test]
     fn test_bool_keyword_converts_as_text() {
         let queries = convert_rule_yaml(
             r#"
@@ -1628,6 +1722,22 @@ detection:
 "#,
         );
         assert_eq!(queries, vec!["_=\"true\""]);
+    }
+
+    #[test]
+    fn test_field_less_bool_converts_as_text() {
+        let queries = convert_rule_yaml(
+            r#"
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        '|neq': true
+    condition: sel
+"#,
+        );
+        assert_eq!(queries, vec!["not _=\"true\""]);
     }
 
     #[test]
@@ -1678,6 +1788,61 @@ detection:
         // `:` is in add_escaped for string values, not re_escape, so it stays unescaped.
         // `/` is in re_escape, so both slashes get escaped.
         assert_eq!(queries, vec!["Path=/C:\\/Windows\\/.*/"]);
+    }
+
+    #[test]
+    fn test_re_escapes_bar_as_pysigma_does() {
+        let queries = convert_rule_yaml(
+            r#"
+title: Test
+logsource:
+    category: test
+detection:
+    selection:
+        Path|re: 'foobar'
+    condition: selection
+"#,
+        );
+        assert_eq!(queries, vec!["Path=/foo\\bar/"]);
+    }
+
+    #[test]
+    fn test_fieldref_substring_operators() {
+        for (modifier, expected) in [
+            ("startswith", "A=fieldref_startswith(B)"),
+            ("endswith", "A=fieldref_endswith(B)"),
+            ("contains", "A=fieldref_contains(B)"),
+        ] {
+            let queries = convert_rule_yaml(&format!(
+                "title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        A|fieldref|{modifier}: B\n    condition: selection\n"
+            ));
+            assert_eq!(queries, vec![expected], "{modifier}");
+        }
+    }
+
+    #[test]
+    fn test_field_less_contains_adds_wildcards() {
+        let queries = convert_rule_yaml(
+            r#"
+title: Test
+logsource:
+    category: test
+detection:
+    sel:
+        '|contains': whoami
+    cased:
+        '|contains|cased': WhoAmI
+    wild:
+        '|contains|all': ['*foo', 'bar*']
+    keywords:
+        - ipconfig
+    condition: sel or cased or wild or keywords
+"#,
+        );
+        assert_eq!(
+            queries,
+            vec![r#"_="*whoami*" or _="*WhoAmI*" or _="*foo*" and _="*bar*" or _="ipconfig""#]
+        );
     }
 
     /// Convert a rule expected to fail and return the resulting error message.

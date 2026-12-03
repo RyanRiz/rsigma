@@ -241,6 +241,111 @@ pub fn install_hint(
     }
 }
 
+/// What rsigma finds in the rules before it hands them to sigma-cli.
+#[derive(Debug, Default)]
+pub struct DelegationReview {
+    /// Rules whose `expand` placeholders no pipeline resolves, with the
+    /// [`ConvertError::UnresolvedPlaceholder`](crate::ConvertError) that names
+    /// them. Empty when pipelines are passed: pySigma then resolves or
+    /// rejects them itself.
+    pub unresolved: Vec<(String, crate::ConvertError)>,
+    /// Rule title and warning text, to print or return with the output.
+    pub warnings: Vec<(String, String)>,
+}
+
+/// Review the rules of a delegated conversion to `target`.
+///
+/// pySigma cannot fill an `expand` placeholder from an event field, and some
+/// versions emit the placeholder as literal text, so without pipelines a rule
+/// that still has one is reported in [`DelegationReview::unresolved`]. A rule
+/// that uses `fieldref` gets a warning, since the target's own field
+/// comparison applies and may not match array elements as rsigma does.
+pub fn review_delegated_rules(
+    collection: &rsigma_parser::SigmaCollection,
+    target: &str,
+    with_pipelines: bool,
+) -> DelegationReview {
+    let mut review = DelegationReview::default();
+    for rule in rsigma_eval::apply_filters(collection) {
+        if !with_pipelines
+            && let Some(error) =
+                crate::placeholders::source_placeholder_error(&rule, &collection.filters)
+        {
+            review.unresolved.push((rule.title.clone(), error));
+        }
+        if crate::placeholders::uses_fieldref(&rule) {
+            review.warnings.push((
+                rule.title.clone(),
+                format!(
+                    "uses fieldref; the {target} backend's own field comparison applies, which may not match array elements as rsigma does"
+                ),
+            ));
+        }
+    }
+    review
+}
+
+/// `collection` without the detection rules titled in `titles`, for a
+/// delegated conversion that skips them.
+pub fn without_rules(
+    collection: &rsigma_parser::SigmaCollection,
+    titles: &[&str],
+) -> rsigma_parser::SigmaCollection {
+    let mut kept = collection.clone();
+    kept.rules
+        .retain(|rule| !titles.contains(&rule.title.as_str()));
+    kept
+}
+
+/// Emit a collection as one multi-document YAML stream for sigma-cli.
+///
+/// Each document is checked with [`rsigma_parser::verify_emitted`] as it is
+/// written, so a document whose text would read back differently fails the
+/// emit instead of reaching sigma-cli. The error names the document.
+pub fn emit_collection(collection: &rsigma_parser::SigmaCollection) -> Result<String, String> {
+    use rsigma_parser::ruleset::DocumentKind;
+    use rsigma_parser::verify_emitted;
+
+    let mut documents = Vec::new();
+    for rule in &collection.rules {
+        let yaml = rsigma_parser::emit_rule_yaml(rule);
+        verify_emitted(
+            DocumentKind::Detection,
+            rule.id.as_deref(),
+            rule.name.as_deref(),
+            &rule.title,
+            &rule.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
+    }
+    for correlation in &collection.correlations {
+        let yaml = rsigma_parser::emit_correlation_yaml(correlation);
+        verify_emitted(
+            DocumentKind::Correlation,
+            correlation.id.as_deref(),
+            correlation.name.as_deref(),
+            &correlation.title,
+            &correlation.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
+    }
+    for filter in &collection.filters {
+        let yaml = rsigma_parser::emit_filter_yaml(filter);
+        verify_emitted(
+            DocumentKind::Filter,
+            filter.id.as_deref(),
+            filter.name.as_deref(),
+            &filter.title,
+            &filter.custom_attributes,
+            &yaml,
+        )?;
+        documents.push(yaml);
+    }
+    Ok(documents.join("---\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

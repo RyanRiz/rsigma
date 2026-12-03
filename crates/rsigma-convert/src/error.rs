@@ -42,8 +42,28 @@ pub enum ConvertError {
     #[error("invalid SQL identifier: {0}")]
     InvalidIdentifier(String),
 
+    #[error("invalid `fields` entry {entry:?}: {reason}")]
+    InvalidSelectField { entry: String, reason: String },
+
+    #[error("query template placeholder {{{placeholder}}}: {reason}")]
+    InvalidQueryTemplate { placeholder: String, reason: String },
+
     #[error("pipeline error: {0}")]
     Pipeline(#[from] rsigma_eval::error::EvalError),
+
+    /// `expand` placeholders the pipelines left unresolved. Conversion
+    /// cannot fill them from event fields at match time.
+    #[error(
+        "unresolved placeholder(s) {} in {}; define them with a value_placeholders or wildcard_placeholders pipeline, since conversion cannot fill them from event fields",
+        rsigma_eval::error::format_placeholders(placeholders),
+        locations.join(", ")
+    )]
+    UnresolvedPlaceholder {
+        /// The placeholder names, sorted.
+        placeholders: Vec<String>,
+        /// Where they occur, such as `field 'F' in selection 'sel'`.
+        locations: Vec<String>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ConvertError>;

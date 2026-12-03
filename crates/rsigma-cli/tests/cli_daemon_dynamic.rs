@@ -15,7 +15,7 @@
 
 #![cfg(feature = "daemon")]
 
-mod common;
+use crate::common;
 
 use common::{temp_file, terminate_child};
 use std::io::{BufRead, BufReader, Write};
@@ -164,10 +164,13 @@ fn http_post(url: &str, body: &str) -> (u16, String) {
     }
 }
 
+/// Make sure a reload starts after this call. A 429 means reloads are already
+/// queued (the file watcher may have queued them for the same write), and a
+/// queued reload has not started yet, so it reads the current files too.
 fn retry_reload(daemon: &DaemonProcess) {
     for _ in 0..10 {
         let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
-        if status == 200 {
+        if status == 200 || status == 429 {
             return;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -820,6 +823,80 @@ fn daemon_cache_invalidation_endpoint() {
 
     let (status, body) = http_delete(&daemon.url("/api/v1/sources/cache/cmd_list"));
     assert_eq!(status, 200, "cache invalidation should succeed: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// Test: clearing a source's cache resolves it again with no further request
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_cache_repopulates_without_second_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("commands.json");
+    write_source_file(&source_path, r#"["malware.exe"]"#);
+
+    // The daemon watches the directories of these files for reloads, so keep
+    // them out of the shared temporary directory other tests write to.
+    let rule_file = dir.path().join("rule.yml");
+    write_source_file(&rule_file, DYNAMIC_VAR_RULE);
+    let pipeline_file = dir.path().join("pipeline.yml");
+    write_source_file(&pipeline_file, &dynamic_pipeline_yaml());
+    let sources_file = dir.path().join("sources.yml");
+    write_source_file(
+        &sources_file,
+        &format!(
+            "sources:\n  - id: cmd_list\n    type: file\n    path: {}\n    format: json\n    refresh: on_demand\n    required: false\n",
+            source_path.display()
+        ),
+    );
+
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule_file.to_str().unwrap(),
+        "-p",
+        pipeline_file.to_str().unwrap(),
+        "--source",
+        sources_file.to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+    wait_for_detections(
+        &daemon,
+        r#"{"CommandLine":"malware.exe --payload"}"#,
+        1,
+        Duration::from_secs(10),
+    );
+
+    // The daemon resolves optional sources once more five seconds after
+    // startup. Wait for that resolve so it is not mistaken for the one the
+    // invalidation asks for.
+    let started = resolve_activity(&read_status(&daemon));
+    let v = wait_for_status(&daemon, Duration::from_secs(20), |v| {
+        resolve_activity(v) > started
+    });
+    let before = resolve_activity(&v);
+    let (status, body) = http_delete(&daemon.url("/api/v1/sources/cache/cmd_list"));
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        observe_status(&daemon, Duration::from_secs(10), |v| {
+            resolve_activity(v) > before
+        }),
+        "clearing the cache did not resolve the source again"
+    );
+
+    // A full reload rebuilds from the cache, which the refresh repopulated.
+    retry_reload(&daemon);
+    let v = wait_for_detections(
+        &daemon,
+        r#"{"CommandLine":"malware.exe --payload"}"#,
+        2,
+        Duration::from_secs(10),
+    );
+    assert!(v["detection_matches"].as_u64().unwrap() >= 2, "{v}");
 }
 
 // ---------------------------------------------------------------------------

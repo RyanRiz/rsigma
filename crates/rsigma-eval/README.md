@@ -19,13 +19,15 @@ This library is part of [rsigma].
 | `add_pipeline(pipeline)` | Add a pipeline (sorted by `priority` after add) |
 | `add_rule(rule: &SigmaRule)` | Apply pipelines, compile, and incrementally fold into engine indexes (amortized O(1) per rule) |
 | `add_rules(rules)` | Batched add of many rules; returns per-rule compile errors as `(index, error)` pairs and rebuilds engine indexes once |
-| `add_collection(collection: &SigmaCollection)` | Add all rules, then apply all filters |
+| `add_collection(collection: &SigmaCollection)` | Apply the pipelines to each rule and compile it, and compile each filter once and attach it to the rules it targets (`CompiledRule::filters`), at most `MAX_FILTERS_PER_RULE` (64) per rule; the pipelines rewrite a filter in the context of each rule it targets, so they transform filter fields too |
 | `add_collection_with_pipelines(collection, pipelines)` | Temporarily replace pipelines, add collection, restore |
 | `add_compiled_rule(rule: CompiledRule)` | Add a pre-compiled rule directly; folds into engine indexes incrementally (amortized O(1) per rule) |
 | `extend_compiled_rules(rules)` | Batched add of pre-compiled rules; rebuilds engine indexes once |
-| `apply_filter(filter: &FilterRule)` | Inject filter as `AND NOT` into referenced rules |
+| `apply_filter(filter: &FilterRule)` | Compile a filter once and attach it to the already loaded rules it targets, with its detections as written (the engine's pipelines ran when the rules loaded); `EvalError::TooManyFilters` when a targeted rule already has 64 |
+| `set_reject_runtime_placeholders(reject: bool)` | Refuse rules with `expand` placeholders left for match time with `EvalError::RuntimePlaceholder`, naming the rule (or the filter that added them); `add_rules` reports it per rule (off by default) |
+| `rules_with_runtime_placeholders()` | The loaded rules that fill `expand` placeholders from event fields at match time, as `RuntimePlaceholderRule` (title, id, names); also on `CorrelationEngine`, `SchemaRouter`, and `UnitEngine` |
 
-The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>` merges each filter into the detection rules it targets at the AST level, as pySigma does when a collection loads, so processing pipelines applied afterwards transform the filter's fields too. `rsigma-convert` uses it before converting.
+The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>` merges each filter into the detection rules it targets at the AST level, as pySigma does when a collection loads, so processing pipelines applied afterwards transform the filter's fields too. `rsigma-convert` uses it before converting. The engine does not merge: each rule shares one compiled copy of each filter.
 | `evaluate(event: &Event)` | Evaluate all rules against an event |
 | `evaluate_with_logsource(event, logsource)` | Evaluate with subset logsource pre-filtering |
 | `evaluate_pruned(event, logsource)` | Evaluate with a caller-resolved logsource for conflict-based pruning (used by `SchemaRouter`) |
@@ -36,6 +38,7 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `bloom_max_bytes()` | Configured bloom memory budget, or `None` if using the default |
 | `set_cross_rule_ac(enabled: bool)` | Enable opt-in cross-rule Aho-Corasick pre-filter (requires `daachorse-index` feature; see [Cross-Rule AC Index](#cross-rule-aho-corasick-index-opt-in-feature-gated)) |
 | `cross_rule_ac_enabled()` | Whether the cross-rule AC pre-filter is currently enabled (`daachorse-index` only) |
+| `cross_rule_ac_unindexed_fields()` | Fields the cross-rule AC index left without an automaton in its last build (over the 100K pattern cap, or a failed build); rules on them are always evaluated (`daachorse-index` only) |
 | `set_retain_hir(enabled: bool)` | Keep each loaded rule's HIR for `save_hir` (off by default; enable before loading rules) |
 | `retain_hir_enabled()` | Whether loaded rules keep their HIR |
 | `save_hir()` / `load_hir(bytes)` | Write the retained HIR as a versioned restart cache, and load rules from one; `save_hir` errors unless retention was on for every rule loaded from parsed Sigma |
@@ -68,6 +71,13 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `process_with_detections(event, detections, ts)` | Feed pre-computed detections into correlation state. Rules without an `id` are matched by title, so name-only rules need unique titles here; `process_event_at` and `process_batch` keep the compiled identity |
 | `process_batch(events: &[&Event])` | Parallel detection + sequential correlation for a batch of events |
 | `evict_expired(now)` | Manually evict expired state entries |
+| `has_absence_correlations()` | Whether any loaded correlation uses deferred absence semantics |
+| `absence_pending()` / `take_absence_counters()` | Count absence groups with a pending deadline, and drain the absence outcome counters |
+| `clock(tenant)` / `clocks()` / `absence_tenants()` | Read the per-tenant event-time clocks and the tenants with a pending absence deadline |
+| `follows_wall_clock(tenant)` | Whether the tenant's latest event took the wall-clock timestamp fallback, which does not move its clock |
+| `advance_clock(tenant, to_secs)` | Advance a tenant's event-time clock and fire every deadline that passes (monotonic) |
+| `finalize()` | Fire every pending absence obligation for every tenant, regardless of the clock; armed deadmen stay armed |
+| `future_skipped()` / `take_future_skipped()` | Events skipped for correlation because their timestamp was more than `max_future_skew` ahead of the wall clock |
 | `introspect()` / `introspect_filtered(id, group)` | Read-only `CorrelationStateSnapshot`: per correlation and group, the current aggregate vs threshold, window contents, last alert and remaining suppression, and seconds to eviction |
 | `state_count()` | Number of active correlation state entries |
 | `event_buffer_count()` | Total events stored across all buffers |
@@ -81,31 +91,34 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | Function | Description |
 |----------|-------------|
 | `compile_rule(rule: &SigmaRule)` | Compile a parsed rule into a `CompiledRule` |
+| `CompiledRule::runtime_placeholders()` | Sorted placeholder names the rule fills from event fields at match time |
 | `compile_detection(detection: &Detection)` | Compile a detection tree |
-| `evaluate_rule(rule: &CompiledRule, event: &Event)` | Evaluate one compiled rule |
+| `evaluate_rule(rule: &CompiledRule, event: &Event)` | Evaluate one compiled rule and the filters attached to it, under the default runtime placeholder budget |
 | `eval_condition(expr, detections, event, matched)` | Evaluate a condition expression tree |
 
 ### Explain (`explain` module)
 
-A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine explain`. It visits every condition branch and field so a non-match can be explained, recording per-node and per-leaf outcomes and reasons. The trace verdict is computed from the same eval primitives the engine uses, so it can never disagree with `evaluate_rule`.
+A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine explain`. It visits every condition branch and field so a non-match can be explained, recording per-node and per-leaf outcomes and reasons. The verdict is the one `evaluate_rule` reaches, so it can never disagree with it, and `evaluation` carries its `undecided_budget` marker. Each attached filter appears as an extra `and` operand of every condition.
 
 | Function / type | Description |
 |-----------------|-------------|
 | `explain_rule(rule: &CompiledRule, event: &Event)` | Return a `RuleExplanation` (verdict + condition tree) for one rule and one event |
 | `RuleExplanation` / `ConditionTrace` / `DetectionTrace` / `ItemTrace` / `ArrayMemberTrace` | The serializable trace model (mirrors `ConditionExpr` / `CompiledDetection` / `CompiledDetectionItem`). `DetectionTrace` includes `AllOf`, `AnyOf`, `And`, `Keywords`, `ArrayMatch` (per-member traces, optional truncation), `Conditional` (extended array-body or top-level condition tree), and `Other` as a last-resort fallback |
 | `ArrayEmptyReason` | Why an `ArrayMatch` node had zero members: `missing_or_null` or `empty_array` |
-| `MatchReason` | Per-leaf reason: `Matched`, `FieldAbsent`, `ValueMismatch`, `CaseMismatch`, `Existence`, `NoKeywordMatch` |
+| `MatchReason` | Per-leaf reason: `Matched`, `FieldAbsent`, `ValueMismatch`, `CaseMismatch`, `Existence`, `NoKeywordMatch`, `BudgetExhausted` (the comparison ran out of the runtime placeholder budget) |
 
 ### Pipeline
 
 | Function | Description |
 |----------|-------------|
 | `parse_pipeline(yaml: &str)` | Parse a pipeline from a YAML string |
-| `parse_pipeline_file(path: &Path)` | Parse a pipeline from a YAML file |
+| `parse_pipeline_file(path: &Path)` | Parse a pipeline from a YAML file: a regular file of at most `MAX_PIPELINE_FILE_BYTES` (1 MiB); a FIFO, device, or directory is refused without being read |
 | `parse_sources_file(path: &Path)` | Parse a standalone source YAML file (top-level `sources:` list). Unknown keys, keys that do not apply to a source's type, and unknown `format`, `on_error`, and `refresh` values are errors |
-| `parse_sources_dir(dir: &Path)` | Parse all `*.yml`/`*.yaml` source files in a directory |
+| `parse_sources_dir(dir: &Path)` | Parse all `*.yml`/`*.yaml` source files in a directory, each real file once, refusing links out of it |
+| `parse_sources_dir_with(dir: &Path, follow_external_links: bool)` | The same, optionally following links out of the directory |
 | `validate_source_refs(pipeline, external_ids)` | Validate that `${source.*}` references resolve against declared and/or external source IDs |
 | `sources::scan_source_templates(text)` | Find every `${source.<id>}` or `${source.<id>.<path>}` template in a string, with its id, path, and byte offset; the one reference grammar used by pipeline parsing and runtime expansion |
+| `sources::push_sigma_text(out, fragment)` | Append Sigma value text so a backslash ending `out` stays literal instead of escaping the first character of `fragment`; template expansion and `value_placeholders` join every piece with it |
 | `sources::is_valid_source_id(id)` | Whether an id is declarable: ASCII letters, digits, `_`, and `-` |
 | `apply_pipelines(pipelines, rule)` | Apply all pipelines to a rule, in slice order |
 | `apply_pipelines_with_state(pipelines, rule)` | Same ordering, and returns the merged `PipelineState` (for backends) |
@@ -133,7 +146,7 @@ Opt-in counter that records every observed field name and surfaces gap and broke
 | Type / function | Description |
 |-----------------|-------------|
 | `FieldObserver::new(max_keys)` | Construct an observer with a hard cap on distinct keys (overflow drops are counted, existing keys keep updating) |
-| `FieldObserver::observe(event: &impl Event)` | Walk `event.field_keys()` and bump per-field counters; `&self` so callers can share an `Arc` |
+| `FieldObserver::observe(event: &impl Event)` | Walk `event.visit_field_keys()` within the default `FieldKeyBudget` and bump per-field counters, counting skipped paths in `oversized_keys` and cut-short events in `truncated_events`; `&self` so callers can share an `Arc` |
 | `FieldObserver::snapshot()` | `FieldObservation { entries, events_observed, unique_keys, overflow_dropped, lifetime_events_observed, lifetime_overflow_dropped, max_keys, uptime_seconds }`. Entries sorted by descending count then name. Keys held as `Arc<str>` so the snapshot is refcount-cheap |
 | `FieldObservation::coverage(&RuleFieldSet)` | Partition a snapshot into `FieldCoverage { unknown, intersection_count, missing }` against a rule field set in one pass. Both the daemon HTTP handlers and the eval report consume this, so the partition semantics cannot drift |
 | `FieldObserver::reset()` | Clear counters; lifetime totals survive so Prometheus counter bridges stay monotonic |
@@ -176,11 +189,11 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 ## Detection Engine
 
 - **Witness-based candidate index**: every rule is analyzed into witnesses, necessary conditions of which at least one holds on any event the rule can match, drawn from exact values, substring needles, keywords, mandatory regex literals, and field presence. The index inverts that relation over a per-field presence list and exact-value map, one Aho-Corasick automaton per field for substring needles, and one keyword automaton scanned against every string value. Rules with no sound witness, chiefly those whose only required branch is negated, are evaluated against every event. Candidates come back in ascending rule order.
-- **Compiled matchers**: optimized matching for all 30 modifier combinations: exact, contains, startswith, endswith, regex, CIDR, numeric comparison, base64 offset (3 alignment variants), windash expansion (5 replacement characters), field references, placeholder expansion, timestamp part extraction
+- **Compiled matchers**: optimized matching for all 30 modifier combinations: exact, contains, startswith, endswith, regex, CIDR, numeric comparison, base64 offset (3 alignment variants), windash (one regex with a class of the 5 dash characters at each dash position), field references, placeholder expansion, timestamp part extraction
 - **Logsource-aware evaluation**: opt-in `LogSourceExtractor` plus conflict-based pruning (`set_logsource_extractor`) skips rules whose `product`/`service`/`category` (and custom dimensions) conflict with the event's logsource, backed by a product-partitioned rule index; off by default and fail-open. Implement the `ExtractLogSource` trait to read the logsource from your own event type, such as metadata beside the payload; `Engine`, `CorrelationEngine`, and `SchemaRouter` are generic over the extractor and default to `LogSourceExtractor`
-- **Schema classification and routing**: `SchemaClassifier` recognizes an event's schema from declarative field predicates (`explain`/`classify_with_ambiguity` for tuning), and `SchemaRouter` routes each event to its schema's pipeline engine, derives the event's logsource from the recognized schema for pruning, and feeds one shared correlation store
+- **Schema classification and routing**: `SchemaClassifier` recognizes an event's schema from declarative field predicates (`explain`/`classify_with_ambiguity` for tuning), and `SchemaRouter` routes each event to its schema's pipeline engine, derives the event's logsource from the recognized schema for pruning, and feeds one shared correlation store. When the winning schema ties with a schema implying a different logsource, the router drops the schema-derived logsource for that event and counts it in `logsource_ambiguous_total`. `set_bloom_prefilter`, `set_bloom_max_bytes`, and `set_cross_rule_ac` apply the substring prefilters to every per-schema engine
 - **Condition tree evaluation**: short-circuit boolean logic, selector patterns with quantifiers (`1 of selection_*`, `all of them`)
-- **Filter application**: runtime injection of filter rules as `AND NOT` conditions on referenced rules
+- **Filter application**: each filter rule is compiled once and shared by the rules it targets; a rule fires only when every attached filter's condition holds, and a filter shared by several rules is evaluated once per event
 
 ### Compilation Pipeline
 
@@ -204,10 +217,10 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 | `Cidr` | `\|cidr` | IP network matching via `IpNet` |
 | `NumericEq/Gt/Gte/Lt/Lte` | `\|gt`, `\|gte`, etc. | Holds a `NumericLiteral`: integer literals compare exactly, including above 2^53; float literals compare as f64 |
 | `Exists` | `\|exists` | Field presence; a field set to null is present. Accepts `true`/`yes`/`false`/`no` as values |
-| `FieldRef` | `\|fieldref` | Compares against another field. Optional `\|contains`, `\|startswith`, or `\|endswith` after `\|fieldref`. Case-insensitive unless `\|cased`. |
+| `FieldRef` | `\|fieldref` | Compares any value of the field against any value of the other field: each side's strings, numbers, and booleans at any array depth, as text (nulls and objects are skipped; a side with none never matches). Optional `\|contains`, `\|startswith`, or `\|endswith` after `\|fieldref`. Case-insensitive unless `\|cased`. |
 | `Null` | - | Matches null or missing values |
 | `BoolEq` | - | Boolean equality |
-| `Expand` | `\|expand` | Placeholders left unresolved by the pipeline, filled from event fields at match time; honors `\|contains`, `\|startswith`, and `\|endswith` |
+| `Expand` | `\|expand` | Placeholders left unresolved by the pipeline, filled from event fields at match time with the same value rules as `FieldRef` (an array field tries every value and every combination across placeholders); a placeholder whose field is missing, null, or an object never matches; honors `\|contains`, `\|startswith`, and `\|endswith`, and searches every event value without a field name |
 | `TimestampPart` | `\|minute`, `\|hour`, `\|day`, `\|week`, `\|month`, `\|year` | Extract timestamp component, match inner value |
 | `Not` | `\|neq` | Wraps inner matcher with negation; matches a missing field unless the inner matcher does |
 | `AnyOf` / `AllOf` | - | Multiple values combined (OR / AND with `\|all`) |
@@ -215,7 +228,7 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 ### Value Coercion
 
 - **Arrays**: string matchers use OR semantics (`any element matches`).
-- **Numbers**: coerced to string for string matchers.
+- **Numbers**: coerced to string for string matchers. An integer prints its digits and any other number its shortest decimal form (`1.0` is `1`). `-0.0` reads as `0`, and `event::parse_json` reads an exponent-form integer above 2^53 (`9.007199254740993e15`) as the exact `i64`, as PostgreSQL `jsonb` stores it.
 - **Booleans**: a boolean rule value matches the event booleans, the strings `"true"`, `"1"`, `"yes"` (for true) and `"false"`, `"0"`, `"no"` (for false), and the numbers `1` and `0`.
 
 ### Filter Rule Behavior
@@ -224,7 +237,9 @@ Contrasts false-positive events with required true-positive exemplars and emits 
 - Selector patterns in filter conditions, including `1 of selection_*` and `all of them`, are scoped to the filter's own detection items after injection. As in a detection rule, `them` and patterns that do not start with `_` skip the filter's `_`-prefixed items.
 - If the filter has a `logsource`, each of `category`, `product`, and `service` that it specifies must match the target rule (case-insensitively); omitted fields act as wildcards, and custom logsource keys are not compared.
 - Empty `filter.rules` applies the filter to all rules.
-- Filter detections are added as `__filter_{counter}_v_{name}`, or `__filter_{counter}_h_{name}` for `_`-prefixed names (the counter prevents key collisions when multiple filters share detection names); the condition is wrapped as `original AND filter condition`, so suppression filters must write the negation explicitly.
+- Filter detections are named `__filter_{counter}_v_{name}`, or `__filter_{counter}_h_{name}` for `_`-prefixed names (the counter prevents key collisions when multiple filters share detection names); the rule fires when `original AND filter condition` holds, so suppression filters must write the negation explicitly.
+- A rule takes at most `MAX_FILTERS_PER_RULE` (64) filters; loading a 65th fails with `EvalError::TooManyFilters` naming the rule and the filter. The `|windash` limit of 16,384 variants counts the rule's items and its filters' together.
+- A filter whose condition the runtime placeholder budget leaves undecided does not exclude the detection, which carries `evaluation: undecided_budget`.
 
 ### Selector Pattern Matching
 
@@ -244,7 +259,7 @@ The `Event` wrapper provides flexible field access over `serde_json::Value`:
 - **Dot-notation**: if no flat key matches and the path contains `.`, split and traverse nested objects.
 - **Array traversal**: arrays are searched with OR semantics (first matching element wins).
 - **Keyword detection**: `matches_keyword` searches all string values across all fields recursively, and numbers as their JSON text.
-- **Field enumeration**: `field_keys()` returns the leaf field paths in dot-notation (e.g. `actor.id`), with intermediate object names included so callers can inspect coverage at any nesting level. Used by the daemon's opt-in field observer; not on the detection hot path. Ships with a default impl that walks `to_json()`; `JsonEvent` overrides with a zero-copy recursive walk.
+- **Field enumeration**: `visit_field_keys(budget, visit)` walks the leaf field paths in dot-notation (e.g. `actor.id`; intermediate object names are not emitted) in one reused buffer, within a `FieldKeyBudget` (default 4,096 paths, 512 bytes per path, 256 KiB in total), and returns a `FieldKeyOverflow` describing what it skipped, so a hostile event cannot make the walk cost key length times leaf count. `field_keys()` collects it with the default budget, and `has_any_field()` stops at the first leaf without building paths. Used by the daemon's opt-in field and schema observers; not on the detection hot path. The default impls walk `to_json()`; `JsonEvent` overrides them to walk its value directly.
 - **Max nesting depth**: recursive traversal stops at depth **64** (`MAX_NESTING_DEPTH`).
 - **Unwrapping**: `JsonEvent::into_value` returns the wrapped `serde_json::Value`, cloning only when the event borrows it.
 
@@ -256,10 +271,12 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `timestamp_fields` | `Vec<String>` | `["@timestamp", "timestamp", "EventTime", "TimeCreated", "eventTime"]` | Field names to try for timestamp extraction, in priority order |
+| `timestamp_fields` | `Vec<String>` | `["@timestamp", "timestamp", "syslog.timestamp", "EventTime", "TimeCreated", "eventTime"]` | Field names to try for timestamp extraction, in priority order |
 | `timestamp_fallback` | `TimestampFallback` | `WallClock` | `WallClock` (use `Utc::now()`) or `Skip` (skip event from correlation) |
-| `max_state_entries` | `usize` | `100,000` | Hard cap across all correlations and group keys |
-| `max_group_entries` | `Option<usize>` | `None` | Cap on retained entries within a single group's window state; `None` = unbounded. Oldest entries dropped on overflow (session windows keep their span anchor) |
+| `max_state_entries` | `usize` | `100,000` | Hard cap across all correlations and group keys. Absence groups with a pending obligation or an armed deadman do not count; `max_absence_entries` bounds them |
+| `max_group_entries` | `Option<usize>` | `None` | Cap on retained entries within a single group's window state. `None` applies `DEFAULT_MAX_GROUP_ENTRIES` (10,000), raised to one more than the largest threshold of an `event_count` or `value_count` condition. Oldest entries dropped on overflow (session windows keep their span anchor). A `value_count` entry is a distinct value; dropped in-window entries are drained by `take_window_truncations` |
+| `max_absence_entries` | `usize` | `100,000` | Cap on absence groups with a pending obligation or an armed deadman. At the cap a newcomer replaces only a pending group that fires later, and is otherwise refused. `CorrelationConfig::validate` rejects a value larger than `max_state_entries` |
+| `max_future_skew` | `u64` | `300` | Seconds an event timestamp may be ahead of the wall clock. An event further ahead is skipped for correlation and counted in `future_skipped()`; a smaller lead is clamped to the wall clock. Restored state gets the same bound |
 | `suppress` | `Option<u64>` | `None` | Default suppression window in seconds |
 | `action_on_match` | `CorrelationAction` | `Alert` | `Alert` (keep state) or `Reset` (clear window state) |
 | `emit_detections` | `bool` | `false` | Whether to emit matches for correlation-only rules, including correlations referenced by another correlation |
@@ -269,9 +286,12 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 ### Core Features
 
 - **Group-by partitioning**: composite keys with field aliasing across referenced rules
-- **Correlation chaining**: correlation results propagate to higher-level correlations and those parent firings are emitted (max depth: **10**, `MAX_CHAIN_DEPTH`). A correlation referenced by another correlation follows the generate flag below, so by default only the top of a chain is output
+- **Correlation chaining**: correlation results propagate to higher-level correlations and those parent firings are emitted (max depth: **10**, `MAX_CHAIN_DEPTH`). A correlation referenced by another correlation follows the generate flag below, so by default only the top of a chain is output. A child passes on only its group key: a value-aggregating parent reads its `field` from it, and `add_collection` rejects a parent that needs a group-by or condition field the child does not group by
+- **Empty windows**: a window nothing has contributed a value to never fires, so an upper-bound condition such as `lt: 3` does not fire on events that lack the condition field
 - **Temporal counting**: `temporal` and `temporal_ordered` thresholds count distinct referenced rules, so a rule listed twice in `rules` counts once
 - **Extended temporal conditions**: boolean expressions over rule references (e.g. `rule_a and rule_b and not rule_c`)
+- **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. Pending obligations and armed deadmen keep their deadlines through `export_state` and `import_state`, and `WindowState::next_fire_at` gives a group's earliest one. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`
+- **Numeric aggregation**: `value_sum`, `value_avg`, `value_percentile`, and `value_median` skip NaN and infinity (`EventValue::as_f64` returns only finite numbers), and a snapshot entry whose value is `null` is dropped on import while the rest of the snapshot restores
 - **Cycle detection**: DFS-based validation of the correlation reference graph at load time
 
 ### Alert Management
@@ -301,7 +321,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 
 ### Timestamp Extraction
 
-- **Field priority list**: configurable ordered list of fields to try (default: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
+- **Field priority list**: configurable ordered list of fields to try (default: `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
 - **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if value > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. For correlation, a value before 1970, a non-finite number, or a date past the representable range does not count as a timestamp, so the next timestamp field and then `timestamp_fallback` apply.
 - **Fallback policy**: `WallClock` (use `Utc::now()`, good for real-time streaming) or `Skip` (skip event from correlation, recommended for batch/replay)
 
@@ -323,6 +343,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 |-------|------|-------------|
 | `header` | `RuleHeader` | Shared rule metadata, flattened on serialize |
 | `body` | `ResultBody` | `Detection(DetectionBody)` or `Correlation(CorrelationBody)`, flattened on serialize |
+| `enrichment_status` | `BTreeMap<String, &'static str>` | Enrichers that were not called, by enricher id, each `skipped` (circuit breaker open) or `shed` (no capacity in time); skipped when empty |
 
 Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&DetectionBody>`, `as_correlation() -> Option<&CorrelationBody>` (plus mutable variants).
 
@@ -344,6 +365,7 @@ Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&Det
 | `matched_selections` | `Vec<String>` | Matched detection names that decide the condition, each once (`(a and b) or c` firing on `c` reports only `c`) |
 | `matched_fields` | `Vec<FieldMatch>` | Field/value pairs that contributed to the match. Array object-scope matches record binding members with indexed paths (`connections[0].protocol`), capped at 32 members; `[none]` and vacuous `[all_or_empty]` keep the container. |
 | `event` | `Option<Value>` | Full event JSON when `include_event` is enabled |
+| `evaluation` | `Option<Evaluation>` | `undecided_budget` when the runtime placeholder budget left the rule's condition, or a filter's, undecided and the rule fired anyway; skipped when `None` |
 
 ### CorrelationBody
 
@@ -406,6 +428,10 @@ Builtin pipelines: `ecs_windows`, `ecs_linux`, `fibratus_windows`, and `sysmon` 
 - **Sorting**: pipelines are sorted by `priority` on add.
 - **State isolation**: each pipeline gets its own `PipelineState`; state is not shared across pipelines. Use `apply_pipelines_with_state()` to collect merged state for backends.
 
+### When Modifiers Apply
+
+`Pipeline.apply_modifiers` (`apply_modifiers:` in YAML) controls what value transformations see. The default, `ApplyModifiers::Last`, keeps modifiers on the detection item until the rule compiles, so `replace_string` on `F|contains: foo` sees `foo`. `ApplyModifiers::First` (`apply_modifiers: first`) rewrites the values before the pipeline's transformations run, as pySigma does when it parses a rule: `contains`, `startswith`, and `endswith` become `*` wildcards, and the encoding modifiers encode the value. Items without a field, and items with other modifiers such as `re`, `cidr`, or `fieldref`, are left as they are. See [When modifiers apply](https://rsigma.io/guide/processing-pipelines/#when-modifiers-apply).
+
 ### Transformation Item Fields
 
 Each transformation item in a pipeline can have:
@@ -439,19 +465,19 @@ Condition semantics follow pySigma:
 | `field_name_suffix` | `suffix` | Add a suffix to all field names |
 | `field_name_transform` | `transform_func`, `mapping`, `apply_keyword` (only `false`) | Case transformation (see below) |
 | `drop_detection_item` | none | Remove matching detection items |
-| `add_condition` | `conditions: {k: v \| [v1, v2, ...]}`, `negated` (default: `false`), `name`, `template` (default: `false`) | Inject additional detection conditions; list values are OR-linked. `name` names the added detection and must not collide with an existing one; `template: true` substitutes `$category`, `$product`, and `$service` in string values |
+| `add_condition` | `conditions: {k: v \| [v1, v2, ...]}`, `negated` (default: `false`), `name`, `template` (default: `false`) | Inject additional detection conditions; list values are OR-linked, and keys take modifiers like rule detection keys (`IpAddress\|cidr`). `name` names the added detection and must not collide with an existing one; `template: true` substitutes `$category`, `$product`, and `$service` in string values |
 | `change_logsource` | `category`, `product`, `service` | Modify logsource fields |
 | `replace_string` | `regex`, `replacement`, `skip_special` (default: `false`), `interpret_special` (default: `false`) | Regex-based string replacement (`skip_special` preserves wildcards; `interpret_special` parses wildcards in the replaced text) |
 | `map_string` | `mapping: {k: v \| [v1, v2]}` | Map string values to replacements (supports one-to-many) |
 | `set_value` | `value`, `force_type` (`str`/`num`) | Replace detection item values |
-| `convert_type` | `target_type` (`str`/`int`/`float`/`bool`, default: `str`) | Convert values between types |
-| `value_placeholders` | `allow_unresolved` (default: `false`), `include`/`exclude` | Expand `%placeholder%` in `|expand` values; multi-value variables produce a Cartesian product and unresolved variables fail unless runtime substitution is explicitly allowed |
-| `wildcard_placeholders` | `include`/`exclude` | Replace handled placeholders with wildcards in `|expand` values |
+| `convert_type` | `target_type` (`str`/`num`/`int`/`float`/`bool`, default: `str`) | Convert values between types; `num` parses an integer or float as pySigma does. A value that can't be converted is an error, and `re`, `cidr`, `fieldref`, and `exists` values are left as they are |
+| `value_placeholders` | `allow_unresolved` (default: `false`), `include`/`exclude` | Expand `%placeholder%` in `\|expand` values; multi-value variables produce a Cartesian product and unresolved variables fail unless runtime substitution is explicitly allowed |
+| `wildcard_placeholders` | `include`/`exclude` | Replace handled placeholders with wildcards in `\|expand` values |
 | `query_expression_placeholders` | `expression` (default: `""`) | Backend query placeholders (no-op in eval); `mapping`, `include`, and `exclude` are rejected |
 | `set_state` | `key`, `val` (`value` alias) | Store typed key-value pairs in pipeline state |
 | `rule_failure` | `message` (default: `"rule failure"`) | Raise an error for matching rules |
 | `detection_item_failure` | `message` (default: `"detection item failure"`) | Raise an error for matching detection items |
-| `hashes_fields` | `valid_hash_algos` (required), `field_prefix` (default: `""`), `drop_algo_prefix` (default: `false`), `field_to_parse` (default: `[Hashes, Hash]`) | Replace hash items with an OR over per-algorithm fields; values are `ALGO=hash`, `ALGO\|hash`, or a bare hash whose algorithm comes from its length |
+| `hashes_fields` | `valid_hash_algos` (required), `field_prefix` (default: `""`), `drop_algo_prefix` (default: `false`), `field_to_parse` (default: `[Hashes, Hash]`) | Replace hash items with an OR over per-algorithm fields; values are `ALGO=hash`, `ALGO\|hash`, or a bare hash whose algorithm comes from its length. `neq`, `all`, and `cased` carry over to the new items, so a negated item excludes every listed hash |
 | `add_field` | `field` | Add a new detection item with a fixed value |
 | `remove_field` | `field` | Remove a field from detection items |
 | `set_field` | `fields: [...]` | Rename the field of a detection item |
@@ -461,6 +487,8 @@ Condition semantics follow pySigma:
 | `regex` | `method` (`ignore_case_brackets`/`ignore_case_flag`; `plain` is rejected) | Regex transformation (no-op in eval, where string matching is already case-insensitive) |
 
 **Aliases**: `case` is accepted as an alias for `case_transformation`.
+
+`replace_string`, `map_string`, and `case_transformation` leave the values of `re`, `cidr`, and `fieldref` items unchanged, as pySigma does.
 
 #### `field_name_transform` Functions
 
@@ -545,7 +573,7 @@ transformations:
 
 The engine can build a per-field bloom filter at rule-load time over every positive substring needle (`Contains` / `StartsWith` / `EndsWith` / `AhoCorasickSet`). When enabled, `Engine::evaluate` short-circuits any positive substring detection item whose field value cannot possibly contain a needle trigram, skipping the matcher entirely.
 
-**Off by default.** The per-event probe (trigram extraction + double hashing) costs ~1 µs on a typical CommandLine field. On rule sets where most events overlap with at least one needle, the probe is pure overhead. The bloom only pays off on substring-heavy rule sets paired with mostly-non-matching events (e.g. high-volume telemetry against an active threat-intel ruleset).
+**Off by default.** The per-event probe (trigram extraction and hashing) costs ~1 µs on a typical CommandLine field. On rule sets where most events overlap with at least one needle, the probe is pure overhead. The bloom only pays off on substring-heavy rule sets paired with mostly-non-matching events (e.g. high-volume telemetry against an active threat-intel ruleset).
 
 ```rust
 let mut engine = Engine::new();
@@ -562,6 +590,8 @@ CLI equivalents on `rsigma engine eval` and `rsigma engine daemon`:
 --bloom-max-bytes <BYTES>      # override 1 MB default
 ```
 
+A field the filter cannot cover soundly (a needle shorter than three bytes, a non-ASCII `|cased` needle, or a field evicted by the memory budget) is left unfiltered, and rules added one at a time with `add_rule` keep it unfiltered until the next full rebuild.
+
 Always benchmark against representative events before flipping it on; the `eval_bloom_rejection` Criterion group in `crates/rsigma-eval/benches/eval.rs` reports throughput with both default-off and bloom-on engines so you can size the win on your corpus.
 
 ## Cross-Rule Aho-Corasick Index (Opt-In, Feature-Gated)
@@ -571,12 +601,13 @@ For deployments with very large rule sets (> ~5K rules) and many shared substrin
 A rule is AC-prunable when:
 
 - It has at least one positive substring detection item, AND
-- Every detection consists exclusively of positive substring matchers (`Contains` / `StartsWith` / `EndsWith` / `AhoCorasickSet`, possibly nested under `AnyOf`/`AllOf`/`CaseInsensitiveGroup`), AND
-- No condition expression contains `Not`.
+- Every detection consists exclusively of positive substring matchers (`Contains` / `StartsWith` / `EndsWith` / `AhoCorasickSet`, possibly nested under `AnyOf`/`AllOf`/`CaseInsensitiveGroup`) with non-empty needles, AND
+- No condition expression contains `Not`, AND
+- Every field its needles sit on got an automaton in the last build.
 
 These rules can be safely pruned because their firing requires at least one substring to match. Rules with `Exact`, `Regex`, `Numeric`, `Cidr`, etc. matchers, or with `not` selectors in their conditions, are kept in the candidate set unfiltered.
 
-**Off by default.** For smaller rule sets the per-rule [`AhoCorasickSet`] matcher is already optimal; the cross-rule index only adds build time and lookup overhead. Pattern count per field is capped at 100K (rules referencing fields above that cap are kept unfiltered). Build time scales linearly with total pattern count.
+**Off by default.** For smaller rule sets the per-rule [`AhoCorasickSet`] matcher is already optimal; the cross-rule index only adds build time and lookup overhead. Pattern count per field is capped at 100K: a field above the cap (or whose automaton fails to build) gets no automaton, rules with a needle on it are kept unfiltered, the build logs a warning, and `cross_rule_ac_unindexed_fields()` reports the count. Build time scales linearly with total pattern count.
 
 Enable via the `daachorse-index` Cargo feature:
 
@@ -603,7 +634,9 @@ Always benchmark against representative rule sets and event streams before flipp
 | Constant | Value | Purpose |
 |----------|-------|---------|
 | `MAX_NESTING_DEPTH` | 64 | Recursive JSON traversal depth for keyword search |
-| `MAX_WINDASH_DASHES` | 8 | Maximum dash characters expanded by windash (5^8 variants); defined in `rsigma_ir::encoding` and shared with conversion |
+| `MAX_WINDASH_VARIANTS_PER_ITEM`, `MAX_WINDASH_VARIANTS_PER_RULE` | 4,096, 16,384 | Most `\|windash` variants of one detection item and of one rule; defined in `rsigma_parser::validate` and checked by the parser, IR lowering (so evaluation and conversion), and lint |
+| `MAX_WINDASH_DASHES` | 8 | Maximum dash characters `rsigma_ir::encoding::windash_variants` expands in one value |
+| `MAX_PLACEHOLDER_VALUES_PER_RULE` | 65,536 | Most values placeholder expansion may produce across one rule |
 | Windash characters | 5 | `-`, `/`, `–` (en-dash), `—` (em-dash), `―` (horizontal bar) |
 | `MAX_CHAIN_DEPTH` | 10 | Maximum correlation chaining depth |
 | `max_state_entries` | 100,000 | Default hard cap for correlation state |
@@ -622,7 +655,7 @@ Always benchmark against representative rule sets and event streams before flipp
 | `IncompatibleValue` | A value the modifier cannot use, such as null for a string modifier, a `cidr` with host bits set, or a wildcard in a field reference |
 | `Base64` | Base64 encoding error |
 | `UnknownDetection` | Condition references missing detection (caught at compile time) |
-| `InvalidModifiers` | Invalid modifier combo, empty AllOf/AnyOf, windash overflow |
+| `InvalidModifiers` | Invalid modifier combo, empty AllOf/AnyOf, a rule over the windash budget (named in the message) |
 | `ExpectedNumeric` | Numeric modifier with non-numeric value |
 | `Pipeline` | Processing pipeline YAML that fails to parse or validate, or a pipeline that fails while being applied (including `rule_failure` and `detection_item_failure`) |
 | `Parser` | Parser error (from rsigma-parser) |
@@ -631,6 +664,7 @@ Always benchmark against representative rule sets and event streams before flipp
 | `CorrelationCycle` | Cycle in correlation references |
 | `Ir` | IR lowering error with no more specific variant |
 | `HirCache` | HIR cache encode or decode failure |
+| `TooManyFilters` | More than `MAX_FILTERS_PER_RULE` (64) filter rules target one rule (names the rule and the 65th filter) |
 
 ## Usage
 

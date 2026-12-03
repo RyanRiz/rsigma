@@ -32,8 +32,10 @@
 /// Empty values (`key=`) are mapped to `""`.
 /// Returns an empty vec for blank input.
 pub fn parse(input: &str) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
     let bytes = input.as_bytes();
+    // Every pair but a bare key has an `=`, so this is close to the pair
+    // count and spares the vector its regrowth.
+    let mut pairs = Vec::with_capacity(bytes.iter().filter(|&&b| b == b'=').count());
     let len = bytes.len();
     let mut pos = 0;
 
@@ -73,7 +75,7 @@ pub fn parse(input: &str) -> Vec<(String, String)> {
         let value = if pos < len && bytes[pos] == b'"' {
             // Quoted value: consume until closing unescaped `"`.
             pos += 1; // skip opening quote
-            parse_quoted(bytes, &mut pos)
+            parse_quoted(input, &mut pos)
         } else {
             // Unquoted value: consume until whitespace or end.
             let val_start = pos;
@@ -93,39 +95,36 @@ pub fn parse(input: &str) -> Vec<(String, String)> {
 ///
 /// Handles `\"` and `\\` escape sequences. Advances `pos` past the closing
 /// quote (or to end-of-input if the closing quote is missing).
-fn parse_quoted(bytes: &[u8], pos: &mut usize) -> String {
+fn parse_quoted(input: &str, pos: &mut usize) -> String {
+    let rest = &input[*pos..];
+    let bytes = rest.as_bytes();
     let mut buf = String::new();
-    let len = bytes.len();
+    // Start of the run of bytes not yet copied into `buf`.
+    let mut copied = 0;
+    let mut at = 0;
 
-    while *pos < len {
-        let b = bytes[*pos];
-        match b {
-            b'\\' if *pos + 1 < len => {
-                let next = bytes[*pos + 1];
-                match next {
-                    b'"' | b'\\' => {
-                        buf.push(next as char);
-                        *pos += 2;
-                    }
-                    // Unknown escape — preserve the backslash literally.
-                    _ => {
-                        buf.push('\\');
-                        *pos += 1;
-                    }
-                }
+    while let Some(found) = memchr::memchr2(b'"', b'\\', &bytes[at..]) {
+        let i = at + found;
+        if bytes[i] == b'"' {
+            buf.push_str(&rest[copied..i]);
+            *pos += i + 1; // skip closing quote
+            return buf;
+        }
+        // Unknown escapes and a trailing backslash are kept literally.
+        match bytes.get(i + 1) {
+            Some(&next @ (b'"' | b'\\')) => {
+                buf.push_str(&rest[copied..i]);
+                buf.push(char::from(next));
+                copied = i + 2;
+                at = i + 2;
             }
-            b'"' => {
-                *pos += 1; // skip closing quote
-                return buf;
-            }
-            _ => {
-                buf.push(b as char);
-                *pos += 1;
-            }
+            _ => at = i + 1,
         }
     }
 
-    // Unterminated quote — return what we have.
+    // Unterminated quote: return what we have.
+    buf.push_str(&rest[copied..]);
+    *pos = input.len();
     buf
 }
 
@@ -299,6 +298,49 @@ mod tests {
         // `key=a=b` should give key="a=b" (greedy unquoted value up to whitespace).
         let pairs = parse("expr=a=b");
         assert_eq!(pairs, vec![("expr".into(), "a=b".into())]);
+    }
+
+    /// One 2-, 3- and 4-byte character each.
+    const WIDE: [&str; 3] = ["é", "€", "😀"];
+
+    #[test]
+    fn quoted_value_equals_unquoted_value() {
+        for value in ["é", "€", "😀", "José", "日本語", "a€b😀c"] {
+            let quoted = parse(&format!(r#"k="{value}""#));
+            let unquoted = parse(&format!("k={value}"));
+            assert_eq!(quoted, unquoted, "value {value:?}");
+            assert_eq!(quoted, vec![("k".into(), value.to_string())]);
+        }
+    }
+
+    #[test]
+    fn quoted_multibyte_chars_next_to_escapes() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="{c}\"{c}\\{c}" next={c}"#));
+            assert_eq!(
+                pairs,
+                vec![
+                    ("k".into(), format!(r#"{c}"{c}\{c}"#)),
+                    ("next".into(), c.to_string()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_unknown_escape_before_multibyte_char() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="\{c}""#));
+            assert_eq!(pairs, vec![("k".into(), format!(r"\{c}"))]);
+        }
+    }
+
+    #[test]
+    fn unterminated_quote_keeps_multibyte_char_before_trailing_backslash() {
+        for c in WIDE {
+            let pairs = parse(&format!(r#"k="{c}\"#));
+            assert_eq!(pairs, vec![("k".into(), format!(r"{c}\"))]);
+        }
     }
 
     #[test]

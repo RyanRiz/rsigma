@@ -17,7 +17,7 @@ impl RsigmaMcp {
     }
 
     pub(crate) async fn run_list_silences(&self) -> Value {
-        self.daemon_get("/api/v1/silences").await
+        self.daemon_get(&["api", "v1", "silences"], &[]).await
     }
 }
 
@@ -25,8 +25,8 @@ impl RsigmaMcp {
 mod tests {
     use super::*;
     use crate::daemon::spawn_stub;
+    use crate::test_json::Json;
     use crate::tools::{block_on, operate_handler};
-    use axum::Json;
     use axum::routing::get;
     use serde_json::json;
 

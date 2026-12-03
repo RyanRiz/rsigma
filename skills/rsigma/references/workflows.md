@@ -14,10 +14,11 @@ Prefer the MCP tool when `rsigma mcp serve` is connected. Otherwise use the CLI.
 4. **Evaluate.** `evaluate_events` or `engine eval` against a few positive and negative events. Pass the schema pipeline when the events are not Sysmon-shaped (see [Match the event schema](../SKILL.md#match-the-event-schema)). `match_detail` of `summary` or `full` explains why an event matched. When the events live on the rule as `rsigma.exemplars`, `test_exemplars` or `rule test` is the closed runner.
    Correlation inputs do not produce standalone output by default, including a correlation that feeds another correlation. Set top-level `generate: true` on the referencing correlation or pass `--emit-detections` when those matches are needed.
 5. **Tune.** For a noisy rule, `tune_rules` or `rule tune` with classified false positives and a true-positive set that must still fire. Review the returned filter before writing it.
-   Target filters by rule `id` or `name`, not title. Selector patterns in a filter condition refer only to that filter's own detection items.
+   Target filters by rule `id` or `name`, not title. Selector patterns in a filter condition refer only to that filter's own detection items. A rule takes at most 64 filters; evaluation rejects a 65th.
 6. **Validate.** `validate_rules` or `rule validate` on the set, with pipelines when the rules depend on them. Parse warnings, such as an invalid `status` or `level`, are reported but do not fail validation; pass `fail_level: warning` (or the [`rule validate`](https://rsigma.io/cli/rule/validate/) `--fail-level` flag) to fail on them.
    Pipeline conditions use the pySigma `*_cond_op`, `*_cond_not`, and `*_cond_expr` keys. Placeholder transformations require `|expand` values; `value_placeholders` must resolve every variable unless runtime substitution is explicitly enabled.
-7. **Convert.** `convert_rules` or `backend convert` to the deployment target. Native targets run in-process. Other targets need sigma-cli, and on MCP they also need `--allow-sigma-cli`.
+   `rule validate` and `validate_rules` count the rules that still fill `%placeholder%` values from event fields at match time. Such a rule never matches an event that lacks the field, so a `not` filter built on one does not suppress anything for those events. Define the variables with a `value_placeholders` pipeline, or run `rule lint -p <pipeline>` to list the items left unresolved. `engine eval` and the daemon warn about these rules; `--runtime-placeholders reject` refuses them. Flags: [engine eval](https://rsigma.io/cli/engine/eval/), [rule lint](https://rsigma.io/cli/rule/lint/).
+7. **Convert.** `convert_rules` or `backend convert` to the deployment target. Native targets run in-process. Other targets need sigma-cli, and on MCP they also need `--allow-sigma-cli`. A rule with unresolved `%placeholder%` values fails to convert with an error that names them; pass the pipeline that defines them.
 
 Guide: [MCP server](https://rsigma.io/guide/mcp-server/).
 
@@ -27,7 +28,7 @@ Guide: [MCP server](https://rsigma.io/guide/mcp-server/).
 
 `engine daemon` stays up, reloads rules, and exposes health and metrics. Use it when events are a stream. It needs the `daemon` feature. NATS input also needs `daemon-nats`, and OTLP logs arrive on `/v1/logs` on the API address with `daemon-otlp`, not through `--input`. Release binaries include all three; a `cargo install rsigma` build has only `daemon`.
 
-The API binds `0.0.0.0:9090` by default, and a non-loopback address refuses to start unless it has TLS (or `--allow-plaintext`) and authentication (`--api-token-env`, `--tls-client-ca`, or `--allow-unauthenticated`). For local work pass `--api-addr 127.0.0.1:9090`, which needs neither. See [Daemon network exposure](https://rsigma.io/reference/security/#daemon-network-exposure).
+The API binds `0.0.0.0:9090` by default, and a non-loopback address refuses to start unless it has TLS (or `--allow-plaintext`) and authentication (`--api-token-env`, `--tls-client-ca`, or `--allow-unauthenticated`). For local work pass `--api-addr 127.0.0.1:9090`, which needs neither. The API also refuses requests whose `Host` is not `localhost`, `127.0.0.1`, `::1`, or the bind IP, and requests whose `Origin` names another site, so a `403` from an unauthenticated daemon reached by another name means adding that name with `--api-allowed-host`. See [Daemon network exposure](https://rsigma.io/reference/security/#daemon-network-exposure).
 
 A rule that fails to parse is skipped and counted on the `rsigma_rule_parse_errors` gauge. A load in which every rule fails is refused: at startup the daemon exits `2`, and a refused reload keeps the current rules. Pass `--strict-rules` in deployments and CI to refuse any load with a parse error, so a broken rule cannot drop out unnoticed.
 
@@ -39,6 +40,8 @@ Guide: [Evaluating rules](https://rsigma.io/guide/evaluating-rules/), [Streaming
 
 `rule draft` proposes a detection from exemplar events, optionally contrasted with a baseline. `rule draft --groups` proposes a temporal correlation from grouped, timed exemplars. `rule draft --from-stix` proposes one rule per logsource from a STIX 2.1 bundle. Use draft when the user has events or indicators and wants a rule inferred from them.
 
+A draft skips a field whose name cannot be a Sigma field (a line break, a control character, `|`, or over 256 bytes) and says so in a `skipped field` warning; rename that field in the events, or with a pipeline, if the rule needs it.
+
 When the user describes the behavior in words, write the YAML with sigma-rules. Then run the loop above. Do not ask draft to invent a rule from a sentence.
 
 Guide: [Rule drafting](https://rsigma.io/guide/rule-drafting/).
@@ -47,7 +50,7 @@ Guide: [Rule drafting](https://rsigma.io/guide/rule-drafting/).
 
 `hunt run -t postgres` converts detection rules, runs them read-only against a PostgreSQL archive within a `--since` and `--until` window, and writes the matching rows as NDJSON events. Run it with `--emit sql` first to review the queries without connecting. Pass the DSN through `RSIGMA_HUNT_DSN` rather than `--dsn` so the password stays out of the shell history.
 
-The output feeds `rule draft -e @file`, `rule tune --tp @file`, and `rule backtest --corpus file`. Its events carry the archive's native field names, so do not apply the mapping pipeline to them again. Correlation rules and other targets are refused; use `backend convert` for those. The per-rule `--limit` truncates output, and stderr says when it did. Guide: [Hunting in the Archive](https://rsigma.io/guide/hunting/).
+The output feeds `rule draft -e @file`, `rule tune --tp @file`, and `rule backtest --corpus file`. Its events carry the archive's native field names, so do not apply the mapping pipeline to them again. Correlation rules, other targets, and rules whose pipeline sets `query_expression_template` are refused; use `backend convert` for those. The per-rule `--limit` truncates output, and stderr says when it did. Guide: [Hunting in the Archive](https://rsigma.io/guide/hunting/).
 
 ## Curate a vendored rule set
 

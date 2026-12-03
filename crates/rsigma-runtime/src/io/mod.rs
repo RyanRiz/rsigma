@@ -1,5 +1,6 @@
 mod delivery;
 mod file;
+mod line_framer;
 mod lines;
 #[cfg(feature = "nats")]
 pub mod nats_config;
@@ -20,9 +21,11 @@ mod unix_source;
 pub mod webhook;
 
 pub use delivery::{
-    DeliveryConfig, DeliveryContext, DeliveryFailure, DeliverySink, Dispatcher, OnFull,
+    DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope, DeliverySink,
+    Dispatcher, OnFull,
 };
 pub use file::FileSink;
+pub use line_framer::{FramedLine, LineFramer, MAX_LINE_BYTES};
 #[cfg(feature = "nats")]
 pub use nats_config::NatsConnectConfig;
 #[cfg(feature = "nats")]
@@ -48,10 +51,25 @@ use crate::error::RuntimeError;
 use crate::log_throttle::WarnThrottle;
 use crate::metrics::MetricsHook;
 
-/// Check that a NATS subject uses `{tenant}` at most once, as a whole
-/// dot-separated token, so a rendered subject never splices a tenant into a
+/// Check a NATS subject rsigma publishes to: every dot-separated token is
+/// non-empty and free of whitespace, no token is the `*` or `>` wildcard
+/// (publishing needs a literal subject, and a stream created over a wildcard
+/// would capture other subjects), and `{tenant}` appears at most once, as a
+/// whole token, so a rendered subject never splices a tenant into a
 /// neighbouring token.
 pub fn validate_nats_subject_template(subject: &str) -> Result<(), String> {
+    for token in subject.split('.') {
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "NATS subject '{subject}' has an empty token or whitespace"
+            ));
+        }
+        if token == "*" || token == ">" {
+            return Err(format!(
+                "NATS subject '{subject}' uses the wildcard '{token}'; publish subjects must be literal"
+            ));
+        }
+    }
     let whole = subject
         .split('.')
         .filter(|token| *token == "{tenant}")
@@ -368,6 +386,10 @@ pub struct RawEvent {
     /// Tenant bound to this event by its source or ingest principal. `None`
     /// when tenancy is off.
     pub tenant: Option<TenantId>,
+    /// Format the payload is known to be in, set by sources that produce
+    /// their own encoding (the OTLP receiver emits JSON). `None` decodes the
+    /// payload with the configured input format.
+    pub format: Option<crate::input::InputFormat>,
 }
 
 /// Contract for event input adapters.
@@ -766,6 +788,45 @@ impl Sink {
         }
     }
 
+    /// The results and incidents this sink acts on (see
+    /// [`DeliverySink::scope`]). A `FanOut` reports none, since its leaves
+    /// each carry their own.
+    pub(crate) fn delivery_scope(&self) -> Option<Arc<dyn DeliveryScope>> {
+        match self {
+            Sink::Stdout(s) => s.delivery_scope(),
+            Sink::File(s) => s.delivery_scope(),
+            #[cfg(feature = "nats")]
+            Sink::Nats(s) => s.delivery_scope(),
+            #[cfg(feature = "otlp")]
+            Sink::Otlp(s) => s.delivery_scope(),
+            Sink::Webhook(s) => Some(s.delivery_scope()),
+            #[cfg(all(unix, feature = "uds"))]
+            Sink::Unix(s) => s.delivery_scope(),
+            Sink::FanOut(_) => None,
+        }
+    }
+
+    /// The results of a delivery the worker gave up on that this sink did
+    /// not deliver (see [`DeliverySink::abandon`]).
+    pub(crate) fn abandon_delivery<'r>(
+        &mut self,
+        result: &'r ProcessResult,
+        ctx: &DeliveryContext,
+    ) -> Vec<&'r EvaluationResult> {
+        match self {
+            Sink::Stdout(s) => s.abandon(result, ctx),
+            Sink::File(s) => s.abandon(result, ctx),
+            #[cfg(feature = "nats")]
+            Sink::Nats(s) => s.abandon(result, ctx),
+            #[cfg(feature = "otlp")]
+            Sink::Otlp(s) => s.abandon(result),
+            Sink::Webhook(s) => s.abandon(result, ctx),
+            #[cfg(all(unix, feature = "uds"))]
+            Sink::Unix(s) => s.abandon(result, ctx),
+            Sink::FanOut(_) => result.iter().collect(),
+        }
+    }
+
     /// Flatten a (possibly nested) `FanOut` into its leaf sinks.
     ///
     /// The delivery layer runs one worker per leaf, so fan-out is realized by
@@ -1015,6 +1076,7 @@ mod tests {
             payload: payload.into(),
             ack_token: AckToken::Noop,
             tenant: None,
+            format: None,
         }
     }
 
@@ -1106,6 +1168,7 @@ mod tests {
                 payload: "{}".to_string(),
                 ack_token: AckToken::Noop,
                 tenant: None,
+                format: None,
             }],
         };
         let mut source = WithTenant::new(source, tenant.clone());

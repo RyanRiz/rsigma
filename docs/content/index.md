@@ -8,7 +8,7 @@ toc: false
 ::: hero layout:split glow:true
 # Sigma detection engineering in one Rust binary
 
-Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules from a single self-contained binary or embeddable Rust workspace. Built on open standards: [Sigma v2.1.0](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification), [OpenTelemetry](https://opentelemetry.io/), [STIX](https://oasis-open.github.io/cti-documentation/stix/intro), [TAXII](https://oasis-open.github.io/cti-documentation/taxii/intro) and [OCSF](https://ocsf.io/).
+Parse, lint, evaluate, correlate, and convert [Sigma](https://sigmahq.io/) rules from a single self-contained binary or embeddable Rust workspace. Built on open standards: [Sigma v2.1.0](https://github.com/SigmaHQ/sigma-specification/tree/0c857d07da0e71eaaab2d667b3cce6f2c8469578/specification), [OpenTelemetry](guide/otlp-integration.md), [STIX](library/rstix.md), [TAXII](cli/taxii/sync.md) and [OCSF](guide/ocsf-findings.md).
 
 ::: tag "v{{ rsigma.version }}" icon:tag ::: ::: tag "MIT" icon:scale ::: ::: tag "{{ rsigma.lint.rules }} lint rules" icon:shield-check ::: ::: tag "All 8 correlations" icon:git-branch ::: {.rsigma-hero-tags}
 
@@ -69,12 +69,13 @@ Workspace of {{ rsigma.crate_count }} published crates on [crates.io](https://cr
 ::: tabs
 ::: tab "Prebuilt binary" icon:download
 ```bash
-curl -fsSL -o rsigma.tar.gz \
-  https://github.com/timescale/rsigma/releases/download/v{{ rsigma.version }}/rsigma-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf rsigma.tar.gz && sudo install -m 0755 rsigma /usr/local/bin/rsigma
-gh attestation verify rsigma-x86_64-unknown-linux-gnu.tar.gz --repo timescale/rsigma
+curl -fsSLO https://github.com/timescale/rsigma/releases/download/v{{ rsigma.version }}/rsigma-x86_64-unknown-linux-gnu.tar.gz
+gh attestation verify rsigma-x86_64-unknown-linux-gnu.tar.gz --repo timescale/rsigma \
+  --cert-identity 'https://github.com/timescale/rsigma/.github/workflows/release-binaries.yml@refs/tags/v{{ rsigma.version }}' \
+  --deny-self-hosted-runners
+tar -xzf rsigma-x86_64-unknown-linux-gnu.tar.gz && sudo install -m 0755 rsigma /usr/local/bin/rsigma
 ```
-Archives for Linux, macOS, and Windows (x86_64 and arm64) include SLSA build provenance. See [Installation](getting-started/installation.md).
+Archives for Linux, macOS, and Windows (x86_64 and arm64) include signed SLSA build provenance. See [Installation](getting-started/installation.md).
 :::
 ::: tab "Docker" icon:container
 ```bash
@@ -84,7 +85,7 @@ docker run --rm --read-only --cap-drop=ALL \
   -v /path/to/rules:/rules:ro \
   {{ rsigma.docker_image }}:latest rule validate /rules/
 ```
-Multi-arch (`linux/amd64`, `linux/arm64`) images signed with keyless cosign, SPDX SBOM, and SLSA Build L3 provenance. See [Docker deployment](deployment/docker.md).
+Multi-arch (`linux/amd64`, `linux/arm64`) images signed with keyless cosign, with an SPDX SBOM and signed SLSA build provenance. See [Docker deployment](deployment/docker.md).
 :::
 ::: tab "Cargo" icon:package
 ```bash
@@ -180,12 +181,16 @@ RSigma combines pySigma-style conversion with a stateful streaming evaluator in 
 - **[mozu](https://github.com/fukusuket/mozu)** (AGPL-3.0): Windows NTFS forensic triage from `$MFT` and `$UsnJrnl:$J` matching file records against Sigma rules.
 - **[LocalObserve](https://github.com/JJediny/LocalObserve)**: Local-first Linux security observability stack using RSigma for edge detection and webhooks.
 - **[LogsTotal](https://github.com/wagga40/LogsTotal)** (MIT): Self-hosted log analysis platform comparing findings across multiple Sigma engines.
+- **[RSigma for Antalya](https://github.com/f1b0-gh/rsigma-antalya)** (Apache-2.0): Extends RSigma with a ClickHouse backend and runner for Sigma rules on Altinity Antalya tables and Iceberg snapshots.
 :::
 ::: card "Authoring, CTI, and testing" icon:wrench
 - **[detection.studio](https://github.com/northsh/detection.studio)** (MIT): Browser-based Sigma playground with real-time evaluation via RSigma compiled to WebAssembly.
 - **[Sigmacatch](https://github.com/frack113/sigmacatch)** (MIT): Captures live Windows Event Log events, matches them with RSigma, and writes SigmaHQ regression data.
 - **[sagan2sigma](https://github.com/NRGLine4Sec/sagan2sigma)** (GPL-2.0): Converts Sagan rules to Sigma and verifies them with RSigma.
 - **[Sheut](https://github.com/PerceptraHQ/sheut-community)** (MPL-2.0): Local-first CTI workbench using RSigma for STIX 2.1 validation and interchange.
+- **[Rulezet](https://github.com/rulezet/rulezet-core)** (AGPL-3.0): CIRCL's community platform for sharing and improving detection rules, running `rsigma rule lint` as a check in its Sigma editor.
+- **[RuleForge](https://github.com/svyc/RuleForge)** (MIT): Sigma rule regression CLI with per-event confusion matrices, baselines, and CI gates, built on the RSigma crates.
+- **[ringtail](https://github.com/kjohnsonthecoder/ringtail)** (MIT): AI-assisted Sigma rule drafting and backtesting, cross-checked against RSigma in CI.
 :::
 :::
 

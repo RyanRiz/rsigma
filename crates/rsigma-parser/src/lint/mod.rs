@@ -70,6 +70,7 @@ pub enum LintRule {
     NotAMapping,
     FileReadError,
     SchemaViolation,
+    SkippedPath,
 
     // ── Shared (all document types) ──────────────────────────────────────
     MissingTitle,
@@ -130,6 +131,13 @@ pub enum LintRule {
     ConditionValueNotNumeric,
     GenerateNotBoolean,
     CorrelationOnlyReferences,
+    ExtendedConditionUndefinedRule,
+    ExtendedConditionUnreferencedRule,
+    AbsenceConditionUnsupported,
+    AbsenceSemantics,
+    InvalidAbsenceGrace,
+    AbsenceGraceWithoutAbsence,
+    ChainedCorrelationFieldMissing,
 
     // ── Filter rules ─────────────────────────────────────────────────────
     MissingFilter,
@@ -145,8 +153,11 @@ pub enum LintRule {
     // ── Detection logic (cross-cutting) ──────────────────────────────────
     NullInValueList,
     SingleValueAllModifier,
+    ExpandWithoutPlaceholder,
+    UnresolvedPlaceholder,
     AllWithRe,
     IncompatibleModifiers,
+    WindashExpansionTooLarge,
     EmptyValueList,
     WildcardOnlyValue,
     FlattenedArrayCorrelation,
@@ -181,6 +192,7 @@ impl fmt::Display for LintRule {
             LintRule::NotAMapping => "not_a_mapping",
             LintRule::FileReadError => "file_read_error",
             LintRule::SchemaViolation => "schema_violation",
+            LintRule::SkippedPath => "skipped_path",
             LintRule::MissingTitle => "missing_title",
             LintRule::EmptyTitle => "empty_title",
             LintRule::TitleTooLong => "title_too_long",
@@ -235,6 +247,13 @@ impl fmt::Display for LintRule {
             LintRule::ConditionValueNotNumeric => "condition_value_not_numeric",
             LintRule::GenerateNotBoolean => "generate_not_boolean",
             LintRule::CorrelationOnlyReferences => "correlation_only_references",
+            LintRule::ExtendedConditionUndefinedRule => "extended_condition_undefined_rule",
+            LintRule::ExtendedConditionUnreferencedRule => "extended_condition_unreferenced_rule",
+            LintRule::AbsenceConditionUnsupported => "absence_condition_unsupported",
+            LintRule::AbsenceSemantics => "absence_semantics",
+            LintRule::InvalidAbsenceGrace => "invalid_absence_grace",
+            LintRule::AbsenceGraceWithoutAbsence => "absence_grace_without_absence",
+            LintRule::ChainedCorrelationFieldMissing => "chained_correlation_field_missing",
             LintRule::MissingFilter => "missing_filter",
             LintRule::MissingFilterRules => "missing_filter_rules",
             LintRule::EmptyFilterRules => "empty_filter_rules",
@@ -246,8 +265,11 @@ impl fmt::Display for LintRule {
             LintRule::FilterReferenceByTitle => "filter_reference_by_title",
             LintRule::NullInValueList => "null_in_value_list",
             LintRule::SingleValueAllModifier => "single_value_all_modifier",
+            LintRule::ExpandWithoutPlaceholder => "expand_without_placeholder",
+            LintRule::UnresolvedPlaceholder => "unresolved_placeholder",
             LintRule::AllWithRe => "all_with_re",
             LintRule::IncompatibleModifiers => "incompatible_modifiers",
+            LintRule::WindashExpansionTooLarge => "windash_expansion_too_large",
             LintRule::EmptyValueList => "empty_value_list",
             LintRule::WildcardOnlyValue => "wildcard_only_value",
             LintRule::FlattenedArrayCorrelation => "flattened_array_correlation",
@@ -294,10 +316,21 @@ pub enum FixDisposition {
     Unsafe,
 }
 
+/// Escape one key for a JSON-pointer path, so a `/` or `~` in a rule's own
+/// detection or field name does not split the path.
+pub(crate) fn pointer_segment(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.contains(['~', '/']) {
+        std::borrow::Cow::Owned(key.replace('~', "~0").replace('/', "~1"))
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
 /// A single patch operation within a [`Fix`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum FixPatch {
     ReplaceValue { path: String, new_value: String },
+    ReplaceBool { path: String, new_value: bool },
     ReplaceKey { path: String, new_key: String },
     Remove { path: String },
 }
@@ -379,6 +412,7 @@ impl FileLintResult {
 static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
     [
         "action",
+        "aliases",
         "author",
         "category",
         "condition",
@@ -404,6 +438,7 @@ static KEY_CACHE: LazyLock<HashMap<&'static str, Value>> = LazyLock::new(|| {
         "related",
         "rsigma.gap",
         "rsigma.window",
+        "rsigma.absence_grace",
         "rules",
         "scope",
         "selection",
@@ -578,6 +613,9 @@ struct RuleIndex {
     /// target, since filters never apply to correlation rules.
     detection_identities: HashMap<String, u32>,
     detection_titles: HashMap<String, u32>,
+    /// Correlation-rule ids and names mapped to the correlation's `group-by`
+    /// fields, the only fields its results carry to a parent correlation.
+    correlation_group_by: HashMap<String, Vec<String>>,
     /// Whether the index covers the whole set being linted. Only then is an
     /// unresolved reference genuinely missing rather than living in a file
     /// outside the linted scope.
@@ -590,6 +628,7 @@ impl RuleIndex {
             majors: HashMap::new(),
             detection_identities: HashMap::new(),
             detection_titles: HashMap::new(),
+            correlation_group_by: HashMap::new(),
             complete,
         }
     }
@@ -623,6 +662,9 @@ impl RuleIndex {
                     self.majors.insert(v.to_string(), major);
                     if doc_type == DocType::Detection {
                         self.detection_identities.insert(v.to_string(), major);
+                    } else {
+                        self.correlation_group_by
+                            .insert(v.to_string(), correlation_group_by(m));
                     }
                 }
             }
@@ -653,6 +695,91 @@ fn correlation_rule_refs(m: &yaml_serde::Mapping) -> Vec<String> {
         .and_then(|c| c.as_mapping())
         .map(|c| reference_list(c.get(key("rules"))))
         .unwrap_or_default()
+}
+
+/// A correlation rule's `correlation.group-by` fields.
+fn correlation_group_by(m: &yaml_serde::Mapping) -> Vec<String> {
+    m.get(key("correlation"))
+        .and_then(|c| c.as_mapping())
+        .map(|c| reference_list(c.get(key("group-by"))))
+        .unwrap_or_default()
+}
+
+/// Correlation types that aggregate the value of `condition.field`.
+const VALUE_CORRELATION_TYPES: &[&str] = &[
+    "value_count",
+    "value_sum",
+    "value_avg",
+    "value_percentile",
+    "value_median",
+];
+
+/// `chained_correlation_field_missing` (error): a correlation referencing
+/// another correlation needs a field the child's results do not carry. A child
+/// result carries only the child's `group-by` fields, so each of the parent's
+/// `group-by` fields (resolved through the parent's `aliases` for that child)
+/// and, for a value-aggregating parent, each `condition.field` must be among
+/// them, or the engine rejects the pair at load.
+fn lint_chained_fields(
+    m: &yaml_serde::Mapping,
+    refs: &[String],
+    index: &RuleIndex,
+    label: &str,
+    warnings: &mut Vec<LintWarning>,
+) {
+    let Some(corr) = m.get(key("correlation")).and_then(|c| c.as_mapping()) else {
+        return;
+    };
+    let group_by = reference_list(corr.get(key("group-by")));
+    let aliases = corr.get(key("aliases")).and_then(|a| a.as_mapping());
+    let condition_fields = corr
+        .get(key("type"))
+        .and_then(|t| t.as_str())
+        .filter(|t| VALUE_CORRELATION_TYPES.contains(t))
+        .and_then(|_| corr.get(key("condition")))
+        .and_then(|c| c.as_mapping())
+        .map(|c| reference_list(c.get(key("field"))))
+        .unwrap_or_default();
+
+    for r in refs {
+        if index.detection_identities.contains_key(r) {
+            continue;
+        }
+        let Some(carried) = index.correlation_group_by.get(r) else {
+            continue;
+        };
+        let resolve = |field: &str| -> String {
+            aliases
+                .and_then(|a| a.get(Value::String(field.to_string())))
+                .and_then(|mapping| mapping.as_mapping())
+                .and_then(|mapping| mapping.get(Value::String(r.clone())))
+                .and_then(|f| f.as_str())
+                .unwrap_or(field)
+                .to_string()
+        };
+        let needed = group_by
+            .iter()
+            .map(|f| (resolve(f), "/correlation/group-by"))
+            .chain(
+                condition_fields
+                    .iter()
+                    .map(|f| (f.clone(), "/correlation/condition/field")),
+            );
+        for (field, path) in needed {
+            if carried.contains(&field) {
+                continue;
+            }
+            warnings.push(err(
+                LintRule::ChainedCorrelationFieldMissing,
+                format!(
+                    "'{label}' needs field '{field}' from correlation '{r}', whose results carry \
+                     only its group-by fields ({}); add '{field}' to the group-by of '{r}'",
+                    carried.join(", ")
+                ),
+                path,
+            ));
+        }
+    }
 }
 
 /// References declared by a filter rule (`filter.rules`). Returns `None` when the
@@ -702,6 +829,9 @@ fn lint_cross_references(docs: &[Value], index: &RuleIndex, warnings: &mut Vec<L
         let label = get_str(m, "title")
             .or_else(|| get_str(m, "name"))
             .unwrap_or("<rule>");
+        if doc_type == DocType::Correlation {
+            lint_chained_fields(m, &refs, index, label, warnings);
+        }
         for r in refs {
             let identities = if doc_type == DocType::Filter {
                 &index.detection_identities
@@ -781,6 +911,16 @@ fn lint_yaml_value_ext(
         DocType::Correlation => rules::correlation::lint_correlation_rule(m, &mut warnings),
         DocType::Filter => rules::filter::lint_filter_rule(m, &mut warnings),
     }
+    if doc_type != DocType::Correlation
+        && let Some(problem) = crate::parser::windash_budget_problem(value)
+    {
+        let pointer = if doc_type == DocType::Filter {
+            "/filter"
+        } else {
+            "/detection"
+        };
+        warnings.push(err(LintRule::WindashExpansionTooLarge, problem, pointer));
+    }
 
     rules::version::lint_sigma_version(m, doc_type, &mut warnings);
     rules::shared::lint_unknown_keys(m, doc_type, &mut warnings);
@@ -818,6 +958,7 @@ fn lint_yaml_str_indexed(
 ) -> Vec<LintWarning> {
     let mut all_warnings = Vec::new();
     let mut docs: Vec<Value> = Vec::new();
+    let mut windash_flagged: Vec<bool> = Vec::new();
 
     for doc in yaml_serde::Deserializer::from_str(text) {
         let value: Value = match Value::deserialize(doc) {
@@ -841,11 +982,38 @@ fn lint_yaml_str_indexed(
             }
         };
 
+        let mut flagged = false;
         for mut w in lint_yaml_value_ext(&value, extra_ns, ads) {
+            flagged |= w.rule == LintRule::WindashExpansionTooLarge;
             w.span = resolve_path_to_span(text, &w.path);
             all_warnings.push(w);
         }
+        windash_flagged.push(flagged);
         docs.push(value);
+    }
+
+    // `action: global` and `action: repeat` build documents the per-document
+    // pass never sees, so ask the parser about the merged documents too.
+    if text.contains("windash")
+        && let Ok(collection) = crate::parse_sigma_yaml(text)
+    {
+        for diagnostic in collection.errors() {
+            let Some(index) = diagnostic.document else {
+                continue;
+            };
+            if windash_flagged.get(index).copied().unwrap_or(true)
+                || diagnostic.kind
+                    != crate::DiagnosticKind::Document(crate::SigmaParserErrorKind::WindashBudget)
+            {
+                continue;
+            }
+            windash_flagged[index] = true;
+            all_warnings.push(err(
+                LintRule::WindashExpansionTooLarge,
+                diagnostic.message.clone(),
+                "/",
+            ));
+        }
     }
 
     // Cross-document checks resolve references against the directory-global index
@@ -999,18 +1167,21 @@ pub fn lint_yaml_file(path: &Path) -> crate::error::Result<FileLintResult> {
 fn lint_directory_impl(
     dir: &Path,
     config: Option<&LintConfig>,
+    walk_options: crate::walk::WalkOptions<'_>,
 ) -> crate::error::Result<Vec<FileLintResult>> {
     let exclude_set = config.and_then(LintConfig::build_exclude_set);
-    let mut files = Vec::new();
-    let mut visited = HashSet::new();
-    crate::walk::collect_yaml_files(dir, dir, exclude_set.as_ref(), &mut files, &mut visited)?;
+    let options = walk_options
+        .skip_hidden_dirs(true)
+        .exclude(exclude_set.as_ref());
+    let walk = crate::walk::walk_files(dir, &options)?;
 
     // Read each file once and index every referenceable rule across the tree.
     let mut index = RuleIndex::new(true);
     let mut contents: Vec<(std::path::PathBuf, std::result::Result<String, String>)> =
-        Vec::with_capacity(files.len());
-    for path in files {
-        match std::fs::read_to_string(&path) {
+        Vec::with_capacity(walk.files.len());
+    for file in walk.files {
+        let path = file.path;
+        match std::fs::read_to_string(&file.real_path) {
             Ok(text) => {
                 index.add_text(&text);
                 contents.push((path, Ok(text)));
@@ -1043,12 +1214,44 @@ fn lint_directory_impl(
             }),
         }
     }
+    for skipped in walk.skipped {
+        let warning = LintWarning {
+            rule: LintRule::SkippedPath,
+            severity: Severity::Warning,
+            message: skipped.to_string(),
+            path: "/".to_string(),
+            span: None,
+            fix: None,
+        };
+        let warnings = match config {
+            Some(cfg) => apply_suppressions(vec![warning], cfg, &InlineSuppressions::default()),
+            None => vec![warning],
+        };
+        results.push(FileLintResult {
+            path: skipped.path,
+            warnings,
+        });
+    }
     Ok(results)
 }
 
 /// Lint all `.yml`/`.yaml` files in a directory recursively.
+///
+/// Hidden directories are skipped, each real file is linted once, and links
+/// that resolve outside `dir` are reported as [`LintRule::SkippedPath`]
+/// instead of being read.
 pub fn lint_yaml_directory(dir: &Path) -> crate::error::Result<Vec<FileLintResult>> {
-    lint_directory_impl(dir, None)
+    lint_directory_impl(dir, None, crate::walk::WalkOptions::default())
+}
+
+/// [`lint_yaml_directory_with_config`] with the given walk options, such as
+/// [`WalkOptions::follow_external_links`](crate::walk::WalkOptions::follow_external_links).
+pub fn lint_yaml_directory_with_options(
+    dir: &Path,
+    config: &LintConfig,
+    walk_options: crate::walk::WalkOptions<'_>,
+) -> crate::error::Result<Vec<FileLintResult>> {
+    lint_directory_impl(dir, Some(config), walk_options)
 }
 
 // =============================================================================
@@ -1067,6 +1270,11 @@ pub struct LintConfig {
     /// presence checks off; an `ads:` block in the config enables them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ads: Option<AdsConfig>,
+    /// Processing pipelines the `unresolved_placeholder` check applies: builtin
+    /// names, or paths (resolved against the config file's directory when it
+    /// was loaded from one). Empty turns the check off.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<String>,
 }
 
 /// ADS (Alerting and Detection Strategy) enforcement configuration.
@@ -1128,6 +1336,8 @@ struct RawLintConfig {
     tag_namespaces: Vec<String>,
     #[serde(default)]
     ads: Option<RawAdsConfig>,
+    #[serde(default)]
+    pipelines: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1218,6 +1428,20 @@ fn dedup_preserving_order(items: &mut Vec<String>) {
     items.retain(|item| seen.insert(item.clone()));
 }
 
+/// The filesystem holding `dir`, where the platform reports one.
+fn device_of(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).ok().map(|metadata| metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 impl LintConfig {
     pub fn load(path: &Path) -> crate::error::Result<Self> {
         let content = std::fs::read_to_string(path)?;
@@ -1246,21 +1470,55 @@ impl LintConfig {
 
         let ads = raw.ads.map(ads_config_from_raw).transpose()?;
 
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        let mut pipelines: Vec<String> = raw
+            .pipelines
+            .into_iter()
+            .map(|entry| {
+                let candidate = base.join(&entry);
+                if Path::new(&entry).is_relative() && candidate.exists() {
+                    candidate.to_string_lossy().into_owned()
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        dedup_preserving_order(&mut pipelines);
+
         Ok(LintConfig {
             disabled_rules,
             severity_overrides,
             exclude_patterns,
             tag_namespaces,
             ads,
+            pipelines,
         })
     }
 
+    /// Find the nearest `.rsigma-lint.yml` (or `.rsigma-lint.yaml`) in
+    /// `start_path` (a file's directory, or a directory) or an ancestor.
+    ///
+    /// A relative `start_path` is searched no higher than the working
+    /// directory. The walk also ends after the user's home directory, and on
+    /// Unix before it would cross into another filesystem, so a file in a
+    /// shared directory above the home directory or a mount is not picked
+    /// up. Callers that read files other accounts can write should check the
+    /// owner of what this returns.
     pub fn find_in_ancestors(start_path: &Path) -> Option<std::path::PathBuf> {
         let dir = if start_path.is_file() {
             start_path.parent()?
         } else {
             start_path
         };
+        let on_disk = |dir: &Path| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".").to_path_buf()
+            } else {
+                dir.to_path_buf()
+            }
+        };
+        let home = std::env::home_dir().and_then(|home| std::fs::canonicalize(home).ok());
+        let device = device_of(&on_disk(dir));
 
         let mut current = dir;
         loop {
@@ -1272,7 +1530,13 @@ impl LintConfig {
             if candidate_yaml.is_file() {
                 return Some(candidate_yaml);
             }
+            if home.is_some() && std::fs::canonicalize(on_disk(current)).ok() == home {
+                return None;
+            }
             current = current.parent()?;
+            if device_of(&on_disk(current)) != device {
+                return None;
+            }
         }
     }
 
@@ -1293,6 +1557,8 @@ impl LintConfig {
         if other.ads.is_some() {
             self.ads = other.ads.clone();
         }
+        self.pipelines.extend(other.pipelines.iter().cloned());
+        dedup_preserving_order(&mut self.pipelines);
     }
 
     pub fn is_disabled(&self, rule: &LintRule) -> bool {
@@ -1441,6 +1707,27 @@ pub fn apply_suppressions(
         .collect()
 }
 
+/// Give warnings produced outside this crate (such as the pipeline-aware
+/// placeholder check in `rsigma-eval`) their source spans in `text`, then
+/// apply `config` and the inline suppression comments in `text`, as the
+/// built-in checks get.
+pub fn finalize_external_warnings(
+    text: &str,
+    warnings: Vec<LintWarning>,
+    config: &LintConfig,
+) -> Vec<LintWarning> {
+    let warnings = warnings
+        .into_iter()
+        .map(|mut w| {
+            if w.span.is_none() {
+                w.span = resolve_path_to_span(text, &w.path);
+            }
+            w
+        })
+        .collect();
+    apply_suppressions(warnings, config, &parse_inline_suppressions(text))
+}
+
 pub fn lint_yaml_str_with_config(text: &str, config: &LintConfig) -> Vec<LintWarning> {
     let warnings = lint_yaml_str_ext(text, &config.tag_namespaces, config.ads.as_ref());
     let inline = parse_inline_suppressions(text);
@@ -1463,7 +1750,7 @@ pub fn lint_yaml_directory_with_config(
     dir: &Path,
     config: &LintConfig,
 ) -> crate::error::Result<Vec<FileLintResult>> {
-    lint_directory_impl(dir, Some(config))
+    lint_directory_impl(dir, Some(config), crate::walk::WalkOptions::default())
 }
 
 // =============================================================================
@@ -1473,6 +1760,21 @@ pub fn lint_yaml_directory_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lint_config_discovery_finds_a_config_shared_above_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let rules = checkout.join("rules");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(&rules).unwrap();
+        let shared = dir.path().join(".rsigma-lint.yml");
+        std::fs::write(&shared, "disabled_rules: []\n").unwrap();
+        assert_eq!(LintConfig::find_in_ancestors(&rules), Some(shared));
+        let own = checkout.join(".rsigma-lint.yaml");
+        std::fs::write(&own, "disabled_rules: []\n").unwrap();
+        assert_eq!(LintConfig::find_in_ancestors(&rules), Some(own));
+    }
 
     fn yaml_value(yaml: &str) -> Value {
         yaml_serde::from_str(yaml).unwrap()
@@ -1945,6 +2247,7 @@ detection:
             exclude_patterns: vec!["test/**".to_string()],
             tag_namespaces: vec!["myns".to_string()],
             ads: None,
+            pipelines: vec!["p.yml".to_string()],
         };
 
         base.merge(&other);
@@ -2351,6 +2654,149 @@ correlation:
         let all: Vec<_> = results.iter().flat_map(|r| &r.warnings).collect();
         assert!(all.iter().any(|w| w.rule == LintRule::SigmaVersionMismatch));
         assert!(!all.iter().any(|w| w.rule == LintRule::UnknownRuleReference));
+    }
+
+    /// A detection `det`, a child correlation grouping by `child_group_by`, and
+    /// a parent correlation with the given body.
+    fn chained_yaml(child_group_by: &str, parent: &str) -> String {
+        format!(
+            r#"
+title: Transfer
+id: det
+logsource:
+    category: test
+detection:
+    selection:
+        action: transfer
+    condition: selection
+---
+title: Child
+id: child
+correlation:
+    type: event_count
+    rules: [det]
+    group-by: {child_group_by}
+    timespan: 5m
+    condition:
+        gte: 1
+---
+title: Parent
+{parent}
+"#
+        )
+    }
+
+    fn chained_findings(text: &str) -> Vec<LintWarning> {
+        lint_yaml_str(text)
+            .into_iter()
+            .filter(|w| w.rule == LintRule::ChainedCorrelationFieldMissing)
+            .collect()
+    }
+
+    #[test]
+    fn chained_value_parent_needs_its_condition_field_on_the_child() {
+        let text = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_count
+    rules: [child]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3",
+        );
+        let findings = chained_findings(&text);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Error);
+        assert_eq!(findings[0].path, "/correlation/condition/field");
+        assert!(findings[0].message.contains("'SourceIp'"), "{findings:?}");
+        assert!(findings[0].span.is_some());
+
+        let fixed = text.replace(
+            "group-by: [User]\n    timespan: 5m\n    condition:\n        gte: 1",
+            "group-by: [User, SourceIp]\n    timespan: 5m\n    condition:\n        gte: 1",
+        );
+        assert!(chained_findings(&fixed).is_empty());
+    }
+
+    #[test]
+    fn chained_parent_group_by_resolves_aliases_for_the_child() {
+        let missing = chained_yaml(
+            "[User]",
+            "correlation:
+    type: event_count
+    rules: [child]
+    group-by: [Host]
+    timespan: 5m
+    condition:
+        gte: 2",
+        );
+        let findings = chained_findings(&missing);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].path, "/correlation/group-by");
+
+        let aliased = chained_yaml(
+            "[User]",
+            "correlation:
+    type: event_count
+    rules: [child]
+    aliases:
+        account:
+            child: User
+    group-by: [account]
+    timespan: 5m
+    condition:
+        gte: 2",
+        );
+        assert!(chained_findings(&aliased).is_empty());
+    }
+
+    #[test]
+    fn non_value_parent_ignores_condition_fields_and_detection_refs() {
+        let over_detection = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_count
+    rules: [det]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: SourceIp
+        gte: 3",
+        );
+        assert!(chained_findings(&over_detection).is_empty());
+    }
+
+    #[test]
+    fn chained_fields_resolve_across_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = chained_yaml(
+            "[User]",
+            "correlation:
+    type: value_sum
+    rules: [child]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        field: Bytes
+        gte: 1000",
+        );
+        let (child, parent) = text.split_once("---\ntitle: Parent").unwrap();
+        std::fs::write(tmp.path().join("child.yml"), child).unwrap();
+        std::fs::write(
+            tmp.path().join("parent.yml"),
+            format!("title: Parent{parent}"),
+        )
+        .unwrap();
+        let results = lint_yaml_directory(tmp.path()).unwrap();
+        let findings: Vec<_> = results
+            .iter()
+            .flat_map(|r| &r.warnings)
+            .filter(|w| w.rule == LintRule::ChainedCorrelationFieldMissing)
+            .collect();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("'Bytes'"));
     }
 
     #[test]

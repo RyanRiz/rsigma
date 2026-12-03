@@ -22,11 +22,13 @@ const IMAGE: &str = "rsigma-engine-pysigma:2.1.0";
 fn test_backend_matches_pysigma() {
     engines::require_docker();
     let image = engines::docker_build("pysigma", IMAGE);
-    let cases = engines::load_cases();
+    let cases = engines::representable(engines::load_cases(), "test-pysigma");
 
     let request: Vec<Value> = cases
         .iter()
-        .map(|c| json!({"name": c.name, "rule": c.rule_yaml, "pipeline": c.pipeline_yaml}))
+        .map(
+            |c| json!({"name": c.name, "rule": c.rule_yaml, "pipeline": c.reference_pipeline_yaml}),
+        )
         .collect();
     let mut child = Command::new("docker")
         .args(["run", "--rm", "-i", &image])

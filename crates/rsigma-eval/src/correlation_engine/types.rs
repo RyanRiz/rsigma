@@ -82,6 +82,13 @@ impl std::fmt::Display for CorrelationEventMode {
     }
 }
 
+/// Default for [`CorrelationConfig::max_future_skew`]: five minutes.
+pub const DEFAULT_MAX_FUTURE_SKEW_SECS: u64 = 300;
+
+/// Per-group entry cap applied when neither the correlation nor
+/// [`CorrelationConfig::max_group_entries`] sets one.
+pub const DEFAULT_MAX_GROUP_ENTRIES: usize = 10_000;
+
 /// Behavior when no timestamp field is found or parseable in an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TimestampFallback {
@@ -115,24 +122,33 @@ pub struct CorrelationConfig {
     /// Maximum number of state entries (across all correlations and groups)
     /// before aggressive eviction is triggered. Prevents unbounded memory growth.
     ///
+    /// Absence groups with a pending obligation or an armed deadman are never
+    /// evicted and do not count here: [`Self::max_absence_entries`] bounds
+    /// them.
+    ///
     /// Default: 100_000.
     pub max_state_entries: usize,
 
     /// Maximum number of retained entries within a single group's window
-    /// state (timestamps for `event_count`, `(timestamp, value)` pairs for
-    /// `value_count` and the numeric aggregations, per-rule hits for
-    /// temporal types). Bounds the within-window growth that
-    /// `max_state_entries` does not: a group's deque otherwise grows with
-    /// `timespan` x event rate.
+    /// state (timestamps for `event_count`, distinct values for
+    /// `value_count`, `(timestamp, value)` pairs for the numeric
+    /// aggregations, per-rule hit seconds for temporal types). Bounds the
+    /// within-window growth that `max_state_entries` does not: a group's
+    /// state otherwise grows with `timespan` x event rate.
     ///
     /// When the cap is exceeded the oldest entries are dropped, which can
     /// only under-count (aggregates saturate; correlations that would have
-    /// fired on evicted entries may not). Session windows always keep their
-    /// oldest entry as the span anchor so truncation cannot silently extend
-    /// the `timespan` cap.
+    /// fired on evicted entries may not). The engine counts those drops,
+    /// drained by [`crate::CorrelationEngine::take_window_truncations`].
+    /// Session windows always keep their oldest entry as the span anchor so
+    /// truncation cannot silently extend the `timespan` cap.
     ///
-    /// `None` (default) means unbounded, preserving existing behavior.
-    /// Can be overridden per-correlation via `rsigma.max_group_entries`.
+    /// `None` (default) applies [`DEFAULT_MAX_GROUP_ENTRIES`] (10,000). For
+    /// `event_count` and `value_count` that default rises to one more than
+    /// the largest threshold in the condition, so the count can always reach
+    /// every value the condition compares against. An explicit cap is used
+    /// as given. Can be overridden per-correlation via
+    /// `rsigma.max_group_entries`.
     pub max_group_entries: Option<usize>,
 
     /// Default suppression window in seconds.
@@ -179,12 +195,49 @@ pub struct CorrelationConfig {
     /// bound in force.
     pub max_state_entries_per_tenant: Option<usize>,
 
+    /// Maximum number of absence groups with a pending obligation or an armed
+    /// deadman across all tenants. At the cap, a group that would fire sooner
+    /// replaces the pending group that fires last; otherwise the hit is
+    /// refused and counted. These groups do not count toward
+    /// [`Self::max_state_entries`], which this must not exceed (see
+    /// [`Self::validate`]).
+    ///
+    /// Default: 100_000.
+    pub max_absence_entries: usize,
+
     /// Skip correlation for events that carry no tenant, counting them in
     /// [`crate::CorrelationEngine::untenanted_skipped`].
     ///
     /// Set when tenancy is enabled so a bug that lets an untenanted event
     /// through cannot form a shared `None` bucket. Default: `false`.
     pub require_tenant: bool,
+
+    /// How far, in seconds, an event timestamp may be ahead of the wall
+    /// clock.
+    ///
+    /// An event further ahead is skipped for correlation (detections still
+    /// fire) and counted in [`crate::CorrelationEngine::future_skipped`]. A
+    /// smaller lead is clock skew, so the timestamp is clamped to the wall
+    /// clock. Either way no window, session, or suppression is anchored in
+    /// the future. Default: 300.
+    pub max_future_skew: u64,
+}
+
+impl CorrelationConfig {
+    /// Check the settings that only make sense together.
+    ///
+    /// Pending absence groups are bounded by `max_absence_entries` beside the
+    /// `max_state_entries` other windows, so a larger absence cap would let
+    /// them outgrow every other kind of state.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        if self.max_absence_entries > self.max_state_entries {
+            return Err(crate::error::EvalError::CorrelationError(format!(
+                "max_absence_entries ({}) must not be larger than max_state_entries ({})",
+                self.max_absence_entries, self.max_state_entries
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Key identifying one correlation window: tenant, correlation index, and the
@@ -204,6 +257,7 @@ impl Default for CorrelationConfig {
             timestamp_fields: vec![
                 "@timestamp".to_string(),
                 "timestamp".to_string(),
+                "syslog.timestamp".to_string(),
                 "EventTime".to_string(),
                 "TimeCreated".to_string(),
                 "eventTime".to_string(),
@@ -217,7 +271,9 @@ impl Default for CorrelationConfig {
             correlation_event_mode: CorrelationEventMode::default(),
             max_correlation_events: 10,
             max_state_entries_per_tenant: None,
+            max_absence_entries: 100_000,
             require_tenant: false,
+            max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
         }
     }
 }
@@ -242,8 +298,10 @@ pub type ProcessResult = Vec<EvaluationResult>;
 /// Inner maps use `Vec<(GroupKey, T)>` instead of `HashMap<GroupKey, T>` because
 /// `GroupKey` cannot be used as a JSON object key.
 ///
-/// Version 2 nests state under [`Self::tenants`]; the top-level maps hold the
-/// version 1 layout and are read as tenant `None` but never written.
+/// Version 3 adds absence state and per-tenant clocks; version 2 nests state
+/// under [`Self::tenants`]; version 1 snapshots keep their top-level layout and
+/// are read as tenant `None`. The engine writes version 2 unless absence state
+/// or a clock is present.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CorrelationSnapshot {
     /// Schema version — used to detect incompatible snapshots on load.
@@ -271,7 +329,7 @@ pub struct CorrelationSnapshot {
     pub rulesets: BTreeMap<String, CorrelationSnapshot>,
 }
 
-/// State belonging to one tenant in a version 2 snapshot.
+/// State belonging to one tenant in a version 2 or 3 snapshot.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct TenantStateSnapshot {
     /// Tenant that owns this state. `None` for the untenanted bucket.
@@ -284,6 +342,9 @@ pub struct TenantStateSnapshot {
     pub event_buffers: HashMap<String, Vec<(GroupKey, EventBuffer)>>,
     /// Per-correlation, per-group event reference buffers.
     pub event_ref_buffers: HashMap<String, Vec<(GroupKey, EventRefBuffer)>>,
+    /// The tenant's event-time clock, when absence correlations are loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<i64>,
 }
 
 impl TenantStateSnapshot {
@@ -295,6 +356,7 @@ impl TenantStateSnapshot {
             last_alert: HashMap::new(),
             event_buffers: HashMap::new(),
             event_ref_buffers: HashMap::new(),
+            clock: None,
         }
     }
 
@@ -302,6 +364,28 @@ impl TenantStateSnapshot {
     pub fn window_entries(&self) -> usize {
         self.windows.values().map(Vec::len).sum::<usize>()
     }
+}
+
+/// Counters for absence correlation outcomes, drained by
+/// [`crate::CorrelationEngine::take_absence_counters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AbsenceCounters {
+    /// Obligations and deadmen that fired without cancellation.
+    pub fired: u64,
+    /// Obligations cancelled by a negated hit.
+    pub cancelled: u64,
+    /// Hits refused because the global absence cap was reached.
+    pub refused_global_cap: u64,
+    /// Hits refused because their tenant was at its state quota.
+    pub refused_tenant_quota: u64,
+    /// Obligations refused because the group's pending cap was reached.
+    pub refused_group_cap: u64,
+    /// Pending groups dropped to make room under the global absence cap for
+    /// a group that fires sooner.
+    pub evicted_global_cap: u64,
+    /// Negated hits that arrived after their obligation fired, and late
+    /// deadman heartbeats.
+    pub late_negatives: u64,
 }
 
 /// Outcome of importing a snapshot.
@@ -315,6 +399,10 @@ pub struct ImportStats {
     /// Window-state entries discarded because they carried a tenant while
     /// tenancy is disabled.
     pub discarded_tenanted: usize,
+    /// Window-state entries discarded because every retained timestamp was
+    /// more than [`CorrelationConfig::max_future_skew`] ahead of the wall
+    /// clock.
+    pub discarded_future: usize,
 }
 
 impl std::ops::AddAssign for ImportStats {
@@ -322,6 +410,7 @@ impl std::ops::AddAssign for ImportStats {
         self.restored += other.restored;
         self.discarded_untenanted += other.discarded_untenanted;
         self.discarded_tenanted += other.discarded_tenanted;
+        self.discarded_future += other.discarded_future;
     }
 }
 

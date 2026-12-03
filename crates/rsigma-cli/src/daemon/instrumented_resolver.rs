@@ -30,6 +30,12 @@ impl InstrumentedResolver {
         self.inner.set_watchlists(registry);
     }
 
+    /// Connect `type: nats` sources with the daemon's NATS settings.
+    #[cfg(feature = "daemon-nats")]
+    pub fn set_nats_config(&mut self, config: rsigma_runtime::NatsConnectConfig) {
+        self.inner.set_nats_config(config);
+    }
+
     /// Read TAXII credentials for `sources` before the first poll.
     pub fn prepare_taxii(
         &mut self,
@@ -38,9 +44,10 @@ impl InstrumentedResolver {
         self.inner.prepare_taxii(sources)
     }
 
-    /// Access the underlying cache for invalidation operations.
-    pub fn cache(&self) -> &rsigma_runtime::sources::cache::SourceCache {
-        self.inner.cache()
+    /// Drop the cached value of `source_id` (see
+    /// [`rsigma_runtime::DefaultSourceResolver::invalidate`]).
+    pub fn invalidate(&self, source_id: &str) {
+        self.inner.invalidate(source_id);
     }
 
     /// Borrow the shared `Arc<SourceCache>` so other consumers (the
@@ -59,6 +66,11 @@ impl SourceResolver for InstrumentedResolver {
 
     fn store_cached(&self, source_id: &str, value: serde_json::Value) {
         self.inner.store_cached(source_id, value);
+    }
+
+    #[cfg(feature = "daemon-nats")]
+    fn nats_connect_config(&self) -> rsigma_runtime::NatsConnectConfig {
+        self.inner.nats_connect_config()
     }
 
     async fn resolve(&self, source: &DynamicSource) -> Result<ResolvedValue, SourceError> {
@@ -113,6 +125,7 @@ impl SourceResolver for InstrumentedResolver {
                         rsigma_runtime::SourceErrorKind::Extract(_) => "Extract",
                         rsigma_runtime::SourceErrorKind::Timeout => "Timeout",
                         rsigma_runtime::SourceErrorKind::ResourceLimit(_) => "ResourceLimit",
+                        rsigma_runtime::SourceErrorKind::Panic(_) => "Panic",
                     };
                     self.metrics
                         .source_resolve_errors

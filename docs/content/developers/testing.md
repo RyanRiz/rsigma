@@ -4,7 +4,7 @@ description: "How RSigma is tested: unit, integration, golden, corpus, and docs 
 
 # Testing
 
-The workspace runs several test tiers. Most are gated in CI on every PR; coverage is advisory, and representative performance is path-selective on PRs with a fuller weekly matrix.
+The workspace runs several test tiers. Most are gated in CI on every PR; coverage is advisory, and representative performance runs on PRs only when they carry the `performance` label, with a fuller weekly matrix.
 
 The `CI` and `Docs audit` workflows run on every pull request, whatever its base branch or changed paths, and on `merge_group` events, so they can serve as required checks for a merge queue. A workflow skipped by a path filter would leave its required checks pending and keep the PR out of the queue, so `CI` skips work inside the run instead. Its `Changes` job runs `scripts/ci-changes.sh`, and when a PR changes only documentation (`docs/`, `assets/`, `LICENSE`, `.gitignore`, and Markdown files outside a `tests/` directory), the build and test jobs are skipped. Merge queue entries always run every job. The `CI result` job reports one pass or fail for the whole run; require it rather than individual jobs, because a skipped matrix job reports one check instead of one per OS. Coverage is advisory and does not affect `CI result`. The `Security Audit` and `Workflow security (zizmor)` workflows keep their path filters but also run on PRs against any base branch, so a PR stacked on another PR's branch gets them too.
 
@@ -12,14 +12,30 @@ The `CI` and `Docs audit` workflows run on every pull request, whatever its base
 
 | Tier | Where it lives | How to run | Gated by |
 |------|----------------|------------|----------|
-| Unit | `src/` modules with `#[cfg(test)] mod tests` | `cargo test --workspace --all-features --locked` | `test` job on Linux, macOS, Windows. |
+| Unit | `src/` modules with `#[cfg(test)] mod tests` | `cargo test --workspace --all-features --locked`, or `cargo nextest run --workspace --all-features --locked` as CI does (see [Test runner](#test-runner)) | `test` job on Linux, macOS, Windows. |
 | Integration (in-process) | `crates/{rsigma-parser,rsigma-eval,rsigma-convert,rsigma-runtime}/tests/*.rs` | Same. | Same. |
 | End-to-end (binary + containers) | `crates/rsigma-cli/tests/cli_*.rs`, `crates/rsigma-runtime/tests/nats_e2e.rs`, `crates/rsigma-convert/tests/postgres_integration.rs` | Same; testcontainers-based tests skip when Docker is unavailable. | Same. |
-| Snapshot/golden | insta snapshots mainly under `crates/rsigma-parser/tests/snapshots/`; convert/runtime/cli goldens under each crate's `tests/golden/` (or fixtures); dynamic-pipeline goldens in `tests/fixtures/dynamic-pipelines/golden/` | `cargo test` plus the SigmaHQ-corpus job for the dynamic-pipelines goldens. | `test` and `sigma-corpus` jobs. |
-| SigmaHQ corpus | `.github/workflows/ci.yml` -> `sigma-corpus` | `cargo build --release --all-features --locked -p rsigma` then `target/release/rsigma rule validate …` against the pinned corpus SHA | `sigma-corpus` job, on every PR. |
+| Snapshot/golden | insta snapshots mainly under `crates/rsigma-parser/tests/snapshots/`; convert/runtime/cli goldens under each crate's `tests/golden/` (or fixtures); dynamic-pipeline goldens in `tests/fixtures/dynamic-pipelines/golden/` | `cargo test` plus the `cli-smoke` job for the dynamic-pipelines goldens. | `test` and `cli-smoke` jobs. |
+| SigmaHQ corpus and CLI smoke | `.github/workflows/ci.yml` -> `cli-smoke`; `scripts/mcp-smoke.py`, `scripts/output-format-smoke.sh` | `cargo build --all-features --locked -p rsigma`, then the two smoke scripts and `target/debug/rsigma rule validate …` against the pinned corpus SHA | `cli-smoke` job, on every PR. |
 | Docs audit | `scripts/docs-audit/` | `python3 scripts/docs-audit/check_sources.py`; `cargo build --locked -p rsigma --all-features` then `python3 scripts/docs-audit/check_binary.py --bin target/debug/rsigma` | `Docs catalogues` and `Docs contracts` jobs in `docs-audit.yml`, on every PR. |
-| Coverage | `cargo-llvm-cov` (Linux) | CI: `cargo llvm-cov --workspace --all-features --locked --no-report` then `cargo llvm-cov report --lcov …`. Locally a one-shot form is fine; prefer `--locked`. | `coverage` job (advisory, not gating). |
-| Representative performance | `.github/workflows/performance.yml`, `scripts/perf/` | `scripts/perf/fetch-fixtures.sh` then the offline and daemon harnesses | Coarse same-runner base/PR gate for evaluator hot-path, daemon intake, dependency, toolchain, and performance-harness changes; weekly full matrix plus native glibc/static musl scaling on dedicated eight-core amd64/arm64 runners. |
+| Coverage | `cargo-llvm-cov` (Linux) | CI: `cargo llvm-cov nextest --workspace --all-features --locked --no-report --profile ci`, the rstix interop suites through `cargo llvm-cov --no-report`, then `cargo llvm-cov report --lcov …`. Locally a one-shot form is fine; prefer `--locked`. | `coverage` job (advisory, not gating). |
+| Representative performance | `.github/workflows/performance.yml`, `scripts/perf/` | `scripts/perf/fetch-fixtures.sh` then the offline and daemon harnesses | Coarse same-runner base/PR gate on PRs labeled `performance`; weekly full matrix plus native glibc/static musl scaling on dedicated eight-core amd64/arm64 runners. |
+
+## Test runner
+
+CI runs the suite with [cargo-nextest](https://nexte.st/), configured in `.config/nextest.toml`. `cargo test` runs one test binary at a time, and the workspace has close to two hundred of them; nextest runs tests from every binary in parallel, each in its own process. Plain `cargo test` still works locally and runs the same tests.
+
+The `test` job runs three commands:
+
+```bash
+cargo nextest run --workspace --all-features --locked --profile ci
+cargo test --workspace --all-features --locked --doc
+cargo test --workspace --all-features --locked --test interop --test taxii_interop
+```
+
+nextest does not run doc tests, so they get their own `cargo test --doc`. The rstix `interop` and `taxii_interop` suites use their own `main` (`harness = false`): they run every case in one process and write the certification report at the end, which nextest's process-per-test model cannot drive. The nextest config's `default-filter` leaves them out, and `cargo test` runs them. That command keeps `--workspace` so features resolve as they do for the nextest build; `-p rstix` would recompile the shared dependencies with rstix's own feature set. The `rstix-interop` and `rstix-taxii-interop` jobs also run them with their certification feature sets and gate the reports.
+
+nextest flags a test that runs past 60 seconds and kills it after five minutes, so a hung daemon or container fails the job instead of holding the runner. The `ci` profile adds `fail-fast = false`, so every failure is reported.
 
 ## Unit tests
 
@@ -61,7 +77,7 @@ E2E tests cross the binary boundary or stand up real external services through c
 
 ### CLI E2E (`crates/rsigma-cli/tests/cli_*.rs`)
 
-There are 51 `cli_*.rs` files under [`crates/rsigma-cli/tests/`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-cli/tests). They invoke the freshly built `rsigma` binary via [`assert_cmd`](https://docs.rs/assert_cmd) and exercise stdin, stdout, stderr, exit codes, and (for the daemon tests) the HTTP, NATS, and OTLP wire surface.
+The `cli_*.rs` files under [`crates/rsigma-cli/tests/`](https://github.com/timescale/rsigma/tree/main/crates/rsigma-cli/tests) are modules of one test target, `cli`, rooted at `tests/cli.rs`. The crate sets `autotests = false`, so the suite compiles and links once instead of once per file; a new file needs a `mod` line in `tests/cli.rs` and reaches the shared harness through `crate::common`. The tests invoke the freshly built `rsigma` binary via [`assert_cmd`](https://docs.rs/assert_cmd) and exercise stdin, stdout, stderr, exit codes, and (for the daemon tests) the HTTP, NATS, and OTLP wire surface.
 
 Categories for orientation (not a contract on per-file counts):
 
@@ -70,7 +86,7 @@ Categories for orientation (not a contract on per-file counts):
 - **Detection quality/authoring**: scorecard, backtest, coverage, tune, hygiene, visibility, doc, draft, discover, classify, explain, disposition recipes.
 - **Pipeline/sources**: pipeline diff, migrate-sources, sources deprecation, dump correlation state, logsource/schema routing.
 
-List discovered tests with `cargo test -p rsigma --tests -- --list`. Prefer that over memorizing counts.
+List discovered tests with `cargo test -p rsigma --tests -- --list`. Prefer that over memorizing counts. To run one file's tests, filter on its module: `cargo test -p rsigma --test cli cli_daemon_nats::`.
 
 The shared harness in `crates/rsigma-cli/tests/common/mod.rs` is the canonical reference for spawning a long-running daemon under test: it drains stdout in a background thread to prevent pipe stalls, forwards stderr lines via `mpsc`, probes the actual TCP socket with `TcpStream::connect_timeout` before returning a handle, and wraps the `Child` in a `ChildGuard` RAII type that kills it on drop. Readiness and state changes use `poll_until` to check the observable condition (HTTP status, metric counter) every 50 ms for up to 5 seconds. Do not replace these checks with `std::thread::sleep`, which is unreliable on loaded CI hosts. Use the shared harness for every new daemon-level test.
 
@@ -118,15 +134,15 @@ tests/fixtures/dynamic-pipelines/
 └── golden/                     # expected `rsigma pipeline resolve --pretty` output
 ```
 
-The CI loop in the `sigma-corpus` job iterates `pipelines/*.yml`, runs `rsigma pipeline resolve --pipeline … --source-file … --pretty`, and diffs against `golden/${name}.json`. To run the same check locally:
+The CI loop in the `cli-smoke` job iterates `pipelines/*.yml`, runs `rsigma pipeline resolve --pipeline … --source-file … --pretty`, and diffs against `golden/${name}.json`. To run the same check locally:
 
 ```bash
-cargo build --release --all-features --locked -p rsigma
+cargo build --all-features --locked -p rsigma
 for pipeline in tests/fixtures/dynamic-pipelines/pipelines/*.yml; do
   name=$(basename "$pipeline" .yml)
   golden="tests/fixtures/dynamic-pipelines/golden/${name}.json"
   source_file="tests/fixtures/dynamic-pipelines/source-files/${name}.yml"
-  diff -u "$golden" <(./target/release/rsigma pipeline resolve --pipeline "$pipeline" --source-file "$source_file" --pretty) \
+  diff -u "$golden" <(./target/debug/rsigma pipeline resolve --pipeline "$pipeline" --source-file "$source_file" --pretty) \
     || echo "FAIL: $name"
 done
 ```
@@ -134,7 +150,7 @@ done
 To regenerate a golden after an intentional behavior change:
 
 ```bash
-./target/release/rsigma pipeline resolve \
+./target/debug/rsigma pipeline resolve \
     --pipeline tests/fixtures/dynamic-pipelines/pipelines/<name>.yml \
     --source-file tests/fixtures/dynamic-pipelines/source-files/<name>.yml \
     --pretty \
@@ -145,16 +161,22 @@ Then `git diff` the resulting golden file; if the diff matches your intent, comm
 
 ## SigmaHQ corpus regression
 
-CI clones [`SigmaHQ/sigma`](https://github.com/SigmaHQ/sigma) at the pinned SHA `994da16651194500b607a3007186c29779e1f961` (`SIGMA_CORPUS_SHA` in `.github/workflows/ci.yml`) and runs three checks (job `sigma-corpus`):
+CI clones [`SigmaHQ/sigma`](https://github.com/SigmaHQ/sigma) at the pinned SHA `994da16651194500b607a3007186c29779e1f961` (`SIGMA_CORPUS_SHA` in `.github/workflows/ci.yml`) and runs four checks (job `cli-smoke`):
 
 ```bash
 # 1. Every rule must parse and compile.
-./target/release/rsigma rule validate /tmp/sigma/rules/ --verbose
+./target/debug/rsigma rule validate /tmp/sigma/rules/ --verbose
 
-# 2. The dynamic-pipelines fixtures must still resolve cleanly against
+# 2. `rule fmt` must format a copy of the corpus without skipping any file,
+#    reach a fixed point, and leave every rule valid.
+./target/debug/rsigma rule fmt --write --quiet /tmp/sigma-fmt
+./target/debug/rsigma rule fmt --check /tmp/sigma-fmt
+./target/debug/rsigma rule validate /tmp/sigma-fmt --verbose
+
+# 3. The dynamic-pipelines fixtures must still resolve cleanly against
 #    the live corpus, validating that the field-mapping and include
 #    expansion stay compatible with rules in the wild.
-./target/release/rsigma rule validate /tmp/sigma/rules/ \
+./target/debug/rsigma rule validate /tmp/sigma/rules/ \
     --pipeline tests/fixtures/dynamic-pipelines/pipelines/field_mapping.yml \
     --pipeline tests/fixtures/dynamic-pipelines/pipelines/allowlist.yml \
     --pipeline tests/fixtures/dynamic-pipelines/pipelines/multi_format.yml \
@@ -163,20 +185,22 @@ CI clones [`SigmaHQ/sigma`](https://github.com/SigmaHQ/sigma) at the pinned SHA 
     --source tests/fixtures/dynamic-pipelines/source-files/ \
     --resolve-sources --verbose
 
-# 3. The dynamic-pipelines goldens must match (the diff loop shown above).
+# 4. The dynamic-pipelines goldens must match (the diff loop shown above).
 ```
+
+The same job first drives the binary through `scripts/mcp-smoke.py` (MCP over stdio and HTTP) and `scripts/output-format-smoke.sh` (`--output-format` across CLI commands). It uses a debug build: the corpus checks finish in well under a minute, and a release build with the workspace's thin LTO and single codegen unit took about six minutes to compile.
 
 A regression in any of those steps fails the PR. Locally:
 
 ```bash
-cargo build --release --all-features --locked -p rsigma
+cargo build --all-features --locked -p rsigma
 mkdir -p /tmp/sigma && cd /tmp/sigma
 git init -q
 git remote add origin https://github.com/SigmaHQ/sigma.git
 git fetch --depth 1 origin 994da16651194500b607a3007186c29779e1f961
 git checkout -q FETCH_HEAD
 cd - >/dev/null
-./target/release/rsigma rule validate /tmp/sigma/rules/ --verbose
+./target/debug/rsigma rule validate /tmp/sigma/rules/ --verbose
 ```
 
 The Performance workflow also uses this pinned corpus for representative throughput and candidate-rate checks. Keep both corpus consumers pinned to the same SHA.
@@ -192,7 +216,7 @@ When a check fails, fix the docs, or fix the code if the docs describe the inten
 
 ## Coverage
 
-The `coverage` job runs `cargo llvm-cov --workspace --all-features --locked --no-report`, then `cargo llvm-cov report --lcov --output-path lcov.info`, on Linux and uploads `lcov.info`. It is advisory, not gating; there are no per-crate thresholds enforced today. Drops of more than a couple of percentage points warrant a comment on the PR.
+The `coverage` job runs `cargo llvm-cov nextest --workspace --all-features --locked --no-report --profile ci` and `cargo llvm-cov --no-report --workspace --all-features --locked --test interop --test taxii_interop`, then `cargo llvm-cov report --lcov --output-path lcov.info`, on Linux and uploads `lcov.info`. It is advisory, not gating; there are no per-crate thresholds enforced today. Drops of more than a couple of percentage points warrant a comment on the PR.
 
 Locally a simpler one-shot form is fine:
 
@@ -210,7 +234,12 @@ Criterion benchmarks live under `crates/<crate>/benches/`. Run them manually:
 cargo bench -p rsigma-eval -- eval
 cargo bench -p rsigma-parser -- parse
 cargo bench -p rsigma-runtime -- runtime_throughput
+cargo bench -p rsigma --bench output_escape
 ```
+
+`output_escape` includes the CLI's std-only output escapers and audit write limiter by source path, because the `rsigma` crate has no library target. {{ added "unreleased" }}
+
+STIX parsing has two suites: `cargo bench -p rstix --bench email_decoding` times RFC 2047 decoding of real-world headers and of 64 KiB and 1 MiB headers that open encoded-words without closing them, and the parse of feed bundles mixing indicators and `email-message` objects, and `cargo bench -p rsigma-runtime --features stix-source --bench stix_source` times building a `format: stix` source value from feeds of 10,000 and 100,000 indicators. {{ added "unreleased" }}
 
 One bench target is not a Criterion suite: `correlation_memory` installs a counting global allocator and reports peak/settled heap for correlation window-state stress scenarios (high-cardinality group keys, long-lived chatty sessions), which Criterion cannot measure. It prints an aligned table and finishes in about half a minute:
 
@@ -224,7 +253,7 @@ The Criterion suites use synthetic, mostly exact-match-indexable rules, so they 
 
 `scripts/perf/stdin-daemon.sh` measures the daemon's stdin batch mode without fixtures. It generates a deterministic event file and two single-rule lanes under `target/perf-stdin/` (`all-match`, where every event produces one output line, and `no-match`), runs `engine daemon` to end of input `RUNS` times per lane, and prints wall, user, and system time, peak memory, and events per second from `/usr/bin/time`, plus the median per lane. `EVENTS` sets the lane size, `SINK=file` writes through a file sink instead of stdout, `DAEMON_FLAGS` passes extra daemon flags, and `RSIGMA` selects the binary.
 
-The Performance workflow builds the PR and its base revision on the same GitHub-hosted runner, runs the load-corrected median-of-three offline matrix and the stdin daemon lanes (200,000 events, median of three) through the checked-in harnesses, verifies match and output-line counts, and rejects only a head/base EPS ratio below 0.5. The floor is intentionally coarse: it catches order-of-magnitude regressions, and shared-runner noise is too high for finer gating. A weekly/manual job runs five samples of the full offline matrix, reports a deterministic bootstrap 95% confidence interval, runs the daemon matrix, and retains the raw artifacts for 90 days.
+On a PR labeled `performance`, the Performance workflow builds the PR and its base revision on the same GitHub-hosted runner, runs the load-corrected median-of-three offline matrix and the stdin daemon lanes (200,000 events, median of three) through the checked-in harnesses, verifies match and output-line counts, and rejects only a head/base EPS ratio below 0.5. The floor is intentionally coarse: it catches order-of-magnitude regressions, and shared-runner noise is too high for finer gating. Add the label to PRs that change the evaluator hot path, daemon intake, or the performance harness; the gate starts when the label is added and reruns on each push while it stays. A weekly/manual job runs five samples of the full offline matrix, reports a deterministic bootstrap 95% confidence interval, runs the daemon matrix, and retains the raw artifacts for 90 days.
 
 Weekly/manual runs also build native glibc and static musl image binaries on dedicated eight-core amd64 and arm64 runners. `scripts/perf/inflight-compare.sh` alternates five samples each at detection depths 4 and 5, then rejects a depth-5 throughput ratio below 0.98 or a backpressure-rate increase above 0.008. This gate covers the allocator and architecture behavior that the native PR comparison cannot observe.
 

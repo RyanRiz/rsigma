@@ -4,7 +4,7 @@
 //! `convert:` section, so a group's output and manifest can be compared with
 //! committed goldens.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -448,7 +448,7 @@ fn colliding_outputs_exit_three_before_writing() {
     let output = run(dir.path(), &["backend", "build", "--config", "rsigma.yaml"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("convert groups 'a' and 'b' both write build/shared.txt"),
+        stderr(&output).contains("convert groups 'a' and 'b' write the same file build/shared.txt"),
         "{}",
         stderr(&output)
     );

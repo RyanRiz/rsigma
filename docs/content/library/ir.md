@@ -37,7 +37,7 @@ The crate is sync-only (no tokio/reqwest).
 | `IrRule` / `IrDetection` / `IrMatcher` / `IrCondition` | Detection-rule HIR. `IrCondition::Selector` keeps the quantifier and name pattern. |
 | `IrMatcher::Str` + `IrPattern` | Faithful, wildcard-aware, original-case string match. |
 | `IrMatcher::Encoded` + `IrEncoding` | Explicit encoding transforms (`base64`, `wide`, `windash`, …) over a wildcard-aware `pattern`. {{ added "0.24.0" }} |
-| `encoding::expand_encoded` / `encoding::expand_encoded_detections` / `encoding::expand_encoded_matcher` | Replay an `Encoded` matcher into the plain string matches its encodings produce (windash variants, UTF-16, base64 and base64offset), for one value, a whole detection map, or one matcher. Eval compiles them and conversion renders them, so both agree on the variants. `encoding::MAX_WINDASH_DASHES` caps windash expansion. {{ added "0.24.0" }} |
+| `encoding::expand_encoded` / `encoding::expand_encoded_detections` / `encoding::expand_encoded_matcher` | Replay an `Encoded` matcher into the plain string matches its encodings produce (windash variants, UTF-16, base64 and base64offset), for one value, a whole detection map, or one matcher. Eval compiles them and conversion renders them, so both agree on the variants. `encoding::MAX_WINDASH_DASHES` caps windash expansion of one value. {{ added "0.24.0" }} `lower_rule`, `lower_filter`, `lower_detection`, and `lower_detection_item` reject detections over the `\|windash` budget (see `rsigma_parser::validate::check_windash_budget`), after any pipeline has run, with an error naming the rule. {{ added "unreleased" }} `encoding::expand_encoded_detection` covers one detection, and `encoding::check_encodable` rejects a value an encoding chain cannot represent, as lowering does. {{ added "unreleased" }} |
 | `IrMatcher::Expand` | A `\|expand` value with placeholders left for match time, with the string operator in `op`. {{ added "0.24.0" }} |
 | `IrNumber` / `NumericLiteral` | A numeric matcher value. `NumericLiteral` keeps a rule integer as an exact `i64` and a fractional value as an `f64`, and its `Display` renders integers digit for digit. {{ added "0.25.0" }} |
 | `IrCorrelation` / `IrFilter` | Correlation and filter HIR. |
@@ -57,6 +57,7 @@ The crate is sync-only (no tokio/reqwest).
 - CBOR is the binary format: the HIR embeds `LogSource`, whose `#[serde(flatten)]` custom-key map serializes with an unknown length that fixed-layout encoders reject.
 - `cache::to_json` gives a human-readable debug export of the same header-plus-rules shape.
 - All HIR types derive `serde::{Serialize, Deserialize}`; the embedded `rsigma-parser` types gained `Deserialize` so the HIR round-trips.
+- Deserializing an `IrCondition`, `IrDetection`, or `IrMatcher` fails once the tree is deeper than `MAX_HIR_DEPTH` (256), counting the levels of all three together, so a crafted blob cannot build a tree that later walks overflow the stack on. `decode_rules` allows the CBOR nesting every such tree needs, so the deepest rule the parser accepts round-trips, and it decodes on its own stack so the caller's stack size does not matter. {{ added "unreleased" }}
 
 ## Optimization passes
 
@@ -71,7 +72,7 @@ Each pass preserves the match decision and the set of matched selections and fie
 
 ## Lowering notes
 
-- Lowering is purely structural: it resolves *which* comparison applies but never lowercases, compiles regexes, or expands encodings. Eval does that at compile time; convert expands encodings with `encoding::expand_encoded_detections` and renders wildcards to backend tokens. This keeps the HIR lossless.
+- Lowering is purely structural: it resolves *which* comparison applies but never lowercases, compiles regexes, or expands encodings. Eval does that at compile time; convert expands encodings on fields, and renders keyword encodings itself so a base64 fragment can match inside a word. It also renders wildcards to backend tokens. This keeps the HIR lossless.
 - Selectors such as `1 of selection_*` and `all of them` are preserved as `IrCondition::Selector`, so evaluation stays count-based and reports every matching detection. `them` and every pattern that does not start with `_` skip `_`-prefixed detection names; a pattern that starts with `_`, such as `1 of _filter*`, selects them. A selector that matches no detection name fails lowering with `IrError::NoSelectorMatches`, so evaluation and conversion reject the rule alike. {{ added "0.24.0" }}
 - Modifier contradictions (`|cidr|contains`, `|base64|base64offset`, …) fail at lower time with the same error kinds eval previously surfaced from `compile_rule`. So do values an encoding cannot represent: a wildcard under `|base64` or `|base64offset`, and a non-ASCII value under a UTF-16 encoding with no base64 step. {{ added "0.24.0" }}
 - An `|expand` value whose placeholders are all resolved by the pipeline lowers to an ordinary string matcher; only values with placeholders left become `IrMatcher::Expand`. {{ added "0.24.0" }}

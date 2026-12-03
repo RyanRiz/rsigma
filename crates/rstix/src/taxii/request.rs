@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use reqwest::{Method, StatusCode, header::HeaderMap};
@@ -11,9 +11,9 @@ use url::Url;
 use crate::model::ParseOptions;
 
 use super::TaxiiError;
-use super::address_filter::{self, AddressFilter};
+use super::address_filter::{self, AddressFilter, ProxyRoutes};
 use super::dns::DnsLookupOptions;
-use super::envelope::parse_envelope;
+use super::envelope::parse_envelope_page;
 use super::error::{parse_error_body, parse_retry_after};
 use super::media::{TAXII_ACCEPT, TAXII_CONTENT_TYPE, is_taxii_content_type};
 use super::retry::RetryPolicy;
@@ -23,17 +23,27 @@ use super::{TaxiiAuthProvider, TaxiiEnvelope};
 
 pub(crate) struct TaxiiHttp {
     pub client: reqwest::Client,
+    /// The client for requests that go through a proxy, when an address
+    /// filter is installed and proxies are configured.
+    pub proxied: Option<reqwest::Client>,
     pub user_agent: String,
     pub auth: Option<Arc<dyn TaxiiAuthProvider>>,
     pub retry: RetryPolicy,
     pub max_response_bytes: usize,
     pub parse_options: ParseOptions,
+    /// How long one envelope may take to parse.
+    pub parse_timeout: Duration,
     pub clock_skew: Arc<std::sync::RwLock<Option<i64>>>,
     pub server_trust: ServerTrustPolicy,
     pub tlsa_cache: TlsaCache,
     pub dns_nameserver: Option<SocketAddr>,
     pub dane_require_dnssec: bool,
     pub address_filter: Option<AddressFilter>,
+    pub routes: ProxyRoutes,
+    /// Whether a redirect may go from `https` to `http`.
+    pub allow_insecure_redirects: bool,
+    /// Host the certificate is checked against when it is not the URL host.
+    pub tls_identity: Option<String>,
 }
 
 pub(crate) struct TaxiiResponse {
@@ -79,35 +89,67 @@ impl TaxiiHttp {
         accept: &str,
     ) -> Result<TaxiiResponse, TaxiiError> {
         let mut attempt = 0u32;
-        if let Some(filter) = &self.address_filter {
-            address_filter::reject_literal_host(&url, filter)?;
+        let mut method = method;
+        let mut body = body;
+        let mut url = url;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
         }
+        let origin = url.origin();
+        let mut hops = 0usize;
         loop {
+            if let Some(filter) = &self.address_filter {
+                address_filter::check_destination(&url, filter, &self.routes).await?;
+            }
             self.prefetch_dane(&url).await?;
 
-            let mut builder = self
-                .client
+            let client = match &self.proxied {
+                Some(proxied) if self.routes.proxy_for(&url).is_some() => proxied,
+                _ => &self.client,
+            };
+            let mut builder = client
                 .request(method.clone(), url.clone())
                 .header(reqwest::header::ACCEPT, accept)
                 .header(reqwest::header::USER_AGENT, &self.user_agent);
             if method == Method::POST {
                 builder = builder.header(reqwest::header::CONTENT_TYPE, TAXII_CONTENT_TYPE);
             }
-            if let Some(auth) = &self.auth {
+            if let Some(auth) = self.auth.as_ref().filter(|_| url.origin() == origin) {
                 let mut headers = HeaderMap::new();
                 auth.inject_credentials(&mut headers)?;
                 for (name, value) in headers.iter() {
                     builder = builder.header(name, value);
                 }
             }
-            if !query.is_empty() {
-                builder = builder.query(query);
-            }
             if let Some(payload) = &body {
                 builder = builder.body(payload.clone());
             }
 
             match builder.send().await {
+                Ok(response)
+                    if self.address_filter.is_some() && response.status().is_redirection() =>
+                {
+                    let Some(next) = self.redirect_target(&url, &response)? else {
+                        return self.consume(response).await;
+                    };
+                    hops += 1;
+                    if hops > MAX_REDIRECTS {
+                        return Err(TaxiiError::Redirect {
+                            reason: "too many redirects".to_owned(),
+                        });
+                    }
+                    if matches!(
+                        response.status(),
+                        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                    ) && method != Method::GET
+                        && method != Method::HEAD
+                    {
+                        method = Method::GET;
+                        body = None;
+                    }
+                    url = next;
+                    continue;
+                }
                 Ok(response) => match self.consume(response).await {
                     Ok(parsed) if parsed.status.is_success() => return Ok(parsed),
                     Ok(parsed) => {
@@ -129,10 +171,10 @@ impl TaxiiHttp {
                             www_authenticate,
                         );
                         if attempt < self.retry.max_attempts && err.is_retryable() {
+                            let Some(delay) = self.retry_delay(&err, attempt + 1) else {
+                                return Err(err);
+                            };
                             attempt += 1;
-                            let delay = err
-                                .retry_after()
-                                .unwrap_or_else(|| self.retry.delay_for_attempt(attempt));
                             tokio::time::sleep(delay).await;
                             continue;
                         }
@@ -155,6 +197,47 @@ impl TaxiiHttp {
         }
     }
 
+    /// Where a redirect response sends the request next, or `None` when it
+    /// is not a redirect the client follows.
+    fn redirect_target(
+        &self,
+        current: &Url,
+        response: &reqwest::Response,
+    ) -> Result<Option<Url>, TaxiiError> {
+        if !matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok(None);
+        }
+        let Some(location) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(None);
+        };
+        let next = current.join(location).map_err(|err| TaxiiError::Redirect {
+            reason: format!("invalid Location {location}: {err}"),
+        })?;
+        check_redirect_scheme(current, &next, self.allow_insecure_redirects)?;
+        Ok(Some(next))
+    }
+
+    /// Delay before retry `attempt`, or `None` when the server asked for a
+    /// longer wait than [`RetryPolicy::max_delay`].
+    fn retry_delay(&self, err: &TaxiiError, attempt: u32) -> Option<Duration> {
+        match err.retry_after() {
+            Some(requested) if requested > self.retry.max_delay => None,
+            Some(requested) => Some(requested),
+            None => Some(self.retry.delay_for_attempt(attempt)),
+        }
+    }
+
     async fn consume(&self, response: reqwest::Response) -> Result<TaxiiResponse, TaxiiError> {
         let status = response.status();
         let headers = response.headers().clone();
@@ -165,8 +248,19 @@ impl TaxiiHttp {
             .get(reqwest::header::DATE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_http_date_skew);
-        if let (Some(skew), Ok(mut guard)) = (clock_skew, self.clock_skew.write()) {
-            *guard = Some(skew);
+        match clock_skew {
+            Some(skew) if skew.unsigned_abs() > MAX_CLOCK_SKEW_SECS => {
+                tracing::warn!(
+                    skew_secs = skew,
+                    "TAXII server Date header is more than 24 hours from the local clock; ignoring it"
+                );
+            }
+            Some(skew) => {
+                if let Ok(mut guard) = self.clock_skew.write() {
+                    *guard = Some(skew);
+                }
+            }
+            None => {}
         }
         let body = read_response_body(response, self.max_response_bytes).await?;
         Ok(TaxiiResponse {
@@ -176,24 +270,60 @@ impl TaxiiHttp {
         })
     }
 
-    pub fn decode_json<T: serde::de::DeserializeOwned>(
-        &self,
-        response: &TaxiiResponse,
-    ) -> Result<T, TaxiiError> {
-        serde_json::from_slice(&response.body).map_err(|err| TaxiiError::MalformedResponse {
-            reason: err.to_string(),
-        })
+    /// Parse a JSON body, taking it from `response`. A body over
+    /// [`INLINE_JSON_BYTES`] is parsed on the blocking pool, so a large
+    /// response does not stall the async runtime.
+    pub async fn decode_json<T>(&self, response: &mut TaxiiResponse) -> Result<T, TaxiiError>
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+    {
+        let body = std::mem::take(&mut response.body);
+        let inline = body.len() <= INLINE_JSON_BYTES;
+        let parse = move || {
+            serde_json::from_slice(&body).map_err(|err| TaxiiError::MalformedResponse {
+                reason: err.to_string(),
+            })
+        };
+        if inline {
+            return parse();
+        }
+        match tokio::task::spawn_blocking(parse).await {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(TaxiiError::MalformedResponse {
+                reason: format!("response parse did not finish: {err}"),
+            }),
+        }
     }
 
-    pub fn decode_envelope(&self, response: &TaxiiResponse) -> Result<TaxiiEnvelope, TaxiiError> {
-        parse_envelope(&response.body, &self.parse_options)
+    /// Parse an envelope body on the blocking pool, so a large page does not
+    /// stall the async runtime, within the client's timeout. `limit` is the
+    /// `limit` the request sent; a page with more than twice that many
+    /// objects is [`TaxiiError::OversizedPage`].
+    pub async fn decode_envelope(
+        &self,
+        body: Vec<u8>,
+        limit: Option<usize>,
+    ) -> Result<TaxiiEnvelope, TaxiiError> {
+        let mut options = self.parse_options.clone();
+        if let Some(deadline) = Instant::now().checked_add(self.parse_timeout) {
+            options.deadline = Some(options.deadline.map_or(deadline, |set| set.min(deadline)));
+        }
+        match tokio::task::spawn_blocking(move || parse_envelope_page(&body, &options, limit)).await
+        {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(TaxiiError::MalformedResponse {
+                reason: format!("envelope parse did not finish: {err}"),
+            }),
+        }
     }
 
     async fn prefetch_dane(&self, url: &Url) -> Result<(), TaxiiError> {
         if !matches!(self.server_trust, ServerTrustPolicy::Dane) || url.scheme() != "https" {
             return Ok(());
         }
-        let Some(host) = url.host_str() else {
+        let Some(host) = self.tls_identity.as_deref().or(url.host_str()) else {
             return Ok(());
         };
         let port = url.port().unwrap_or(443);
@@ -209,6 +339,26 @@ impl TaxiiHttp {
         self.tlsa_cache.insert(host.to_owned(), records);
         Ok(())
     }
+}
+
+/// Refuse a redirect to a scheme other than `http` or `https`, and from
+/// `https` to `http` unless insecure HTTP is allowed.
+fn check_redirect_scheme(
+    current: &Url,
+    next: &Url,
+    allow_insecure: bool,
+) -> Result<(), TaxiiError> {
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(TaxiiError::Redirect {
+            reason: format!("unsupported scheme in {next}"),
+        });
+    }
+    if current.scheme() == "https" && next.scheme() == "http" && !allow_insecure {
+        return Err(TaxiiError::Redirect {
+            reason: format!("refusing a redirect from https to {next}"),
+        });
+    }
+    Ok(())
 }
 
 fn check_content_length(len: Option<u64>, max_response_bytes: usize) -> Result<(), TaxiiError> {
@@ -246,7 +396,12 @@ pub(crate) fn default_user_agent() -> String {
 }
 
 pub(crate) const DEFAULT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
+/// Redirect hops followed under an address filter, matching reqwest's default.
+const MAX_REDIRECTS: usize = 10;
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest JSON response body parsed on the async runtime itself.
+pub(crate) const INLINE_JSON_BYTES: usize = 64 * 1024;
 pub(crate) const DEFAULT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_STATUS_MAX_POLLS: u32 = 120;
 
@@ -254,11 +409,15 @@ fn is_transport_retryable(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request()
 }
 
-fn parse_http_date_skew(value: &str) -> Option<i64> {
+/// Largest server clock offset, in seconds, applied to `added_after`.
+const MAX_CLOCK_SKEW_SECS: u64 = 24 * 60 * 60;
+
+pub(crate) fn parse_http_date_skew(value: &str) -> Option<i64> {
     let server =
-        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
+        time::OffsetDateTime::parse(value.trim(), &time::format_description::well_known::Rfc2822)
+            .ok()?;
     let now = time::OffsetDateTime::now_utc();
-    Some(server.unix_timestamp() - now.unix_timestamp())
+    server.unix_timestamp().checked_sub(now.unix_timestamp())
 }
 
 fn validate_success_content_type(headers: &HeaderMap) -> Result<(), TaxiiError> {
@@ -294,6 +453,24 @@ mod tests {
         headers.insert(reqwest::header::CONTENT_TYPE, "text/plain".parse().unwrap());
         let err = validate_success_content_type(&headers).unwrap_err();
         assert!(matches!(err, TaxiiError::InvalidContentType { .. }));
+    }
+
+    #[test]
+    fn redirects_keep_to_http_and_https_and_do_not_downgrade() {
+        let https = Url::parse("https://taxii.example/taxii2/").unwrap();
+        let http = Url::parse("http://taxii.example/taxii2/").unwrap();
+        let file = Url::parse("file:///etc/passwd").unwrap();
+        assert!(check_redirect_scheme(&https, &https, false).is_ok());
+        assert!(check_redirect_scheme(&http, &https, false).is_ok());
+        assert!(matches!(
+            check_redirect_scheme(&https, &http, false),
+            Err(TaxiiError::Redirect { .. })
+        ));
+        assert!(check_redirect_scheme(&https, &http, true).is_ok());
+        assert!(matches!(
+            check_redirect_scheme(&http, &file, true),
+            Err(TaxiiError::Redirect { .. })
+        ));
     }
 
     #[test]

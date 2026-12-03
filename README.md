@@ -59,7 +59,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 * **[CI integration](https://rsigma.io/guide/ci-cd/):** Gates a rule repository in one pull-request check with the [`timescale/rsigma-action`](https://github.com/timescale/rsigma-action) GitHub Action, wrapping lint, validate, fields-drift diff, backtest, and coverage
 * **[Rulesets](https://rsigma.io/guide/rulesets/):** Curates vendored rules into named rulesets with selectors, dependency policies, and metadata overlays, then materializes a reproducible build with a lockfile for the daemon or CI
 * **[Configuration](https://rsigma.io/reference/configuration/):** Layers settings from YAML config files, environment variables, and CLI flags, managed with the `rsigma config` command group
-* **[Signed artifacts](https://rsigma.io/deployment/docker/):** Ships multi-arch Docker images with cosign signatures, SBOM, and SLSA Build L3 provenance, plus prebuilt binaries for Linux, macOS, and Windows
+* **[Signed artifacts](https://rsigma.io/deployment/docker/):** Ships cosign-signed multi-arch Docker images with an SBOM, plus prebuilt binaries for Linux, macOS, and Windows, all with signed SLSA build provenance
 
 ### Detect
 
@@ -77,6 +77,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 * **[NATS JetStream](https://rsigma.io/guide/nats-streaming/):** Consumes and publishes over JetStream with authentication (credentials, mTLS), replay, consumer groups, and dead-letter queues
 * **[OTLP integration](https://rsigma.io/guide/otlp-integration/):** Receives logs from any OpenTelemetry-compatible agent (Grafana Alloy, Vector, Fluent Bit, OTel Collector) via HTTP or gRPC, and exports detections to an OTLP collector
 * **[TLS termination](https://rsigma.io/reference/security/):** Terminates TLS in-process on the daemon API listener with optional mutual TLS and cross-platform certificate hot-reload, and refuses to expose a plaintext or unauthenticated API on a non-loopback address without an explicit opt-out
+* **[Listener hardening](https://rsigma.io/reference/security/#browser-requests-to-a-local-api):** Validates `Host` and `Origin` on the daemon API and MCP HTTP listeners against DNS rebinding and cross-site browser requests, caps open connections, and times out silent clients and stalled TLS handshakes
 * **[State persistence](https://rsigma.io/guide/streaming-detection/):** Persists correlation, alert-pipeline, risk, and disposition state to SQLite with `--state-db` and restores it across restarts. The capture ring is not persisted.
 * **Live operations:** Inspects a running daemon with [`engine status`](https://rsigma.io/cli/engine/status/), records replayable fixtures with [`engine tap`](https://rsigma.io/cli/engine/tap/), and streams live detections with [`engine tail`](https://rsigma.io/cli/engine/tail/)
 
@@ -150,7 +151,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 
 ## Installation
 
-Prebuilt binaries for Linux, macOS, and Windows (amd64 and arm64), with SLSA Build L3 provenance, are attached to every [GitHub release](https://github.com/timescale/rsigma/releases/latest).
+Prebuilt binaries for Linux, macOS, and Windows (amd64 and arm64), with signed SLSA build provenance, are attached to every [GitHub release](https://github.com/timescale/rsigma/releases/latest). See [Installation](https://rsigma.io/getting-started/installation/#prebuilt-binaries) for verifying an archive before you run it.
 
 Or install from crates.io:
 
@@ -170,7 +171,7 @@ cargo build --release --all-features --workspace
 
 ### Docker
 
-Multi-arch images (linux/amd64, linux/arm64) are published to GHCR on every release, signed with cosign and carrying an SPDX SBOM and SLSA Build L3 provenance. See the [Docker deployment guide](https://rsigma.io/deployment/docker/).
+Multi-arch images (linux/amd64, linux/arm64) are published to GHCR on every release, signed with cosign and carrying an SPDX SBOM and signed SLSA build provenance. See the [Docker deployment guide](https://rsigma.io/deployment/docker/).
 
 ```bash
 docker pull ghcr.io/timescale/rsigma:latest
@@ -192,10 +193,12 @@ Verify the image signature:
 
 ```bash
 cosign verify \
-  --certificate-identity-regexp 'github.com/timescale/rsigma' \
+  --certificate-identity-regexp '^https://github\.com/timescale/rsigma/\.github/workflows/docker\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   ghcr.io/timescale/rsigma:latest
 ```
+
+A pass proves the image was signed by the `docker.yml` release workflow of `timescale/rsigma` for a `vX.Y.Z` tag and has not changed since. The [Docker deployment guide](https://rsigma.io/deployment/docker/#verify-the-signature) shows how to verify a pinned release and its build provenance.
 
 ## Quick Start
 

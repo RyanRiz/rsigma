@@ -168,7 +168,9 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("f", serde_json::json!("v"))],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

@@ -28,6 +28,7 @@ use axum::http::{Method, StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use super::json::Json;
 use super::metrics::Metrics;
 
 /// Shortest secret accepted for a token bound to a tenant; shorter secrets on
@@ -209,6 +210,80 @@ pub(crate) fn tenancy_class(method: &Method, path: &str) -> TenancyClass {
         (&Method::GET, "/api/v1/tap") => TenantScoped,
         (&Method::GET, "/api/v1/detections/stream") => TenantScoped,
         _ => OperatorOnly,
+    }
+}
+
+/// Whether a route of `class` refuses `identity` while tenancy is enabled.
+fn tenancy_denied(class: TenancyClass, identity: &AuthIdentity) -> bool {
+    match class {
+        TenancyClass::Open | TenancyClass::TenantScoped => false,
+        TenancyClass::Ingest => identity.tenant.is_none(),
+        TenancyClass::OperatorOnly => !identity.all_tenants,
+    }
+}
+
+/// Why [`authorize_ingest`] refused a request.
+#[cfg(feature = "daemon-otlp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IngestRefusal {
+    /// No credentials, or a token that is not recognized.
+    Unauthorized,
+    /// A token without `events:ingest`.
+    Forbidden { token: String },
+    /// Tenancy is enabled and the token is not bound to exactly one tenant.
+    NoTenant,
+}
+
+/// Authorize an ingest request that does not pass through
+/// [`api_auth_middleware`] (OTLP/gRPC) from its `Authorization` value, with
+/// the same permission and tenancy checks and the same failure counters.
+/// `channel` labels a tenancy refusal in `rsigma_tenant_rejected_total`.
+#[cfg(feature = "daemon-otlp")]
+pub(crate) fn authorize_ingest(
+    auth: &ApiAuth,
+    tenancy: bool,
+    metrics: &Metrics,
+    channel: &'static str,
+    authorization: Option<&str>,
+) -> Result<AuthIdentity, IngestRefusal> {
+    match auth.check(authorization, EVENTS_INGEST) {
+        Decision::Allowed(identity) => {
+            if tenancy && tenancy_denied(TenancyClass::Ingest, &identity) {
+                metrics
+                    .api_auth_failures
+                    .with_label_values(&["forbidden"])
+                    .inc();
+                metrics.on_tenant_rejected(channel, "no_tenant");
+                tracing::warn!(
+                    channel,
+                    token = ?identity.token,
+                    "API auth failure: tenancy route class denied"
+                );
+                return Err(IngestRefusal::NoTenant);
+            }
+            Ok(identity)
+        }
+        Decision::Unauthorized => {
+            metrics
+                .api_auth_failures
+                .with_label_values(&["unauthorized"])
+                .inc();
+            tracing::warn!(channel, "API auth failure: missing or invalid bearer token");
+            Err(IngestRefusal::Unauthorized)
+        }
+        Decision::Forbidden { token } => {
+            metrics
+                .api_auth_failures
+                .with_label_values(&["forbidden"])
+                .inc();
+            tracing::warn!(
+                channel,
+                token = %token,
+                required = %EVENTS_INGEST,
+                "API auth failure: token lacks required permission"
+            );
+            Err(IngestRefusal::Forbidden { token })
+        }
     }
 }
 
@@ -425,6 +500,17 @@ impl ApiAuth {
         })
     }
 
+    /// The tenants tokens are bound to.
+    pub fn tenants(&self) -> impl Iterator<Item = &rsigma_eval::TenantId> {
+        self.tokens.iter().filter_map(|token| token.tenant.as_ref())
+    }
+
+    /// Whether every route except `/healthz` and `/readyz` needs a token:
+    /// no `anonymous_permissions` are granted.
+    pub fn requires_token_everywhere(&self) -> bool {
+        self.anonymous.is_empty()
+    }
+
     /// Check an `Authorization` header value (if any) against a required
     /// permission. Every configured token is compared in constant time; a
     /// presented-but-unrecognized token is `Unauthorized` (it never falls
@@ -521,7 +607,7 @@ pub async fn api_auth_middleware(
                         return (
                             StatusCode::UNAUTHORIZED,
                             [("www-authenticate", "Bearer")],
-                            axum::Json(serde_json::json!({
+                            Json(serde_json::json!({
                                 "error": "missing or invalid bearer token"
                             })),
                         )
@@ -535,7 +621,7 @@ pub async fn api_auth_middleware(
                             .inc();
                         return (
                             StatusCode::FORBIDDEN,
-                            axum::Json(serde_json::json!({
+                            Json(serde_json::json!({
                                 "error": format!("token '{token}' is not permitted to capture:write")
                             })),
                         )
@@ -546,12 +632,7 @@ pub async fn api_auth_middleware(
             request.extensions_mut().insert(identity.clone());
             if state.tenancy {
                 let class = tenancy_class(request.method(), &path);
-                let denied = match class {
-                    TenancyClass::Open | TenancyClass::TenantScoped => false,
-                    TenancyClass::Ingest => identity.tenant.is_none(),
-                    TenancyClass::OperatorOnly => !identity.all_tenants,
-                };
-                if denied {
+                if tenancy_denied(class, &identity) {
                     state
                         .metrics
                         .api_auth_failures
@@ -572,7 +653,7 @@ pub async fn api_auth_middleware(
                     );
                     let response = (
                         StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
+                        Json(serde_json::json!({
                             "error": match class {
                                 TenancyClass::Ingest =>
                                     "ingest requires a token bound to exactly one tenant",
@@ -598,7 +679,7 @@ pub async fn api_auth_middleware(
             let response = (
                 StatusCode::UNAUTHORIZED,
                 [("www-authenticate", "Bearer")],
-                axum::Json(serde_json::json!({
+                Json(serde_json::json!({
                     "error": "missing or invalid bearer token"
                 })),
             )
@@ -619,7 +700,7 @@ pub async fn api_auth_middleware(
             );
             let response = (
                 StatusCode::FORBIDDEN,
-                axum::Json(serde_json::json!({
+                Json(serde_json::json!({
                     "error": format!("token lacks required permission '{required}'")
                 })),
             )
@@ -1005,6 +1086,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[test]
+    fn anonymous_permissions_leave_routes_open() {
+        let tokens = [TokenSpec {
+            name: "root".into(),
+            role: Some("admin".into()),
+            permissions: None,
+            token_env: "ROOT".into(),
+            tenant: None,
+            all_tenants: false,
+        }];
+        let env = |_: &str| Some("root-secret".to_string());
+        let closed = ApiAuth::build(&[], &tokens, &[], env).unwrap();
+        assert!(closed.requires_token_everywhere());
+        let open = ApiAuth::build(&[], &tokens, &["metrics:read".to_string()], env).unwrap();
+        assert!(!open.requires_token_everywhere());
     }
 
     #[test]

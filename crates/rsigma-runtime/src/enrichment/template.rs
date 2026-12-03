@@ -23,7 +23,8 @@
 //! - `fields.<name>` (the matched value of `<name>` from `matched_fields`;
 //!   the enrichment renderers fall back to the retained event when the rule
 //!   did not match on `<name>`)
-//! - `event.<dotted.path>` (navigate `DetectionBody::event` by JSON segment)
+//! - `event.<path>` (a field of `DetectionBody::event`, looked up the way the
+//!   matcher looks it up: a literal dotted key first, then the nested path)
 //! - `enrichments.<dotted.path>` (navigate the result's enrichments map, e.g.
 //!   the alert pipeline's `incident_id`)
 //!
@@ -55,6 +56,7 @@
 //! has that name. Webhook templates keep the public behavior, so a webhook
 //! reads an unmatched field only through `event.<path>`.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
@@ -125,21 +127,21 @@ pub enum TemplateError {
         enricher_id: String,
         enricher_kind: EnricherKind,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// Reference is malformed (empty `${}`, dotted prefix that is neither
     /// `detection.` nor `correlation.`, …).
     Malformed {
         enricher_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
     /// `${detection.ocsf}` / `${correlation.ocsf}` outside a webhook body, or
     /// inside one but not as a whole JSON value.
     MisplacedOcsf {
         enricher_id: String,
         reference: String,
-        field: &'static str,
+        field: Cow<'static, str>,
     },
 }
 
@@ -194,9 +196,9 @@ pub fn validate_template_namespace(
     text: &str,
     enricher_kind: EnricherKind,
     enricher_id: &str,
-    field: &'static str,
+    field: impl Into<Cow<'static, str>>,
 ) -> Result<(), TemplateError> {
-    validate_references(text, enricher_kind, enricher_id, field, false)
+    validate_references(text, enricher_kind, enricher_id, field.into(), false)
 }
 
 /// Reject a URL template whose tenant reference lands in the authority.
@@ -268,7 +270,7 @@ pub(crate) fn validate_webhook_body_template(
     webhook_id: &str,
 ) -> Result<(), TemplateError> {
     const FIELD: &str = "body";
-    validate_references(text, kind, webhook_id, FIELD, true)?;
+    validate_references(text, kind, webhook_id, Cow::Borrowed(FIELD), true)?;
 
     let mut first_ocsf: Option<String> = None;
     let mut ocsf_count = 0usize;
@@ -294,7 +296,7 @@ pub(crate) fn validate_webhook_body_template(
         Err(TemplateError::MisplacedOcsf {
             enricher_id: webhook_id.to_string(),
             reference,
-            field: FIELD,
+            field: Cow::Borrowed(FIELD),
         })
     }
 }
@@ -312,7 +314,7 @@ fn validate_references(
     text: &str,
     enricher_kind: EnricherKind,
     enricher_id: &str,
-    field: &'static str,
+    field: Cow<'static, str>,
     allow_ocsf: bool,
 ) -> Result<(), TemplateError> {
     for caps in TEMPLATE_RE.captures_iter(text) {
@@ -354,8 +356,9 @@ fn validate_references(
 pub fn validate_incident_template(
     text: &str,
     owner_id: &str,
-    field: &'static str,
+    field: impl Into<Cow<'static, str>>,
 ) -> Result<(), TemplateError> {
+    let field = field.into();
     for caps in TEMPLATE_RE.captures_iter(text) {
         let inner = caps.get(1).unwrap().as_str();
         if !matches!(classify_ref(inner), VarRef::Env(_) | VarRef::Incident(_)) {
@@ -427,6 +430,23 @@ pub fn render_template(text: &str, result: &EvaluationResult) -> String {
     render_with(text, result, false, |_, s| s)
 }
 
+/// Make a rendered header value sendable: CR, LF, every other ASCII control
+/// character except horizontal tab, and DEL become a space.
+///
+/// Header templates insert event data as written, and a single control byte
+/// would make the whole request unbuildable. Replacing it keeps the header on
+/// one line, so a value cannot end the header and start another one.
+pub(crate) fn sanitize_header_value(value: String) -> String {
+    let is_control = |c: char| c.is_ascii_control() && c != '\t';
+    if !value.contains(is_control) {
+        return value;
+    }
+    value
+        .chars()
+        .map(|c| if is_control(c) { ' ' } else { c })
+        .collect()
+}
+
 /// Like [`render_template`], but percent-encodes every `${detection.*}` and
 /// `${correlation.*}` value for use inside a URL.
 ///
@@ -443,18 +463,22 @@ pub fn render_template_url(text: &str, result: &EvaluationResult) -> String {
     })
 }
 
-/// Like [`render_template`], but JSON-string-escapes every substituted value.
+/// Like [`render_template`], but escapes every substituted value for a JSON
+/// body.
 ///
 /// Use this for a templated body that is a JSON document: interpolated values
 /// (rule titles, event field strings) are attacker-influenced, so a value
 /// containing a quote, backslash, or control character would otherwise break
-/// the rendered payload. The escaper serializes each substitution as a JSON
-/// string and strips the surrounding quotes, yielding content safe to drop
-/// inside a JSON string literal. A placeholder outside a string literal is
-/// still inserted as raw text. URLs use [`render_template_url`]; headers keep
-/// [`render_template`] because header parsing rejects CR and LF.
+/// the rendered payload. A placeholder inside a JSON string literal receives
+/// the value JSON-string-escaped. When the template is a JSON object or array
+/// (with every placeholder read as `0`), a placeholder outside a string
+/// literal receives one JSON value: the value itself when it is a JSON
+/// number, `true`, `false`, or `null`, and a JSON string otherwise, so it
+/// cannot add keys or elements. Other templates receive every value
+/// JSON-string-escaped. URLs use [`render_template_url`]; headers use
+/// [`render_template`] with control characters replaced by spaces.
 pub fn render_template_json(text: &str, result: &EvaluationResult) -> String {
-    render_with(text, result, false, |_, s| json_escape_value(s))
+    render_json_body(text, result, false, None)
 }
 
 /// Like [`render_template`], but `fields.<name>` falls back to the retained
@@ -476,10 +500,10 @@ pub(crate) fn render_enricher_template_url(text: &str, result: &EvaluationResult
     })
 }
 
-/// Like [`render_enricher_template`], but JSON-string-escapes every
-/// substituted value.
+/// Like [`render_enricher_template`], but escapes every substituted value
+/// for a JSON body, as [`render_template_json`] does.
 pub(crate) fn render_enricher_template_json(text: &str, result: &EvaluationResult) -> String {
-    render_with(text, result, true, |_, s| json_escape_value(s))
+    render_json_body(text, result, true, None)
 }
 
 /// Like [`render_template_json`], but `${detection.ocsf}` /
@@ -493,10 +517,107 @@ pub(crate) fn render_template_json_with_ocsf(
     result: &EvaluationResult,
     ocsf: impl Fn() -> String,
 ) -> String {
-    render_with(text, result, false, |source, s| match source {
-        ValueSource::Ocsf => ocsf(),
-        ValueSource::Env | ValueSource::Result => json_escape_value(s),
-    })
+    render_json_body(text, result, false, Some(&ocsf))
+}
+
+/// Render a JSON body template; see [`render_template_json`].
+fn render_json_body(
+    text: &str,
+    result: &EvaluationResult,
+    fallback: bool,
+    ocsf: Option<&dyn Fn() -> String>,
+) -> String {
+    let document = is_json_document_template(text);
+    let mut out = String::with_capacity(text.len());
+    let mut lexer = JsonLexer::default();
+    let mut pos = 0;
+    for caps in TEMPLATE_RE.captures_iter(text) {
+        let whole = caps.get(0).unwrap();
+        let literal = &text[pos..whole.start()];
+        lexer.feed(literal);
+        out.push_str(literal);
+        pos = whole.end();
+        let (source, raw) = resolve_reference(caps.get(1).unwrap().as_str(), result, fallback);
+        if source == ValueSource::Ocsf {
+            out.push_str(&ocsf.map(|f| f()).unwrap_or_default());
+            continue;
+        }
+        match lexer.position() {
+            JsonPosition::String => out.push_str(&json_escape_value(raw)),
+            JsonPosition::Escaped => {
+                // Finish the template's own escape as a literal backslash,
+                // so the value cannot complete it.
+                out.push('\\');
+                lexer.escape = false;
+                out.push_str(&json_escape_value(raw));
+            }
+            JsonPosition::Outside if document => out.push_str(&json_value_literal(raw)),
+            JsonPosition::Outside => out.push_str(&json_escape_value(raw)),
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Whether `text`, with every placeholder read as `0`, is a JSON object or
+/// array.
+fn is_json_document_template(text: &str) -> bool {
+    let probe = TEMPLATE_RE.replace_all(text, "0");
+    matches!(
+        serde_json::from_str::<serde_json::Value>(&probe),
+        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonPosition {
+    Outside,
+    String,
+    /// Inside a string literal, right after a backslash.
+    Escaped,
+}
+
+/// Tracks whether a JSON text is inside a string literal.
+#[derive(Default)]
+struct JsonLexer {
+    string: bool,
+    escape: bool,
+}
+
+impl JsonLexer {
+    fn position(&self) -> JsonPosition {
+        match (self.string, self.escape) {
+            (false, _) => JsonPosition::Outside,
+            (true, false) => JsonPosition::String,
+            (true, true) => JsonPosition::Escaped,
+        }
+    }
+
+    fn feed(&mut self, text: &str) {
+        for c in text.chars() {
+            if !self.string {
+                self.string = c == '"';
+            } else if self.escape {
+                self.escape = false;
+            } else if c == '\\' {
+                self.escape = true;
+            } else if c == '"' {
+                self.string = false;
+            }
+        }
+    }
+}
+
+/// One JSON value holding `value`: the value itself when it is a JSON number,
+/// `true`, `false`, or `null`, and a JSON string otherwise.
+fn json_value_literal(value: String) -> String {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$").unwrap()
+    });
+    if matches!(value.as_str(), "true" | "false" | "null") || NUMBER.is_match(&value) {
+        return value;
+    }
+    format!("\"{}\"", json_escape_value(value))
 }
 
 /// Validate a webhook JSON body, then render it.
@@ -513,6 +634,36 @@ pub fn render_webhook_body(
 ) -> Result<String, TemplateError> {
     validate_webhook_body_template(text, kind, webhook_id)?;
     Ok(render_template_json_with_ocsf(text, result, ocsf))
+}
+
+/// One `${...}` reference in a template, by where its value comes from.
+pub(crate) enum TemplateRef<'a> {
+    /// `${ENV_VAR}`, with the variable's name.
+    Env(&'a str),
+    /// Any other reference, with the text between the braces. Rendered from
+    /// the evaluation result with [`render_enricher_reference`].
+    Result(&'a str),
+}
+
+/// Every `${...}` reference in `text`, with its byte range, in order.
+pub(crate) fn template_refs(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, TemplateRef<'_>)> {
+    TEMPLATE_RE.captures_iter(text).map(|caps| {
+        let whole = caps.get(0).unwrap();
+        let inner = caps.get(1).unwrap().as_str();
+        let reference = match classify_ref(inner) {
+            VarRef::Env(_) => TemplateRef::Env(inner),
+            _ => TemplateRef::Result(inner),
+        };
+        (whole.range(), reference)
+    })
+}
+
+/// Render one non-environment reference (the text between `${` and `}`)
+/// the way [`render_enricher_template`] renders it.
+pub(crate) fn render_enricher_reference(inner: &str, result: &EvaluationResult) -> String {
+    resolve_reference(inner, result, true).1
 }
 
 /// Where a substituted value came from, so an escaper can treat operator
@@ -534,30 +685,7 @@ fn render_with<F: Fn(ValueSource, String) -> String>(
     fallback: bool,
     escape: F,
 ) -> String {
-    render_refs(
-        text,
-        |var| match var {
-            VarRef::Detection(path) => match &result.body {
-                ResultBody::Detection(_) if path == OCSF_PATH => (ValueSource::Ocsf, String::new()),
-                ResultBody::Detection(_) => (
-                    ValueSource::Result,
-                    render_detection_path(&path, result, fallback),
-                ),
-                ResultBody::Correlation(_) => (ValueSource::Result, String::new()),
-            },
-            VarRef::Correlation(path) => match &result.body {
-                ResultBody::Correlation(_) if path == OCSF_PATH => {
-                    (ValueSource::Ocsf, String::new())
-                }
-                ResultBody::Correlation(_) => {
-                    (ValueSource::Result, render_correlation_path(&path, result))
-                }
-                ResultBody::Detection(_) => (ValueSource::Result, String::new()),
-            },
-            _ => (ValueSource::Result, String::new()),
-        },
-        escape,
-    )
+    render_refs(text, |var| resolve_var(var, result, fallback), escape)
 }
 
 /// Render `text` against an incident record. `${incident.<path>}` navigates
@@ -618,6 +746,38 @@ fn render_refs<R: Fn(VarRef) -> (ValueSource, String), F: Fn(ValueSource, String
         .into_owned()
 }
 
+/// Resolve the text between `${` and `}` against `result`.
+fn resolve_reference(
+    inner: &str,
+    result: &EvaluationResult,
+    fallback: bool,
+) -> (ValueSource, String) {
+    resolve_var(classify_ref(inner), result, fallback)
+}
+
+/// Resolve one classified reference against `result`.
+fn resolve_var(var: VarRef, result: &EvaluationResult, fallback: bool) -> (ValueSource, String) {
+    match var {
+        VarRef::Env(name) => (ValueSource::Env, std::env::var(name).unwrap_or_default()),
+        VarRef::Detection(path) => match &result.body {
+            ResultBody::Detection(_) if path == OCSF_PATH => (ValueSource::Ocsf, String::new()),
+            ResultBody::Detection(_) => (
+                ValueSource::Result,
+                render_detection_path(&path, result, fallback),
+            ),
+            ResultBody::Correlation(_) => (ValueSource::Result, String::new()),
+        },
+        VarRef::Correlation(path) => match &result.body {
+            ResultBody::Correlation(_) if path == OCSF_PATH => (ValueSource::Ocsf, String::new()),
+            ResultBody::Correlation(_) => {
+                (ValueSource::Result, render_correlation_path(&path, result))
+            }
+            ResultBody::Detection(_) => (ValueSource::Result, String::new()),
+        },
+        _ => (ValueSource::Result, String::new()),
+    }
+}
+
 /// Bytes left unencoded in a URL component: RFC 3986 unreserved characters.
 const URL_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -674,20 +834,13 @@ fn render_detection_path(path: &str, result: &EvaluationResult, fallback: bool) 
             }
         }
         if fallback && let Some(event) = &body.event {
-            if let Some(value) = event.as_object().and_then(|map| map.get(name)) {
-                return json_to_string(value);
-            }
-            return navigate_json(event, name)
-                .map(json_to_string)
-                .unwrap_or_default();
+            return event_field_string(event, name);
         }
         return String::new();
     }
     if let Some(rest) = path.strip_prefix("event.") {
         if let Some(event) = &body.event {
-            return navigate_json(event, rest)
-                .map(json_to_string)
-                .unwrap_or_default();
+            return event_field_string(event, rest);
         }
         return String::new();
     }
@@ -780,12 +933,48 @@ fn render_rule_field(rest: &str, result: &EvaluationResult) -> String {
     }
 }
 
+/// The text of an event field, looked up the way the matcher looks it up
+/// ([`rsigma_eval::json_field`]); empty when the field is missing.
+///
+/// When the matcher's lookup finds nothing, a numeric segment indexes an
+/// array (`addresses.0` for `addresses[0]`), a form templates accepted before
+/// they shared the matcher's lookup.
+fn event_field_string(event: &serde_json::Value, path: &str) -> String {
+    if let Some(value) = rsigma_eval::json_field(event, path) {
+        return json_to_string(&value.to_json());
+    }
+    positional_index_path(event, path)
+        .map(json_to_string)
+        .unwrap_or_default()
+}
+
+/// Walk `path` by dot-separated segments, reading a numeric segment as an
+/// array index. Only a path with such a segment is walked.
+fn positional_index_path<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    if !path
+        .split('.')
+        .any(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let mut current = value;
+    for segment in path.split('.') {
+        match current {
+            serde_json::Value::Object(map) => current = map.get(segment)?,
+            serde_json::Value::Array(arr) => current = arr.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
 /// Navigate a JSON value by dotted path (`"a.b.c"`).
 ///
 /// Numeric segments index into arrays; everything else looks up object
-/// keys. Returns `None` on any miss. Mirrors the behaviour of
-/// [`crate::sources::TemplateExpander`]'s navigator so the two surfaces
-/// behave identically for operators.
+/// keys. Returns `None` on any miss.
 fn navigate_json<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     let mut current = value;
     for segment in path.split('.') {
@@ -894,6 +1083,9 @@ impl Enricher for TemplateEnricher {
     fn on_error(&self) -> OnError {
         self.on_error
     }
+    fn calls_out(&self) -> bool {
+        false
+    }
 
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
         let rendered = render_enricher_template(&self.template, result);
@@ -930,7 +1122,9 @@ mod tests {
                 matched_selections: vec!["selection".to_string()],
                 matched_fields: vec![FieldMatch::new(field, value)],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -1053,6 +1247,70 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed.as_object().unwrap().len(), 1);
         assert_eq!(parsed["user"], r#"a","admin":true,"x":"y"#);
+    }
+
+    fn render_json_field(template: &str, value: &str) -> String {
+        render_template_json(template, &detection("T", "f", serde_json::json!(value)))
+    }
+
+    #[test]
+    fn json_values_outside_a_string_cannot_add_keys() {
+        for value in [
+            r#"1, "admin": true"#,
+            r#"1} , {"x": 2"#,
+            "]",
+            "\"",
+            "1 ",
+            "01",
+            "0x10",
+            "NaN",
+            "",
+            "ünïcødé\n",
+        ] {
+            let body = render_json_field(r#"{"count": ${detection.fields.f}}"#, value);
+            let parsed: serde_json::Value = serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("{value:?} rendered {body}: {e}"));
+            assert_eq!(parsed.as_object().unwrap().len(), 1, "{value:?}: {body}");
+            assert_eq!(parsed["count"], serde_json::json!(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn json_scalars_outside_a_string_keep_their_type() {
+        for (value, expected) in [
+            ("42", serde_json::json!(42)),
+            ("-1.5e3", serde_json::json!(-1500.0)),
+            ("0", serde_json::json!(0)),
+            ("true", serde_json::json!(true)),
+            ("false", serde_json::json!(false)),
+            ("null", serde_json::Value::Null),
+        ] {
+            let body =
+                render_json_field(r#"[${detection.fields.f}, "${detection.fields.f}"]"#, value);
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed, serde_json::json!([expected, value]), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn json_value_after_a_backslash_stays_inside_its_string() {
+        let value = r#"", "admin": true, "x": ""#;
+        let body = render_json_field(r#"{"a": "\${detection.fields.f}"}"#, value);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 1, "{body}");
+        assert_eq!(parsed["a"], serde_json::json!(format!("\\{value}")));
+    }
+
+    #[test]
+    fn json_templates_that_are_not_documents_keep_escaping_content() {
+        assert_eq!(
+            render_json_field("text=${detection.fields.f}", "a\"b"),
+            r#"text=a\"b"#
+        );
+        assert_eq!(
+            render_json_field("${detection.fields.f}", "a\"b"),
+            r#"a\"b"#
+        );
     }
 
     fn render_url_field(value: &str) -> String {

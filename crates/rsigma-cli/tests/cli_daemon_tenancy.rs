@@ -1,7 +1,7 @@
 //! End-to-end multi-tenant isolation: startup refusals, ingest binding, and
 //! API scoping.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -562,6 +562,148 @@ fn an_all_tenants_write_is_audited_under_its_target_tenant() {
     }
 }
 
+const B_OPERATOR: &str = "tenant-b-operator-0123456789abcdef01";
+
+/// Spawn the daemon from the tenancy config after `edit`, with a tenant-b
+/// operator token and the triage feedback loop on.
+fn spawn_edited(dir: &Path, edit: impl Fn(String) -> String, extra_args: &[&str]) -> DaemonProcess {
+    let config = tenancy_config(dir, "")
+        .replace(
+            "        - name: admin\n",
+            "        - name: b-operator\n          role: operator\n          token_env: B_OPERATOR\n          tenant: tenant-b\n        - name: admin\n",
+        )
+        .replace(
+            "  alert_pipeline:",
+            "  dispositions:\n    enabled: true\n  alert_pipeline:",
+        );
+    let config = edit(config);
+    assert!(config.contains("B_OPERATOR") && config.contains("dispositions:"));
+    let config = temp_file(".yaml", &config);
+    let config_path = config.path().to_str().unwrap().to_string();
+    let mut args = vec![
+        "engine",
+        "daemon",
+        "--config",
+        &config_path,
+        "--api-addr",
+        "127.0.0.1:0",
+    ];
+    args.extend_from_slice(extra_args);
+    DaemonProcess::spawn_with_env(
+        &args,
+        &[
+            ("A_INGEST", A_INGEST),
+            ("B_INGEST", B_INGEST),
+            ("A_OPERATOR", A_OPERATOR),
+            ("B_OPERATOR", B_OPERATOR),
+            ("ADMIN", ADMIN),
+        ],
+    )
+}
+
+#[test]
+fn a_rule_only_another_tenant_runs_is_refused_like_an_unknown_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = spawn_edited(
+        dir.path(),
+        |config| {
+            config.replace(
+                "    - shared\n",
+                "    - name: shared\n      tenants: [tenant-a]\n",
+            )
+        },
+        &[],
+    );
+    let dispositions = daemon.url("/api/v1/dispositions");
+    let post = |token: &str, rule: &str| {
+        let body = format!(r#"{{"rule_id":"{rule}","verdict":"false_positive"}}"#);
+        let (status, body) = http_post_bearer(&dispositions, token, &body);
+        (status, body)
+    };
+
+    let unknown = post(B_OPERATOR, "bogus-rule");
+    let other_tenant = post(B_OPERATOR, "login-rule");
+    assert_eq!(unknown.0, 200, "{}", unknown.1);
+    assert_eq!(
+        other_tenant,
+        (unknown.0, unknown.1.replace("bogus-rule", "login-rule")),
+        "tenant B cannot tell tenant A's rule from a made-up id"
+    );
+    let (status, view) = http_get_bearer(&dispositions, B_OPERATOR);
+    assert_eq!(status, 200);
+    assert!(view.contains("\"rules\":[]"), "{view}");
+
+    let (status, accepted) = post(A_OPERATOR, "login-rule");
+    assert_eq!(status, 200);
+    assert!(accepted.contains("\"accepted\":1"), "{accepted}");
+}
+
+fn audit_entries(daemon: &DaemonProcess, token: &str, query: &str) -> Vec<serde_json::Value> {
+    let (status, body) = http_get_bearer(&daemon.url(&format!("/api/v1/audit{query}")), token);
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn an_audit_flood_aimed_at_many_tenants_keeps_other_tokens_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let daemon = spawn_edited(
+        dir.path(),
+        |config| {
+            config.replace(
+                "    addr: 127.0.0.1:0\n",
+                "    addr: 127.0.0.1:0\n    audit:\n      max_entries: 20\n",
+            )
+        },
+        &["--state-db", db.to_str().unwrap()],
+    );
+    let silences = daemon.url("/api/v1/silences");
+    for _ in 0..3 {
+        let (status, body) =
+            http_post_bearer(&silences, A_OPERATOR, &bounded_silence_for("tenant-a"));
+        assert_eq!(status, 201, "{body}");
+    }
+    for i in 0..60 {
+        let (status, body) = http_post_bearer(
+            &silences,
+            ADMIN,
+            &bounded_silence_for(&format!("made-up-{i}")),
+        );
+        assert_eq!(status, 201, "{body}");
+    }
+
+    let rows = poll_until(Duration::from_secs(5), || {
+        let rows = audit_entries(&daemon, ADMIN, "?limit=100");
+        (rows.len() == 20).then_some(rows)
+    })
+    .expect("the audit table holds max_entries rows");
+    assert!(
+        rows.iter()
+            .filter(|row| row["token"] == "admin")
+            .all(|row| row.get("tenant").is_none()),
+        "a write aimed at a tenant nobody configured records no tenant: {rows:?}"
+    );
+    assert_eq!(
+        audit_entries(&daemon, A_OPERATOR, "").len(),
+        3,
+        "the flood evicts only the flooding token's rows"
+    );
+    assert!(audit_entries(&daemon, ADMIN, "?tenant=made-up-59").is_empty());
+
+    let (status, body) = http_post_bearer(&silences, ADMIN, &bounded_silence_for("tenant-b"));
+    assert_eq!(status, 201, "{body}");
+    let attributed = poll_until(Duration::from_secs(5), || {
+        let rows = audit_entries(&daemon, ADMIN, "?tenant=tenant-b");
+        (rows.len() == 1).then_some(rows)
+    })
+    .expect("a write aimed at a configured tenant is audited under it");
+    assert_eq!(attributed[0]["token"], "admin");
+}
+
 #[test]
 fn an_all_tenants_silence_without_a_tenant_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -876,4 +1018,299 @@ fn tenant_metrics_are_exported() {
         body.contains("rsigma_tenant_quota_evictions_total"),
         "{body}"
     );
+}
+
+/// Two rulesets over the same rules, one bound to each tenant, with differently
+/// overlaid documentation for the detection and the correlation.
+fn per_tenant_rulesets_config(dir: &Path) -> String {
+    for (name, variant) in [("a", "Variant A"), ("b", "Variant B")] {
+        std::fs::write(
+            dir.join(format!("overlay-{name}.yml")),
+            format!(
+                "- id: login-rule\n  set:\n    description: {variant} login documentation\n- id: many-logins\n  set:\n    description: {variant} correlation documentation\n"
+            ),
+        )
+        .unwrap();
+    }
+    let config = tenancy_config(dir, "");
+    let rules_source = format!("    sources: [\"{}\"]\n", yaml_path(&dir.join("rules")));
+    let rulesets = format!(
+        "rulesets:\n  ra:\n{rules_source}    overlays:\n      - file: \"{}\"\n  rb:\n{rules_source}    overlays:\n      - file: \"{}\"\n",
+        yaml_path(&dir.join("overlay-a.yml")),
+        yaml_path(&dir.join("overlay-b.yml")),
+    );
+    let config = config
+        .replacen(&format!("rulesets:\n  shared:\n{rules_source}"), &rulesets, 1)
+        .replace(
+            "  rulesets:\n    - shared\n",
+            "  rulesets:\n    - name: ra\n      tenants: [tenant-a]\n    - name: rb\n      tenants: [tenant-b]\n",
+        );
+    assert!(config.contains("tenants: [tenant-b]"), "{config}");
+    config
+}
+
+fn spawn_per_tenant_rulesets(dir: &Path) -> (DaemonProcess, tempfile::NamedTempFile) {
+    let config = temp_file(".yaml", &per_tenant_rulesets_config(dir));
+    let daemon = DaemonProcess::spawn_with_env(
+        &[
+            "engine",
+            "daemon",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--api-addr",
+            "127.0.0.1:0",
+        ],
+        &[
+            ("A_INGEST", A_INGEST),
+            ("B_INGEST", B_INGEST),
+            ("A_OPERATOR", A_OPERATOR),
+            ("ADMIN", ADMIN),
+        ],
+    );
+    (daemon, config)
+}
+
+/// The id of the one open incident `token` sees, waiting for it to clear
+/// `group_wait`.
+fn only_incident(daemon: &DaemonProcess, token: &str, query: &str) -> String {
+    poll_until(Duration::from_secs(10), || {
+        let (status, body) =
+            http_get_bearer(&daemon.url(&format!("/api/v1/incidents{query}")), token);
+        if status != 200 {
+            return None;
+        }
+        let listed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        let incidents = listed["incidents"].as_array()?;
+        let incident = incidents.first()?;
+        (incidents.len() == 1 && incident["bundle_ready"] == serde_json::json!(true))
+            .then(|| incident["incident_id"].as_str().unwrap().to_string())
+    })
+    .expect("an open incident")
+}
+
+#[test]
+fn each_tenants_bundle_documents_only_its_own_ruleset_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_per_tenant_rulesets(dir.path());
+    let url = daemon.url("/api/v1/events");
+    for (token, user) in [(A_INGEST, "alice"), (B_INGEST, "bob")] {
+        for _ in 0..2 {
+            let (status, _) = http_post_bearer(&url, token, &event(user));
+            assert_eq!(status, 200);
+        }
+    }
+
+    let a = only_incident(&daemon, A_OPERATOR, "");
+    let b = only_incident(&daemon, ADMIN, "?tenant=tenant-b");
+    for (id, token, own, other) in [
+        (&a, A_OPERATOR, "Variant A", "Variant B"),
+        (&a, ADMIN, "Variant A", "Variant B"),
+        (&b, ADMIN, "Variant B", "Variant A"),
+    ] {
+        for format in ["json", "markdown"] {
+            let (status, body) = http_get_bearer(
+                &daemon.url(&format!("/api/v1/incidents/{id}/bundle?format={format}")),
+                token,
+            );
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(own), "{format}: {body}");
+            assert!(!body.contains(other), "{format}: {body}");
+            assert!(
+                !body.contains("differing documentation"),
+                "{format}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn correlation_definitions_of_another_tenants_ruleset_stay_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_per_tenant_rulesets(dir.path());
+    let url = daemon.url("/api/v1/events");
+    for (token, user) in [(A_INGEST, "alice"), (B_INGEST, "bob")] {
+        let (status, _) = http_post_bearer(&url, token, &event(user));
+        assert_eq!(status, 200);
+    }
+    // Both tenants have a live group once each event has been processed.
+    poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get_bearer(&daemon.url("/api/v1/correlations/state"), ADMIN);
+        let state: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (state["groups"].as_array()?.len() == 2).then_some(())
+    })
+    .expect("both tenants' correlation groups");
+
+    let rulesets_of = |body: &str, key: &str| -> Vec<String> {
+        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut names: Vec<String> = value[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["ruleset"].as_str().unwrap_or_default().to_string())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+
+    for path in [
+        "/api/v1/correlations",
+        "/api/v1/correlations/state",
+        "/api/v1/correlations/state?id=many-logins",
+        "/api/v1/correlations/state?group=bob",
+        "/api/v1/correlations/state?id=many-logins&group=alice",
+    ] {
+        let (status, body) = http_get_bearer(&daemon.url(path), A_OPERATOR);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert!(
+            !body.contains("rb") && !body.contains("bob"),
+            "{path}: {body}"
+        );
+        assert!(!body.contains("Variant B"), "{path}: {body}");
+        assert_eq!(rulesets_of(&body, "correlations"), ["ra"], "{path}: {body}");
+
+        let (status, body) = http_get_bearer(&daemon.url(path), ADMIN);
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(
+            rulesets_of(&body, "correlations"),
+            ["ra", "rb"],
+            "{path}: {body}"
+        );
+    }
+    let (_, body) = http_get_bearer(&daemon.url("/api/v1/correlations/state"), ADMIN);
+    assert_eq!(rulesets_of(&body, "groups"), ["ra", "rb"], "{body}");
+}
+
+/// Spawn the tenancy daemon with a state database, a one-second prune
+/// cadence, and `audit` under `daemon.api.audit`.
+fn spawn_with_audit(dir: &Path, audit: &str) -> (DaemonProcess, tempfile::NamedTempFile) {
+    let db = dir.join("state.db");
+    let config = tenancy_config(dir, "").replacen(
+        "  api:\n    addr: 127.0.0.1:0\n",
+        &format!("  api:\n    addr: 127.0.0.1:0\n    audit:\n{audit}"),
+        1,
+    );
+    assert!(config.contains("    audit:\n"), "{config}");
+    let config = temp_file(".yaml", &config);
+    let daemon = DaemonProcess::spawn_with_env(
+        &[
+            "engine",
+            "daemon",
+            "--config",
+            config.path().to_str().unwrap(),
+            "--api-addr",
+            "127.0.0.1:0",
+            "--state-db",
+            db.to_str().unwrap(),
+            "--state-save-interval",
+            "1",
+        ],
+        &[
+            ("A_INGEST", A_INGEST),
+            ("B_INGEST", B_INGEST),
+            ("A_OPERATOR", A_OPERATOR),
+            ("ADMIN", ADMIN),
+        ],
+    );
+    (daemon, config)
+}
+
+fn audit_rows(daemon: &DaemonProcess, query: &str) -> (u64, Vec<serde_json::Value>) {
+    let (status, body) = http_get_bearer(
+        &daemon.url(&format!("/api/v1/audit?limit=1000{query}")),
+        ADMIN,
+    );
+    assert_eq!(status, 200, "{body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    (
+        value["total"]
+            .as_u64()
+            .or_else(|| value["count"].as_u64())
+            .unwrap_or_default(),
+        value["entries"].as_array().unwrap().clone(),
+    )
+}
+
+#[test]
+fn one_tenant_writing_past_max_entries_keeps_every_other_principals_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_with_audit(
+        dir.path(),
+        "      max_entries: 20\n      rate_limit:\n        requests: 0\n",
+    );
+    let silences = daemon.url("/api/v1/silences");
+    for _ in 0..3 {
+        let (status, body) = http_post_bearer(&silences, ADMIN, &bounded_silence_for("tenant-b"));
+        assert_eq!(status, 201, "{body}");
+    }
+    let (status, _) = http_post_bearer(&daemon.url("/api/v1/reload"), ADMIN, "");
+    assert!(status == 200 || status == 429, "{status}");
+    for _ in 0..60 {
+        http_post_bearer(&silences, A_OPERATOR, &bounded_silence_for("tenant-a"));
+    }
+
+    // Rows land after the responses, one transaction each, so wait until the
+    // reload and all 63 silence writes are recorded.
+    let audit_metric = |name: &str| -> u64 {
+        let (status, body) = http_get_bearer(&daemon.url("/metrics"), ADMIN);
+        assert_eq!(status, 200);
+        body.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_default()
+    };
+    poll_until(Duration::from_secs(60), || {
+        (audit_metric("rsigma_audit_records_total ") >= 64).then_some(())
+    })
+    .expect("every audited write is recorded");
+    let (_, rows) = audit_rows(&daemon, "");
+    let a = rows.iter().filter(|r| r["tenant"] == "tenant-a").count();
+    assert_eq!(a, 16, "{rows:#?}");
+    let b: Vec<_> = rows.iter().filter(|r| r["tenant"] == "tenant-b").collect();
+    assert_eq!(b.len(), 3, "{rows:#?}");
+    assert!(b.iter().all(|r| r["token"] == "admin"));
+    let untenanted = rows
+        .iter()
+        .filter(|r| r["token"] == "admin" && r["tenant"].is_null())
+        .count();
+    assert_eq!(untenanted, 1, "{rows:#?}");
+    assert_eq!(rows.len(), 20, "{rows:#?}");
+    assert_eq!(
+        audit_metric("rsigma_audit_evicted_total{reason=\"max_entries\"} "),
+        44
+    );
+}
+
+#[test]
+fn a_token_over_the_audit_rate_limit_is_refused_and_summarised_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, _config) = spawn_with_audit(
+        dir.path(),
+        "      rate_limit:\n        requests: 3\n        per: 2s\n",
+    );
+    let silences = daemon.url("/api/v1/silences");
+    let mut refused = 0;
+    for _ in 0..10 {
+        let (status, body) =
+            http_post_bearer(&silences, A_OPERATOR, &bounded_silence_for("tenant-a"));
+        if status == 429 && body.contains("audited write rate limit") {
+            refused += 1;
+        }
+    }
+    assert!(refused >= 6, "{refused}");
+    // Another token is not held back by tenant A's limit.
+    let (status, body) = http_post_bearer(&silences, ADMIN, &bounded_silence_for("tenant-b"));
+    assert_eq!(status, 201, "{body}");
+
+    let summary = poll_until(Duration::from_secs(10), || {
+        let (_, rows) = audit_rows(&daemon, "&tenant=tenant-a");
+        rows.into_iter()
+            .find(|r| r["status"] == 429 && r["endpoint"] == "*")
+    })
+    .expect("a summary row for the refused writes");
+    assert_eq!(summary["token"], "a-operator");
+    assert_eq!(summary["rejected"].as_u64(), Some(refused));
+    let (_, rows) = audit_rows(&daemon, "&tenant=tenant-a");
+    let individual = rows.iter().filter(|r| r["endpoint"] != "*").count();
+    assert_eq!(individual as u64, 10 - refused, "{rows:#?}");
 }

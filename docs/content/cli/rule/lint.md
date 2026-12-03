@@ -28,7 +28,7 @@ For the narrative version with the full lint-rule catalog and CI patterns see [L
 
 | Flag | Description |
 |------|-------------|
-| `<PATH>` | Path to a Sigma rule file or a directory of rules (recursive). |
+| `<PATH>` | Path to a Sigma rule file or a directory of rules (recursive). Hidden directories are skipped, each real file is linted once, and links that resolve outside the directory are reported as `skipped_path` instead of being read, unless the global `--follow-external-links` is set ([Directory loading](../../reference/security.md#directory-loading)). {{ added "unreleased" }} |
 | `--exclude <GLOB>` | Exclude paths matching a glob (relative to `<PATH>`). Repeatable: `--exclude "config/**" --exclude "**/unsupported/**"`. |
 
 ### Output
@@ -39,7 +39,7 @@ The wire format and color resolution are controlled by the global `--output-form
 |------|---------|-------------|
 | `-v, --verbose` | off | Show details for all files, including those with zero findings. |
 
-The human-readable table renderer is the default when `--output-format` is unset; `rule lint` does not use the TTY-aware NDJSON fallback. When `--output-format` is set explicitly, the machine renderers take over:
+The human-readable table renderer is the default when `--output-format` is unset; `rule lint` does not use the TTY-aware NDJSON fallback. It writes control characters in messages and file paths (file headers, verbose `OK` lines, and `--fix` messages) as visible escapes such as `\x1b`, so a rule or file name cannot send escape sequences to the terminal. {{ added "unreleased" }} When `--output-format` is set explicitly, the machine renderers take over:
 
 | Format | What it emits |
 |--------|--------------|
@@ -60,22 +60,28 @@ The human-readable table renderer is the default when `--output-format` is unset
 | Flag | Description |
 |------|-------------|
 | `--disable <IDS>` | Disable specific lint rules. Comma-separated: `--disable missing_author,missing_description`. |
-| `--config <PATH>` | Path to a `.rsigma-lint.yml`. If unset, ancestors of `<PATH>` are searched. |
+| `--config <PATH>` | Path to a `.rsigma-lint.yml`. If unset, ancestors of `<PATH>` are searched, no higher than the working directory for a relative path or your home directory for an absolute one, and a discovered file above the checkout that another account could have written is skipped. {{ added "unreleased" }} |
 | `--tag-namespace <NS>` | Allow an additional tag namespace (repeatable). Tags using the given namespace no longer trigger `unknown_tag_namespace`. Example: `--tag-namespace myorg --tag-namespace internal`. |
 
 Inline `# rsigma-disable` and `# rsigma-disable-next-line` comments also work; see [Linting Rules: suppression](../../guide/linting-rules.md#suppression-three-tiers).
+
+### Pipelines
+
+| Flag | Description |
+|------|-------------|
+| `-p, --pipeline <PIPELINE>` | Processing pipeline for the [`unresolved_placeholder`](../../reference/lint-rules.md#unresolved_placeholder) check: a builtin name or a YAML file path (repeatable). Replaces the `pipelines:` list of the lint config. Without pipelines the check does not run. {{ added "unreleased" }} |
 
 ### Auto-fix
 
 | Flag | Description |
 |------|-------------|
-| `--fix` | Apply safe auto-fixes in place. Uses `yamlpath`/`yamlpatch` to preserve formatting and comments. |
+| `--fix` | Apply safe auto-fixes in place. Uses `yamlpath`/`yamlpatch` to preserve formatting and comments. Files that resolve outside the linted path, such as a symlinked rule or a file under a symlinked directory, are reported and left unchanged. {{ added "unreleased" }} Each fix lands on the YAML document of the file it was found in, renamed keys are quoted when YAML needs it, and a fix is kept only when the document then reads back as exactly that edit with no new parse error; any other fix is counted as failed and leaves the file as it was. {{ added "unreleased" }} Keys are found by the text YAML reads, whatever their style: plain, single-quoted with `''`, double-quoted with escapes, or an explicit `? ` key (including a block scalar), so a rename edits exactly that key and never another one with the same text between its quotes. {{ added "unreleased" }} |
 
 ### JSON schema validation
 
 | Flag | Description |
 |------|-------------|
-| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
+| `-s, --schema <SCHEMA>` | Validate each rule against a JSON schema. `default` downloads the official SigmaHQ schema (cached for 7 days), or pass a path to a local schema file. The download follows the `default` [egress policy](../../reference/security.md#cli-downloads) and the environment's proxy settings; a build without the `daemon` (or `ocsf`) feature fetches the fixed SigmaHQ URL directly and follows no redirects. {{ added "unreleased" }} Findings appear as the `schema_violation` lint rule and respect the suppression mechanisms. |
 
 ## Examples
 
@@ -88,6 +94,16 @@ rsigma rule lint rules/
 ```text
 Checked 1 file(s): 1 passed, 0 failed (0 error(s), 0 warning(s), 1 info(s))
 ```
+
+### Find placeholders a pipeline leaves for match time
+
+{{ added "unreleased" }}
+
+```bash
+rsigma rule lint rules/ -p pipelines/known-dcs.yml
+```
+
+Each `|expand` item whose placeholders `known-dcs.yml` does not define is reported as `unresolved_placeholder`.
 
 ### Stricter gate for shared repos
 

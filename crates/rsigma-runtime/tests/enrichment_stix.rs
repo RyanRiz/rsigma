@@ -16,7 +16,7 @@ use rsigma_runtime::{
     OnError, Scope, StixEnricher, StixEnricherQuery, build_enrichers_full,
 };
 use rstix::core::StixObjectKind;
-use rstix::store::{MemoryStore, StixStore};
+use rstix::store::{MemoryStore, StixStore, TextMatch};
 use serde_json::json;
 
 fn detection_with_hash(hash: &str) -> EvaluationResult {
@@ -35,7 +35,9 @@ fn detection_with_hash(hash: &str) -> EvaluationResult {
             matched_selections: vec!["sel".into()],
             matched_fields: vec![FieldMatch::new("Hash", json!(hash))],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -59,6 +61,7 @@ async fn stix_text_search_injects_indicator_objects() {
         StixEnricherQuery {
             stix_id: None,
             text_search: Some("${detection.fields.Hash}".into()),
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![StixObjectKind::from_type_str("indicator").unwrap()],
             max_results: 2,
@@ -98,6 +101,7 @@ async fn stix_templates_read_unmatched_fields_from_the_event() {
         StixEnricherQuery {
             stix_id: None,
             text_search: Some("${detection.fields.Hash}".into()),
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![StixObjectKind::from_type_str("indicator").unwrap()],
             max_results: 5,
@@ -118,6 +122,7 @@ async fn stix_templates_read_unmatched_fields_from_the_event() {
         StixEnricherQuery {
             stix_id: Some("${detection.fields.IndicatorId}".into()),
             text_search: None,
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![],
             max_results: 1,
@@ -154,6 +159,72 @@ async fn stix_templates_read_unmatched_fields_from_the_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stix_extract_binds_event_values_as_data() {
+    let extracts = [
+        ExtractExpr::Jq("[.[] | select(.id == \"${detection.fields.IndicatorId}\") | .id]".into()),
+        ExtractExpr::JsonPath("$[?@.id == '${detection.fields.IndicatorId}'].id".into()),
+        ExtractExpr::Cel(
+            "data.filter(o, o.id == '${detection.fields.IndicatorId}').map(o, o.id)".into(),
+        ),
+    ];
+    let wanted = "indicator--bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    for extract in extracts {
+        let enricher = StixEnricher::new(
+            "hash_lookup".into(),
+            EnricherKind::Detection,
+            "ids".into(),
+            StixEnricherQuery {
+                stix_id: None,
+                text_search: Some("indicator".into()),
+                text_match: TextMatch::Substring,
+                attack_technique: false,
+                type_filter: vec![StixObjectKind::from_type_str("indicator").unwrap()],
+                max_results: 10,
+            },
+            Some(extract.clone()),
+            None,
+            Duration::from_secs(5),
+            OnError::Skip,
+            Scope::default(),
+            populated_store(),
+        );
+        for value in [
+            "x\") or true or (\"",
+            "x\" or .id != \"",
+            "x' || true || '",
+            "x' || @.id != '",
+            "x') || o.id != ('",
+            "\\",
+            "ünïcødé\n",
+        ] {
+            let mut det = detection_with_hash("unused");
+            det.as_detection_mut().unwrap().matched_fields =
+                vec![FieldMatch::new("IndicatorId", json!(value))];
+            match enricher.enrich(&mut det).await {
+                Ok(()) => assert_eq!(
+                    det.header.enrichments.unwrap()["ids"],
+                    json!([]),
+                    "{extract:?} with {value:?}"
+                ),
+                Err(e) => assert!(
+                    matches!(e.kind, EnrichErrorKind::Miss(_)),
+                    "{extract:?} with {value:?}: {e}"
+                ),
+            }
+        }
+        let mut det = detection_with_hash("unused");
+        det.as_detection_mut().unwrap().matched_fields =
+            vec![FieldMatch::new("IndicatorId", json!(wanted))];
+        enricher.enrich(&mut det).await.unwrap();
+        let ids = det.header.enrichments.unwrap()["ids"].clone();
+        assert!(
+            ids == json!([wanted]) || ids == json!(wanted),
+            "{extract:?}: {ids}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stix_attack_technique_finds_attack_pattern_by_external_id() {
     let bundle = rstix::parse_bundle(include_str!(
         "../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"
@@ -168,6 +239,7 @@ async fn stix_attack_technique_finds_attack_pattern_by_external_id() {
         StixEnricherQuery {
             stix_id: None,
             text_search: None,
+            text_match: TextMatch::Substring,
             attack_technique: true,
             type_filter: vec![StixObjectKind::from_type_str("attack-pattern").unwrap()],
             max_results: 1,
@@ -241,6 +313,7 @@ async fn stix_enricher_skips_correlation_results_for_detection_kind() {
         StixEnricherQuery {
             stix_id: None,
             text_search: Some("644bf17e482f443f763b0b7355b14372".into()),
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![],
             max_results: 1,
@@ -272,7 +345,9 @@ async fn stix_enricher_skips_correlation_results_for_detection_kind() {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }];
     pipeline.run(&mut results).await;
     assert!(results[0].header.enrichments.is_none());
@@ -287,6 +362,7 @@ async fn stix_query_with_no_objects_is_a_miss() {
         StixEnricherQuery {
             stix_id: None,
             text_search: Some("${detection.fields.Hash}".into()),
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![StixObjectKind::from_type_str("indicator").unwrap()],
             max_results: 1,
@@ -316,6 +392,7 @@ async fn stix_extract_returning_null_is_a_miss() {
         StixEnricherQuery {
             stix_id: None,
             text_search: Some("${detection.fields.Hash}".into()),
+            text_match: TextMatch::Substring,
             attack_technique: false,
             type_filter: vec![StixObjectKind::from_type_str("indicator").unwrap()],
             max_results: 1,

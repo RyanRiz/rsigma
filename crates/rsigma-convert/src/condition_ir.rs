@@ -90,7 +90,10 @@ pub fn convert_ir_condition(
 pub(crate) fn ir_err(e: rsigma_ir::IrError) -> ConvertError {
     use rsigma_ir::IrError;
     match e {
-        IrError::InvalidModifiers(m) => ConvertError::UnsupportedModifier(m),
+        IrError::InvalidModifiers(m)
+        | IrError::Parser(rsigma_parser::SigmaParserError::WindashBudget(m)) => {
+            ConvertError::UnsupportedModifier(m)
+        }
         IrError::IncompatibleValue(m) | IrError::ExpectedNumeric(m) => {
             ConvertError::UnsupportedValue(m)
         }
@@ -99,13 +102,39 @@ pub(crate) fn ir_err(e: rsigma_ir::IrError) -> ConvertError {
 }
 
 /// Lower a rule to the IR that conversion walks, with encoding modifiers
-/// expanded into plain matches.
+/// expanded into plain matches on fields. Keywords keep them, since a
+/// keyword term that is a base64 fragment renders differently.
 pub(crate) fn lower_rule_for_conversion(rule: &SigmaRule) -> Result<IrRule> {
     let mut ir =
         rsigma_ir::lower_rule(rule, &rsigma_ir::LowerOptions::default()).map_err(ir_err)?;
-    rsigma_ir::encoding::expand_encoded_detections(&mut ir.detections).map_err(ir_err)?;
+    ir.detections
+        .values_mut()
+        .try_for_each(expand_field_encodings)
+        .map_err(ir_err)?;
     Ok(ir)
 }
+
+fn expand_field_encodings(det: &mut IrDetection) -> std::result::Result<(), rsigma_ir::IrError> {
+    match det {
+        IrDetection::AllOf(items) => items
+            .iter_mut()
+            .filter(|item| item.field.is_some())
+            .try_for_each(|item| rsigma_ir::encoding::expand_encoded_matcher(&mut item.matcher)),
+        IrDetection::AnyOf(dets) | IrDetection::And(dets) => {
+            dets.iter_mut().try_for_each(expand_field_encodings)
+        }
+        IrDetection::Keywords(_) => Ok(()),
+        // A field-less item in an array body compares the array member.
+        IrDetection::ArrayMatch { body, .. } => rsigma_ir::encoding::expand_encoded_detection(body),
+        IrDetection::Conditional { named, .. } => {
+            named.values_mut().try_for_each(expand_field_encodings)
+        }
+    }
+}
+
+/// Conversion state key holding the index of the condition being converted
+/// among the rule's conditions.
+pub(crate) const CONDITION_INDEX_STATE: &str = "_condition_index";
 
 /// Fresh state for converting one condition of a rule.
 pub(crate) fn condition_state(
@@ -139,12 +168,29 @@ pub(crate) fn convert_lowered_rule(
     output_format: &str,
     pipeline_state: &PipelineState,
 ) -> Result<Vec<String>> {
+    convert_lowered_rule_inspecting(backend, rule, ir, output_format, pipeline_state, |_| Ok(()))
+}
+
+/// [`convert_lowered_rule`], handing each condition's final state to
+/// `inspect` once its query is finalized.
+pub(crate) fn convert_lowered_rule_inspecting(
+    backend: &dyn Backend,
+    rule: &SigmaRule,
+    ir: &IrRule,
+    output_format: &str,
+    pipeline_state: &PipelineState,
+    mut inspect: impl FnMut(&ConversionState) -> Result<()>,
+) -> Result<Vec<String>> {
     let mut queries = Vec::with_capacity(ir.conditions.len());
     for (idx, cond) in ir.conditions.iter().enumerate() {
         let mut state = condition_state(pipeline_state, output_format);
+        state
+            .processing_state
+            .insert(CONDITION_INDEX_STATE.to_string(), idx.into());
         let query = convert_ir_condition(backend, cond, &ir.detections, &mut state)?;
         let finished = backend.finish_query(rule, query, &state)?;
         let finalized = backend.finalize_query(rule, finished, idx, &state, output_format)?;
+        inspect(&state)?;
         queries.push(finalized);
     }
     Ok(queries)

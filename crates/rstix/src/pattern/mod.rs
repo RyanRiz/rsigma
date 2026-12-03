@@ -18,6 +18,9 @@ pub use context::{ObservationContext, TimestampedObservation};
 pub use error::{PatternError, PatternMatchError};
 pub use lexer::{MAX_OBSERVATIONS, MAX_PATTERN_BYTES};
 pub use observables::{ObservableExtraction, ObservableKind, SimpleObservable, UnsupportedReason};
+pub use security::{
+    MATCHES_REGEX_CACHE_BYTES_GLOBAL, MAX_EVAL_STEPS, MAX_PATH_TARGETS, MAX_REF_DEREFERENCES,
+};
 
 use crate::core::ScoKind;
 use crate::model::Bundle;
@@ -25,6 +28,11 @@ use crate::model::sco::ScoObject;
 use crate::model::sdo::ObservedData;
 
 /// A parsed and type-checked STIX pattern syntax tree.
+///
+/// Evaluation keeps the `MATCHES` regexes it compiles in one cache shared by
+/// every pattern in the process, bounded by
+/// [`MATCHES_REGEX_CACHE_BYTES_GLOBAL`], so later evaluations of any pattern
+/// with the same regex reuse them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pattern {
     ast: PatternAst,
@@ -166,6 +174,11 @@ pub fn compile_matches_regex(pattern: &str) -> Result<regex::Regex, PatternMatch
 
 /// Maximum compiled regex size enforced during `MATCHES` evaluation.
 pub const MATCHES_REGEX_SIZE_LIMIT: usize = security::REGEX_SIZE_LIMIT;
+
+#[doc(hidden)]
+pub fn matches_regex_cache_usage() -> (usize, usize) {
+    security::cache_usage()
+}
 
 #[doc(hidden)]
 pub fn test_pattern_match_error_unsupported_operator_like() -> PatternMatchError {

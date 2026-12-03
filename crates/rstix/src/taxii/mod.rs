@@ -13,6 +13,8 @@ mod dns;
 mod envelope;
 mod error;
 mod filter;
+#[doc(hidden)]
+pub mod fuzzing;
 mod headers;
 #[cfg(feature = "store")]
 mod ingest;
@@ -48,8 +50,8 @@ pub use filter::{
 pub use headers::{TaxiiPageHeaders, TaxiiPaged};
 #[cfg(feature = "store")]
 pub use ingest::{
-    DEFAULT_INGEST_BUNDLE_ID, IngestError, IngestOptions, IngestReport, ingest_collection,
-    ingest_collection_with_bundle_id,
+    DEFAULT_INGEST_BUNDLE_ID, DEFAULT_MAX_OBJECTS_PER_SYNC, DEFAULT_MAX_PAGES_PER_SYNC,
+    IngestError, IngestOptions, IngestReport, ingest_collection, ingest_collection_with_bundle_id,
 };
 #[cfg(all(feature = "store", feature = "validate"))]
 pub use ingest::{IngestValidationFailure, IngestValidationReport};
