@@ -80,7 +80,7 @@ These flags work with every subcommand, mirroring how `--log-format` does, and t
 
 ## Subcommands
 
-Commands are grouped into noun-led groups: `engine` (eval/explain/classify/discover-schemas/status/incidents/tap/tail/daemon), `rule` (parse/validate/lint/fmt/fields/draft/tune/reverse/doc/test/backtest/coverage/scorecard/visibility/hygiene/condition/stdin/migrate-sources), `backend` (convert/targets/formats), `pipeline` (diff/resolve), `ruleset` (list/show/build/diff), `hunt` (run), `mcp` (serve, `mcp` feature), `config` (init/validate/show/schema/path/reload), and `taxii` (sync/store, `taxii-sync` feature).
+Commands are grouped into noun-led groups: `engine` (eval/explain/classify/discover-schemas/status/incidents/tap/tail/daemon), `rule` (parse/validate/lint/fmt/fields/draft/tune/reverse/doc/test/backtest/coverage/scorecard/visibility/hygiene/condition/stdin/migrate-sources), `backend` (convert/targets/formats), `pipeline` (diff/resolve), `ruleset` (list/show/build/diff), `hunt` (run), `mcp` (serve, `mcp` feature), `config` (init/validate/show/schema/path/reload), and `taxii` (sync/store, `taxii-sync` feature). The standalone `completions` command prints a shell completion script.
 
 ### `hunt run`: Execute converted rules against a PostgreSQL archive
 
@@ -127,7 +127,7 @@ A running daemon can also poll a collection itself. `type: taxii`, and `format: 
 
 ### `config`: YAML configuration
 
-Both `engine daemon` and `engine eval` accept their settings via a YAML config file in addition to CLI flags and environment variables. Precedence is **CLI flag > env > project file > user file > system file > compiled default**, applied per leaf (a project `.rsigmarc` that only sets `eval.rules` does not erase the rest of the user config). Project files cannot set security-sensitive keys such as `mcp.daemon_url` or `mcp.allow_operate_writes`; those are ignored with a warning and read only from `--config`, the user or system config, the environment, or flags. See [Project config trust](https://rsigma.io/reference/configuration/#project-config-trust).
+Both `engine daemon` and `engine eval` accept their settings via a YAML config file in addition to CLI flags and environment variables. Precedence is **CLI flag > env > project file > user file > system file > compiled default**, applied per leaf (a project `.rsigmarc` that only sets `eval.rules` does not erase the rest of the user config). Project files cannot set security-sensitive keys such as `mcp.daemon_url`, `mcp.allow_operate_writes`, or a URL for `coverage.atomics` or `scorecard.metrics`; those are ignored with a warning and read only from `--config`, the user or system config, the environment, or flags. See [Project config trust](https://rsigma.io/reference/configuration/#project-config-trust).
 
 ```bash
 # Scaffold a commented template at ./rsigma.yaml.
@@ -151,7 +151,21 @@ rsigma config reload
 
 `engine daemon`, `engine eval`, `rule backtest`, `rule coverage`, `rule scorecard`, `rule visibility`, `rule doc`, and `rule hygiene` also support `--config <PATH>` (load only that file) and `--dry-run` (print the effective section and exit `0`).
 
-Discovery walks: `/etc/rsigma/config.yaml` → `~/.config/rsigma/config.yaml` → nearest `.rsigmarc` (walked up from CWD) → `./rsigma.yaml`. Override with `--config`. The project files (`.rsigmarc` and `./rsigma.yaml`) cannot set security-sensitive keys such as `daemon.enrichers`, `daemon.output.sinks`, `daemon.api.auth`, or `mcp.daemon_url`; rsigma ignores them with a warning, and they resolve from `--config`, the user or system file, environment variables, or flags. The full schema, environment-variable scheme (`RSIGMA_<SECTION>__<KEY>`), and secrets policy live in the [Configuration Reference](https://rsigma.io/reference/configuration/).
+Discovery walks: `/etc/rsigma/config.yaml` (`%ProgramData%\rsigma\config.yaml` on Windows) → `~/.config/rsigma/config.yaml` → nearest `.rsigmarc` (walked up from CWD, no further than the repository root, `$HOME`, or the current filesystem) → `./rsigma.yaml`. A discovered file is read only when it and its directory belong to you or an administrator and other accounts cannot write it; otherwise it is skipped with a warning. Override with `--config`, which is read as given. `rsigma config path` lists every location searched. The project files (`.rsigmarc` and `./rsigma.yaml`) cannot set security-sensitive keys such as `daemon.enrichers`, `daemon.output.sinks`, `daemon.api.auth`, `daemon.state.db`, or `mcp.daemon_url`; rsigma ignores them with a warning, and they resolve from `--config`, the user or system file, environment variables, or flags. Outputs a project file names stay inside the project and out of `.git`, replace only files that already hold rsigma output, and cannot make `backend build` run sigma-cli with values the project chose unless the operator allows it. The full schema, environment-variable scheme (`RSIGMA_<SECTION>__<KEY>`), and secrets policy live in the [Configuration Reference](https://rsigma.io/reference/configuration/).
+
+### `completions`: Shell completion scripts
+
+Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish. Without an argument the shell comes from the `SHELL` environment variable.
+
+```bash
+# Load completions in every new bash shell (add to ~/.bashrc).
+source <(rsigma completions bash)
+
+# Install for fish.
+rsigma completions fish > ~/.config/fish/completions/rsigma.fish
+```
+
+See [`rsigma completions`](https://rsigma.io/cli/completions/) for where each shell loads the script from.
 
 ### `rule parse`: Parse a single rule
 
@@ -191,7 +205,7 @@ rsigma rule validate rules/ -p pipe.yml --source sources.yml --resolve-sources  
 
 ### `rule lint`: Lint rules against the Sigma specification
 
-Run 91 built-in lint rules with optional JSON schema validation.
+Run 97 built-in lint rules with optional JSON schema validation.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -297,6 +311,9 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--api-token-env` | string | none | Require bearer-token auth on the API; the named environment variable holds the single accepted token (full admin permissions). For per-token roles and granular `resource:action` permissions use the `daemon.api.auth` config block instead (mutually exclusive). `GET /healthz` and `GET /readyz` stay open. |
 | `--allow-plaintext` | flag | `false` | Permit plaintext on a non-loopback `--api-addr`. Loopback and `unix://` always allow plaintext. |
 | `--allow-unauthenticated` | flag | `false` | Permit an unauthenticated API on a non-loopback `--api-addr`. Without it, a public bind needs bearer tokens or `--tls-client-ca`. |
+| `--api-allowed-host` | string (repeatable) | none | Accept this `Host` header value on a TCP API listener, in addition to `localhost`, `127.0.0.1`, `::1`, and a specific bind IP. `*` accepts every host and needs every route except `/healthz` and `/readyz` to require a token or client certificate, so it is refused with `anonymous_permissions`. Requests whose `Origin` names another site get `403` either way (config: `daemon.api.allowed_hosts`) |
+| `--api-max-connections` | integer | `1024` | Open API connections served at once (config: `daemon.api.max_connections`) |
+| `--api-read-timeout` | duration | `30s` | Time allowed for a client's first bytes, each request head, and each request-body chunk (config: `daemon.api.read_timeout`) |
 | `--suppress` | string | none | Suppression window for correlation alerts (e.g. `5m`, `1h`) |
 | `--action` | string | none | `alert` or `reset`, the action taken after correlation fires |
 | `--emit-detections` | flag | `false` | Emit detection and correlation matches that only feed correlations |
@@ -324,6 +341,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--clear-state` | flag | `false` | Clear correlation state on startup (conflicts with `--keep-state`) |
 | `--keep-state` | flag | `false` | Force restore correlation state on startup, even during replay (conflicts with `--clear-state`) |
 | `--timestamp-fallback` | string | `"wallclock"` | `wallclock` (substitute current time) or `skip` (omit from correlation) when events lack parseable timestamps |
+| `--max-future-skew` | duration | **5m** | How far an event timestamp may be ahead of the wall clock; events further ahead skip correlation, a smaller lead is clamped (`daemon.correlation.max_future_skew`) |
 | `--source` | repeatable | `[]` | External source file(s) or directory of source files. Loads dynamic source declarations independently of pipeline files. See [External source files](#external-source-files) |
 | `--allow-remote-include` | flag | `false` | Allow `include` directives in dynamic pipelines to reference remote (HTTP/NATS) sources. Local sources (file/command) are always permitted |
 | `--strict-rules` | flag | `false` | Refuse to load a rule set in which any rule fails to parse. Without it, rules that fail to parse are skipped and only a load in which every rule fails is refused. A refused startup load exits with code 2; a refused reload keeps the current rules |
@@ -341,7 +359,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--nats-user` | string | none | Username (requires `--nats-password`, env: `NATS_USER`) |
 | `--nats-password` | string | none | Password (requires `--nats-user`, env: `NATS_PASSWORD`) |
 | `--nats-nkey` | string | none | NKey seed (env: `NATS_NKEY`) |
-| `--nats-tls-cert` | path | none | Client certificate for mutual TLS (requires `--nats-tls-key`) |
+| `--nats-tls-cert` | path | none | Client certificate for mutual TLS (requires `--nats-tls-key`); also requires TLS on NATS connections |
 | `--nats-tls-key` | path | none | Client private key for mutual TLS (requires `--nats-tls-cert`) |
 | `--nats-require-tls` | flag | `false` | Require TLS on NATS connections |
 
@@ -354,6 +372,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--tls-key-password` | string | none | Password for an encrypted `--tls-key` (env: `RSIGMA_TLS_KEY_PASSWORD`). Currently rejected with a clear hint pointing at `openssl rsa` for offline decryption. |
 | `--tls-client-ca` | path | none | PEM bundle of trusted CAs for inbound client certificate verification (mTLS). |
 | `--tls-min-version` | string | `"1.3"` | Minimum TLS protocol version: `1.2` or `1.3`. |
+| `--tls-handshake-timeout` | duration | `10s` | Time allowed to complete the TLS handshake. Handshakes run off the accept path, at most 256 at once (config: `daemon.api.tls.handshake_timeout`) |
 
 Every build refuses to start on a non-loopback TCP `--api-addr` without `--tls-cert`/`--tls-key` or an explicit `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or an explicit `--allow-unauthenticated`. With TLS configured, the same socket serves HTTP REST, `/metrics`, OTLP/HTTP, and OTLP/gRPC over a single TLS connection via ALPN (advertises both `h2` and `http/1.1`). Crypto provider is `aws-lc-rs`, matching the NATS client TLS path. Certificate hot-reload is cross-platform: any of the hot-reload triggers below re-reads the cert/key from disk and atomically swaps the active `rustls::ServerConfig` via `Arc<ArcSwap<…>>` without dropping inflight TLS connections.
 
@@ -515,6 +534,7 @@ The first three triggers all funnel through one debounced reload task that re-re
 | `rsigma_correlation_rules_loaded` | gauge | | Number of correlation rules loaded |
 | `rsigma_rule_parse_errors` | gauge | | Rule documents that failed to parse and were skipped in the loaded rule set |
 | `rsigma_correlation_state_entries` | gauge | | Active correlation state entries |
+| `rsigma_correlation_future_events_skipped_total` | counter | | Events skipped for correlation because their timestamp was further ahead of the wall clock than `max_future_skew` |
 | `rsigma_reloads_total` | counter | | Total rule reload attempts |
 | `rsigma_reloads_failed_total` | counter | | Failed rule reload attempts |
 | `rsigma_event_processing_seconds` | histogram | | Per-event processing latency |
@@ -537,6 +557,7 @@ The first three triggers all funnel through one debounced reload task that re-re
 | `rsigma_otlp_errors_total` | counter | `transport`, `reason` | OTLP request errors (requires `daemon-otlp`) |
 | `rsigma_tls_certificate_expiry_seconds` | gauge | | Seconds until the active TLS server certificate's `not_after` (signed; negative once expired). Requires `daemon-tls` |
 | `rsigma_tls_active_connections` | gauge | | Currently active TLS-terminated connections on the API listener (requires `daemon-tls`) |
+| `rsigma_tls_handshake_failures_total` | counter | `reason` | TLS handshakes that timed out or failed (requires `daemon-tls`) |
 
 The per-rule labeled counters (`_by_rule_total`) enable per-rule alerting in Grafana or other Prometheus-based tools. A single PromQL query like `increase(rsigma_detection_matches_by_rule_total[5m]) > 0` produces separate alert instances for each `{rule_title, level}` combination. The aggregate counters (`_total`) remain for lightweight total-throughput monitoring.
 
@@ -1183,7 +1204,7 @@ rsigma rule migrate-sources -p pipeline.yml -o sources.yml --dry-run         # p
 All subcommands that accept a directory path scan recursively for `.yml` and `.yaml` files only.
 
 - **Rule loading:** Files are parsed individually; parse errors are accumulated (not fatal). Rules, correlations, and filters from all files are merged into a single collection.
-- **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`. The `--config` flag overrides auto-discovery.
+- **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`, no higher than the working directory for a relative path or `$HOME` and the current filesystem for an absolute one. A config above the checkout being linted is skipped when another account could have written it. The `--config` flag overrides auto-discovery.
 
 ## Event Input Modes
 
@@ -1417,9 +1438,12 @@ The config is hot-reloaded on `SIGHUP`, on file-watcher changes, and on `POST /a
 ### Config schema
 
 ```yaml
-# Bound on concurrent enrichment chains across all results in a batch.
-# Defaults to 16 if omitted.
+# Detections enriched at once, across batches. Defaults to 16 if omitted.
 max_concurrent_enrichments: 16
+# How long a timed-out or failed http, dns, or command request is remembered,
+# so later detections with the same request fail fast. Defaults to 60s; 0s
+# turns it off.
+failure_cache_ttl: 60s
 
 enrichers:
   - id: <unique-string>            # required, used as a Prometheus label
@@ -1541,7 +1565,7 @@ The decision matrix:
 
 ### `http`: per-result HTTP fetch with optional response cache
 
-Per-result `reqwest` request with template-expanded URL, headers, and optional body. Parses the response as JSON, optionally sliced by an `extract` expression. The optional response cache is keyed on `(method, url, body_hash)` with a configurable TTL; mandatory in practice for any rate-limited API.
+Per-result `reqwest` request with template-expanded URL, headers, and optional body. Parses the response as JSON, optionally sliced by an `extract` expression. The optional response cache is keyed on the exact `(method, url, body, headers)` with a configurable TTL; mandatory in practice for any rate-limited API.
 
 ```yaml
 - id: hash_virustotal
@@ -1584,8 +1608,8 @@ Per-result `tokio::process::Command` invocation with template-expanded argv and 
   inject_field: ip_reputation
   command:
     - "/usr/local/bin/check-ip-rep"
-    - "${detection.fields.SourceIp}"
   env:
+    SOURCE_IP: "${detection.fields.SourceIp}"
     REP_LOCAL_DB: "/var/lib/iprep.db"
   output: json                     # json (default) | raw
   timeout: 3s
@@ -1863,13 +1887,17 @@ A miss without `default` logs at debug level (`Enricher found no data`). A miss 
 
 ### Metrics
 
-The enrichment pipeline reports thirteen Prometheus metrics:
+The enrichment pipeline reports seventeen Prometheus metrics:
 
 | Metric | Labels | Description |
 |---|---|---|
-| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`. A miss that is skipped or injected as `null` reports `miss` |
+| `rsigma_enrichment_total` | `enricher_id`, `kind`, `status` | Per-call outcome counter; `status` is `success`/`skip`/`error`/`timeout`/`miss`/`drop`/`skipped`/`shed`. A miss that is skipped or injected as `null` reports `miss`; `skipped` is a call an open circuit breaker did not make, and `shed` one that got no free slot in time |
 | `rsigma_enrichment_duration_seconds` | `enricher_id`, `kind` | Per-enricher latency histogram |
 | `rsigma_enrichment_queue_depth` | none | Pending enrichment calls (sum across both kinds) |
+| `rsigma_enrichment_short_circuits_total` | `enricher_id` | Enricher calls not made because the same request was in flight, recently failed, or the circuit breaker was open |
+| `rsigma_enrichment_circuit_open` | `enricher_id` | `1` while the enricher's circuit breaker is open and skipping its calls, `0` when closed |
+| `rsigma_enrichment_circuit_opens_total` | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe |
+| `rsigma_enrichment_shed_total` | `enricher_id` | Detections delivered without the enricher because no call slot or sink enrichment slot came free within the queue timeout |
 | `rsigma_enrichment_http_cache_hits_total` | `enricher_id` | HTTP enricher response-cache hits |
 | `rsigma_enrichment_http_cache_misses_total` | `enricher_id` | HTTP enricher response-cache misses |
 | `rsigma_enrichment_http_cache_expirations_total` | `enricher_id` | HTTP enricher response-cache entries evicted on expiry |
@@ -1881,7 +1909,7 @@ The enrichment pipeline reports thirteen Prometheus metrics:
 | `rsigma_enrichment_dns_cache_misses_total` | `enricher_id` | DNS queries that went to a nameserver, including every query when caching is disabled |
 | `rsigma_enrichment_dns_queries_total` | `enricher_id`, `result` (`answer`, `no_records`, `error`) | Upstream DNS query results; `error` covers SERVFAIL, refused, I/O, and the resolver's own timeout |
 
-The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention. Every label combination, including the MMDB hit and miss `enricher_id` rows, both MMDB reload `result` values, and all three DNS `result` values, is pre-registered at startup, so all thirteen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
+The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention. Every label combination, including the MMDB hit and miss `enricher_id` rows, both MMDB reload `result` values, and all three DNS `result` values, is pre-registered at startup, so all seventeen families render at zero on the first `/metrics` scrape, before any event has fired. Filtered (kind- or scope-mismatched) calls do not increment any counters.
 
 ## Environment Variables
 

@@ -64,7 +64,7 @@ impl RsigmaMcp {
         let ends_at = resolve_ends_at(input.ends_at.as_deref(), input.duration.as_deref())?;
         let tenant = input.tenant.as_deref().filter(|t| !t.is_empty());
         if let Some(id) = input.id.as_deref().filter(|id| !id.is_empty()) {
-            let listed = self.daemon_get("/api/v1/silences").await;
+            let listed = self.daemon_get(&["api", "v1", "silences"], &[]).await;
             if listed.get("ok") == Some(&json!(true))
                 && let Some(existing) =
                     listed
@@ -102,7 +102,7 @@ impl RsigmaMcp {
         if let Some(tenant) = input.tenant.filter(|t| !t.is_empty()) {
             body["tenant"] = json!(tenant);
         }
-        Ok(self.daemon_post("/api/v1/silences", &body).await)
+        Ok(self.daemon_post(&["api", "v1", "silences"], &body).await)
     }
 }
 
@@ -148,9 +148,8 @@ fn resolve_ends_at(ends_at: Option<&str>, duration: Option<&str>) -> Result<Stri
 mod tests {
     use super::*;
     use crate::daemon::spawn_stub;
+    use crate::test_json::Json;
     use crate::tools::{block_on, operate_handler};
-    use axum::Json;
-    use axum::extract::Json as AxumJson;
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};
     use axum::routing::get;
@@ -167,7 +166,7 @@ mod tests {
 
     async fn create(
         axum::extract::State(store): axum::extract::State<Store>,
-        AxumJson(body): AxumJson<Value>,
+        Json(body): Json<Value>,
     ) -> Response {
         if body.get("ends_at").and_then(Value::as_str).is_none() {
             return (

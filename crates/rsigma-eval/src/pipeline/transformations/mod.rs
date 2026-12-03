@@ -6,7 +6,11 @@
 
 mod helpers;
 
-pub use helpers::MAX_PLACEHOLDER_COMBINATIONS;
+pub(super) use helpers::{
+    merge_plain_parts, parse_condition_field, parse_number, parts_to_original,
+};
+
+pub use helpers::{MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE};
 #[cfg(test)]
 mod tests;
 
@@ -67,6 +71,9 @@ pub enum Transformation {
     /// A multi-element vec creates a detection item with multiple values, which
     /// are OR-linked per Sigma semantics — matching pySigma's
     /// `AddConditionTransformation` behavior.
+    ///
+    /// Keys are detection keys: `IpAddress|cidr` adds a `cidr` match on
+    /// `IpAddress`, parsed the same way as a rule's `field|modifier` keys.
     AddCondition {
         conditions: HashMap<String, Vec<SigmaValue>>,
         /// Field-to-field equality conditions (`field` equals the value of
@@ -184,7 +191,8 @@ pub enum Transformation {
     SetValue { value: SigmaValue },
 
     /// Convert detection item values to a different type.
-    /// Supported: "str", "int", "float", "bool".
+    /// Supported: "str" and "num" (as in pySigma), plus "int", "float", and
+    /// "bool". A value that can't be converted is an error.
     ConvertType { target_type: String },
 
     /// Convert plain string values to regex patterns.
@@ -549,7 +557,7 @@ impl Transformation {
                     detection_item_conditions,
                     field_name_conditions,
                     target_type,
-                );
+                )?;
                 Ok(true)
             }
 

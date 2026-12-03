@@ -84,6 +84,11 @@ pub(crate) struct HuntRunArgs {
     #[arg(long, default_value_t = DEFAULT_LIMIT)]
     pub limit: usize,
 
+    /// PEM file of CA certificates that verify the server's TLS certificate,
+    /// used instead of the system root store.
+    #[arg(long = "tls-ca", value_name = "PATH")]
+    pub tls_ca: Option<PathBuf>,
+
     /// Server-side statement timeout for the hunt session.
     #[arg(long, default_value = "60s")]
     pub timeout: String,
@@ -120,7 +125,9 @@ fn query_error_exit_code(err: &HuntQueryError) -> i32 {
         HuntQueryError::CorrelationRejected { .. }
         | HuntQueryError::Conversion(_)
         | HuntQueryError::RuleFailures(_)
-        | HuntQueryError::NonSelectOutput { .. } => exit_code::RULE_ERROR,
+        | HuntQueryError::NonSelectOutput { .. }
+        | HuntQueryError::QueryTemplate { .. }
+        | HuntQueryError::Pipeline { .. } => exit_code::RULE_ERROR,
     }
 }
 
@@ -204,21 +211,7 @@ fn cmd_hunt_run(args: HuntRunArgs, ctx: &OutputCtx) {
 /// effective window/JSONB options are printed once at the top: they are the
 /// settings a reviewer needs to eyeball the predicates.
 fn emit_sql(plan: &query::HuntPlan, output: Option<&std::path::Path>) {
-    let mut rendered = format!("-- timestamp_field: {}\n", plan.timestamp_field);
-    if let Some(json_field) = &plan.json_field {
-        rendered.push_str(&format!("-- json_field: {json_field}\n"));
-    }
-    for (i, q) in plan.queries.iter().enumerate() {
-        if i > 0 {
-            rendered.push('\n');
-        }
-        let id = q
-            .rule_id
-            .as_deref()
-            .map(|id| format!(" (id: {id})"))
-            .unwrap_or_default();
-        rendered.push_str(&format!("-- rule: {}{}\n{};\n", q.rule_title, id, q.sql));
-    }
+    let rendered = render_sql(plan);
     match output {
         Some(path) => {
             if let Err(e) = std::fs::write(path, &rendered) {
@@ -228,6 +221,40 @@ fn emit_sql(plan: &query::HuntPlan, output: Option<&std::path::Path>) {
         }
         None => print!("{rendered}"),
     }
+}
+
+/// Render the `--emit sql` script. Every header is one `--` comment line, so a
+/// line break in a rule title or id cannot end the comment early.
+fn render_sql(plan: &query::HuntPlan) -> String {
+    use rsigma_parser::sanitize_single_line;
+
+    let mut rendered = format!(
+        "-- timestamp_field: {}\n",
+        sanitize_single_line(&plan.timestamp_field)
+    );
+    if let Some(json_field) = &plan.json_field {
+        rendered.push_str(&format!(
+            "-- json_field: {}\n",
+            sanitize_single_line(json_field)
+        ));
+    }
+    for (i, q) in plan.queries.iter().enumerate() {
+        if i > 0 {
+            rendered.push('\n');
+        }
+        let id = q
+            .rule_id
+            .as_deref()
+            .map(|id| format!(" (id: {})", sanitize_single_line(id)))
+            .unwrap_or_default();
+        rendered.push_str(&format!(
+            "-- rule: {}{}\n{};\n",
+            sanitize_single_line(&q.rule_title),
+            id,
+            q.sql
+        ));
+    }
+    rendered
 }
 
 /// `--emit events`: stream matching rows as NDJSON over a read-only
@@ -246,7 +273,14 @@ fn run_events(
         );
         process::exit(exit_code::CONFIG_ERROR);
     });
-    execute::run(&dsn, &plan, timeout, args.output.as_deref(), ctx);
+    execute::run(
+        &dsn,
+        &plan,
+        timeout,
+        args.tls_ca.as_deref(),
+        args.output.as_deref(),
+        ctx,
+    );
 }
 
 /// `--emit events` without the executor compiled in: fail with a pointed

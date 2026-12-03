@@ -10,12 +10,10 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
+use rsigma_parser::validate::WINDASH_CHARS;
+
 use crate::error::IrError;
 use crate::hir::{IrDetection, IrEncoding, IrMatcher, IrPattern, IrPatternPart, IrStrOp};
-
-/// Replacement characters for the `windash` modifier per Sigma spec:
-/// `-`, `/`, `–` (en dash U+2013), `—` (em dash U+2014), `―` (horizontal bar U+2015).
-const WINDASH_CHARS: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 
 /// Maximum number of dash positions allowed in windash expansion.
 /// 5^8 = 390,625 variants; beyond this the expansion is too large.
@@ -27,19 +25,23 @@ pub const MAX_WINDASH_DASHES: usize = 8;
 pub fn expand_encoded_detections(
     detections: &mut HashMap<String, IrDetection>,
 ) -> Result<(), IrError> {
-    detections.values_mut().try_for_each(expand_detection)
+    detections
+        .values_mut()
+        .try_for_each(expand_encoded_detection)
 }
 
-fn expand_detection(det: &mut IrDetection) -> Result<(), IrError> {
+/// Replace every [`IrMatcher::Encoded`] in one detection, as
+/// [`expand_encoded_detections`] does for a whole detection map.
+pub fn expand_encoded_detection(det: &mut IrDetection) -> Result<(), IrError> {
     match det {
         IrDetection::AllOf(items) => items
             .iter_mut()
             .try_for_each(|item| expand_encoded_matcher(&mut item.matcher)),
         IrDetection::AnyOf(dets) | IrDetection::And(dets) => {
-            dets.iter_mut().try_for_each(expand_detection)
+            dets.iter_mut().try_for_each(expand_encoded_detection)
         }
         IrDetection::Keywords(matcher) => expand_encoded_matcher(matcher),
-        IrDetection::ArrayMatch { body, .. } => expand_detection(body),
+        IrDetection::ArrayMatch { body, .. } => expand_encoded_detection(body),
         IrDetection::Conditional { named, .. } => expand_encoded_detections(named),
     }
 }
@@ -138,6 +140,37 @@ pub fn expand_encoded(
         }
     }
     Ok(out)
+}
+
+/// Reject values an encoding chain cannot represent: wildcards under base64,
+/// whose output has no character boundaries to keep them at, and non-ASCII
+/// text under a UTF-16 encoding that is matched as a string.
+pub fn check_encodable(encodings: &[IrEncoding], pattern: &IrPattern) -> Result<(), IrError> {
+    let base64 = encodings
+        .iter()
+        .any(|e| matches!(e, IrEncoding::Base64 | IrEncoding::Base64Offset));
+    if base64 && pattern.has_wildcards() {
+        return Err(IrError::IncompatibleValue(
+            "|base64 and |base64offset do not support wildcards; escape * and ? as \\* and \\? to match them literally".into(),
+        ));
+    }
+    let utf16 = encodings.iter().any(|e| {
+        matches!(
+            e,
+            IrEncoding::Wide | IrEncoding::Utf16 | IrEncoding::Utf16Be
+        )
+    });
+    let non_ascii = pattern
+        .parts
+        .iter()
+        .any(|p| matches!(p, IrPatternPart::Literal(t) if !t.is_ascii()));
+    if utf16 && !base64 && non_ascii {
+        return Err(IrError::IncompatibleValue(
+            "|wide, |utf16, and |utf16be without |base64 or |base64offset require an ASCII value"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn literal(text: String) -> IrPattern {

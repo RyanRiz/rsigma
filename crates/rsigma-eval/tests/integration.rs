@@ -239,6 +239,67 @@ detection:
 }
 
 #[test]
+fn pipeline_add_condition_modifier_key_matches_then_maps() {
+    // A negated `IpAddress|cidr` exclusion must apply the modifier to the
+    // `IpAddress` field, and a later field mapping must rename that field.
+    let pipeline_yaml = r#"
+name: Exclusion
+transformations:
+  - type: add_condition
+    name: exclusion_range
+    negated: true
+    conditions:
+      IpAddress|cidr: 209.0.0.0/16
+      Workstation|re: '^WS-.*\d$'
+  - type: field_name_mapping
+    mapping:
+      IpAddress: source.ip
+"#;
+    let pipeline = parse_pipeline(pipeline_yaml).unwrap();
+
+    let rule_yaml = r#"
+title: External Remote SMB Logon from Public IP
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4624
+        LogonType: 3
+    filter_main_local_ranges:
+        IpAddress|cidr:
+            - '10.0.0.0/8'
+            - '192.168.0.0/16'
+    condition: selection and not 1 of filter_main_*
+level: high
+"#;
+    let collection = parse_sigma_yaml(rule_yaml).unwrap();
+    let mut engine = Engine::new_with_pipeline(pipeline);
+    engine.add_collection(&collection).unwrap();
+
+    let fires = |ip: &str, workstation: &str| {
+        let ev = json!({
+            "EventID": 4624,
+            "LogonType": 3,
+            "source.ip": ip,
+            "Workstation": workstation,
+        });
+        !engine.evaluate(&JsonEvent::borrow(&ev)).is_empty()
+    };
+
+    // Inside the excluded range, from a matching workstation: excluded.
+    assert!(!fires("209.0.221.130", "WS-01"));
+    // Outside the range, or the workstation fails the regex: still fires.
+    assert!(fires("8.8.8.8", "WS-01"));
+    assert!(fires("209.0.221.130", "LAPTOP"));
+    // The network literal and an invalid address are not inside the range.
+    assert!(fires("209.0.0.0/16", "WS-01"));
+    assert!(fires("271.0.221.130", "WS-01"));
+    // The rule's own filter still applies.
+    assert!(!fires("10.1.2.3", "LAPTOP"));
+}
+
+#[test]
 fn pipeline_one_to_many_field_mapping_preserves_other_and_clauses() {
     // A selection contains TWO items; only one is multi-mapped. The other
     // (single-field) item must continue to AND with each expansion branch.
@@ -562,4 +623,106 @@ level: high
         r.correlations().next().unwrap().header.rule_title,
         "Recon Burst"
     );
+}
+
+/// One rule and `count` filters that all target it, each excluding one user.
+fn rule_with_filters(count: usize) -> rsigma_parser::SigmaCollection {
+    let mut yaml = String::from(
+        "title: Rule A\nid: rule-a\nlogsource:\n    product: test\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n",
+    );
+    for i in 0..count {
+        yaml.push_str(&format!(
+            "---\ntitle: Filter {i}\nlogsource:\n    product: test\nfilter:\n    rules:\n        - rule-a\n    selection:\n        User: user-{i}\n    condition: not selection\n"
+        ));
+    }
+    parse_sigma_yaml(&yaml).unwrap()
+}
+
+fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+const MANY_FILTERS: usize = 10_000;
+
+#[test]
+fn the_most_filters_on_one_rule_evaluate_on_small_stack() {
+    let most = rsigma_eval::MAX_FILTERS_PER_RULE;
+    let collection = rule_with_filters(most);
+    let (kept, filtered) = on_small_stack(move || {
+        let mut engine = Engine::new();
+        engine.add_collection(&collection).unwrap();
+        let kept = json!({"EventID": 1, "User": "admin"});
+        let filtered = json!({"EventID": 1, "User": format!("user-{}", most - 1)});
+        (
+            engine.evaluate(&JsonEvent::borrow(&kept)).len(),
+            engine.evaluate(&JsonEvent::borrow(&filtered)).len(),
+        )
+    });
+    assert_eq!(kept, 1);
+    assert_eq!(filtered, 0);
+}
+
+#[test]
+fn thousands_of_filters_on_one_rule_are_rejected_on_small_stack() {
+    let collection = rule_with_filters(MANY_FILTERS);
+    let error = on_small_stack(move || {
+        Engine::new()
+            .add_collection(&collection)
+            .unwrap_err()
+            .to_string()
+    });
+    assert!(error.contains("has more than 64 filters"), "{error}");
+}
+
+#[test]
+fn thousands_of_filters_on_one_rule_render_on_small_stack() {
+    let collection = rule_with_filters(MANY_FILTERS);
+    let condition = on_small_stack(move || {
+        let rules = rsigma_eval::apply_filters(&collection);
+        assert_eq!(rules.len(), 1);
+        rules[0].detection.condition_strings[0].clone()
+    });
+    assert_eq!(condition.matches(" and not ").count(), MANY_FILTERS);
+}
+
+#[test]
+fn filters_append_to_the_rule_condition() {
+    let rules = rsigma_eval::apply_filters(&rule_with_filters(3));
+    assert_eq!(
+        rules[0].detection.condition_strings,
+        [
+            "(selection and not __filter_0_v_selection and not __filter_1_v_selection and not __filter_2_v_selection)"
+        ]
+    );
+}
+
+#[test]
+fn thousands_of_added_conditions_evaluate_on_small_stack() {
+    let count = 10_000;
+    let mut pipeline_yaml = String::from("name: Many conditions\ntransformations:\n");
+    for i in 0..count {
+        pipeline_yaml.push_str(&format!(
+            "  - type: add_condition\n    negated: true\n    prepend: {}\n    conditions:\n      User: user-{i}\n",
+            i % 2 == 0
+        ));
+    }
+    let pipeline = parse_pipeline(&pipeline_yaml).unwrap();
+    let collection = rule_with_filters(0);
+    let (kept, excluded) = on_small_stack(move || {
+        let mut engine = Engine::new_with_pipeline(pipeline);
+        engine.add_collection(&collection).unwrap();
+        let kept = json!({"EventID": 1, "User": "admin"});
+        let excluded = json!({"EventID": 1, "User": format!("user-{}", count - 1)});
+        (
+            engine.evaluate(&JsonEvent::borrow(&kept)).len(),
+            engine.evaluate(&JsonEvent::borrow(&excluded)).len(),
+        )
+    });
+    assert_eq!(kept, 1);
+    assert_eq!(excluded, 0);
 }

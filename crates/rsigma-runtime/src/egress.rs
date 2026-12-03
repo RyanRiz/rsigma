@@ -18,9 +18,23 @@
 //!   is an IP literal (`http://169.254.169.254/`, `http://[::1]/`) never
 //!   reaches the resolver, because the HTTP client connects to the literal
 //!   directly.
-//! - On every redirect hop, via the redirect policy installed by
-//!   `egress_client_builder`, so an allowed upstream cannot bounce the
-//!   request to a denied IP literal.
+//! - On every redirect hop: the runtime's clients follow no redirects
+//!   themselves, and `send_checked` follows them one hop at a time with the
+//!   destination check before each, so an allowed upstream cannot bounce the
+//!   request to a denied address.
+//!
+//! ## Proxies
+//!
+//! Requests go through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`,
+//! `ALL_PROXY`, and `NO_PROXY` name for them ([`ProxyRoutes`]), exactly as
+//! reqwest would route them. A proxy resolves the destination itself, so for
+//! a proxied request [`EgressPolicy::check_destination`] resolves the host
+//! here first and refuses it when any address it resolves to is denied, and
+//! refuses the host names of cloud metadata services outright. The proxy's
+//! own address is the operator's choice and is not filtered for the
+//! connection to the proxy, which a separate client makes; a request that
+//! goes straight to the proxy's host, because the proxy does not serve its
+//! scheme or `NO_PROXY` lists it, is filtered like any other.
 //!
 //! ## Defaults
 //!
@@ -40,7 +54,137 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
+use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+/// Host names of cloud metadata services. They are refused like the address
+/// they stand for even when a proxy, not this host, would resolve them.
+const METADATA_HOSTS: &[&str] = &[
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+];
+
+/// The address the [`METADATA_HOSTS`] stand for.
+const METADATA_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+
+/// Environment variables that name proxies.
+const PROXY_VARIABLES: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// Which proxy, if any, an outbound request goes through.
+///
+/// Built from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` (and
+/// their lowercase forms) with the matcher reqwest itself uses, so the
+/// egress check and the client agree on every URL.
+#[derive(Clone)]
+pub struct ProxyRoutes {
+    matcher: Arc<Matcher>,
+    /// The configured proxy URLs, with their credentials.
+    proxies: Arc<Vec<reqwest::Url>>,
+}
+
+impl std::fmt::Debug for ProxyRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let hosts: Vec<&str> = self.proxies.iter().filter_map(|p| p.host_str()).collect();
+        f.debug_struct("ProxyRoutes")
+            .field("proxy_hosts", &hosts)
+            .finish()
+    }
+}
+
+impl ProxyRoutes {
+    /// The proxies the environment names.
+    pub fn from_env() -> Self {
+        let values: Vec<String> = PROXY_VARIABLES
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .filter(|value| !value.is_empty())
+            .collect();
+        Self::with_matcher(Matcher::from_env(), &values)
+    }
+
+    /// The given proxies, for callers that do not take them from the
+    /// environment. `no_proxy` uses the `NO_PROXY` syntax.
+    pub fn new(http: Option<&str>, https: Option<&str>, no_proxy: Option<&str>) -> Self {
+        let mut builder = Matcher::builder();
+        if let Some(http) = http {
+            builder = builder.http(http);
+        }
+        if let Some(https) = https {
+            builder = builder.https(https);
+        }
+        if let Some(no_proxy) = no_proxy {
+            builder = builder.no(no_proxy);
+        }
+        let values: Vec<String> = [http, https]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        Self::with_matcher(builder.build(), &values)
+    }
+
+    /// No proxy at all.
+    pub fn direct() -> Self {
+        Self::new(None, None, None)
+    }
+
+    fn with_matcher(matcher: Matcher, values: &[String]) -> Self {
+        let proxies = values.iter().filter_map(|v| parse_proxy(v)).collect();
+        Self {
+            matcher: Arc::new(matcher),
+            proxies: Arc::new(proxies),
+        }
+    }
+
+    /// The proxy `url` goes through, with its credentials, or `None` when it
+    /// goes straight to its destination.
+    pub fn proxy_for(&self, url: &str) -> Option<String> {
+        let uri: http::Uri = url.parse().ok()?;
+        let intercept = self.matcher.intercept(&uri)?;
+        let chosen = reqwest::Url::parse(&intercept.uri().to_string()).ok()?;
+        let configured = self.proxies.iter().find(|proxy| {
+            proxy.host_str() == chosen.host_str()
+                && proxy.port_or_known_default() == chosen.port_or_known_default()
+        });
+        Some(configured.unwrap_or(&chosen).to_string())
+    }
+
+    /// Whether `host` is the host of a configured proxy.
+    pub(crate) fn is_proxy_host(&self, host: &str) -> bool {
+        let host = normalize_host(host);
+        self.proxies
+            .iter()
+            .filter_map(|proxy| proxy.host_str())
+            .any(|proxy| normalize_host(proxy) == host)
+    }
+}
+
+/// A proxy setting such as `http://user:pass@proxy:3128` or `proxy:3128`.
+fn parse_proxy(value: &str) -> Option<reqwest::Url> {
+    let value = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    };
+    reqwest::Url::parse(&value).ok()
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
 
 /// Process-wide egress policy used by the daemon's default HTTP clients
 /// (sources and enrichers). Configured at startup via
@@ -156,6 +300,68 @@ impl EgressPolicy {
         }
     }
 
+    /// Check the destination of `url` before a request is sent to it: an
+    /// IP-literal host, the host name of a cloud metadata service, and, when
+    /// `routes` sends the request through a proxy, every address the host
+    /// resolves to here, since the proxy rather than this host's resolver
+    /// picks the address it connects to. A host that does not resolve here
+    /// is left to the proxy. A direct request's addresses are filtered at
+    /// connect time by [`EgressFilteredResolver`].
+    pub async fn check_destination(
+        &self,
+        url: &str,
+        routes: &ProxyRoutes,
+    ) -> Result<(), EgressDenial> {
+        let Some(host) = self.proxied_host(url, routes)? else {
+            return Ok(());
+        };
+        if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0)).await {
+            for addr in addrs {
+                self.permit_ip(addr.ip())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_destination`] for blocking callers.
+    pub fn check_destination_blocking(
+        &self,
+        url: &str,
+        routes: &ProxyRoutes,
+    ) -> Result<(), EgressDenial> {
+        use std::net::ToSocketAddrs;
+        let Some(host) = self.proxied_host(url, routes)? else {
+            return Ok(());
+        };
+        if let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() {
+            for addr in addrs {
+                self.permit_ip(addr.ip())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check what can be checked without resolving `url`'s host, and return
+    /// the host name when a proxy will resolve it.
+    fn proxied_host(
+        &self,
+        url: &str,
+        routes: &ProxyRoutes,
+    ) -> Result<Option<String>, EgressDenial> {
+        self.check_url(url)?;
+        let Some(host) = reqwest::Url::parse(url).ok().and_then(|parsed| {
+            parsed
+                .domain()
+                .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+        }) else {
+            return Ok(None);
+        };
+        if METADATA_HOSTS.contains(&host.as_str()) && self.permit_ip(METADATA_ADDRESS).is_err() {
+            return Err(EgressDenial::CloudMetadataHost(host));
+        }
+        Ok(routes.proxy_for(url).is_some().then_some(host))
+    }
+
     /// Decide whether `ip` is permitted under the policy.
     pub fn permit_ip(&self, ip: IpAddr) -> Result<(), EgressDenial> {
         match ip {
@@ -255,6 +461,8 @@ pub enum EgressDenial {
     CloudMetadata(IpAddr),
     Loopback(IpAddr),
     Private(IpAddr),
+    /// The host name of a cloud metadata service.
+    CloudMetadataHost(String),
 }
 
 impl std::fmt::Display for EgressDenial {
@@ -268,6 +476,9 @@ impl std::fmt::Display for EgressDenial {
             }
             Self::Loopback(ip) => write!(f, "egress policy denied loopback address {ip}"),
             Self::Private(ip) => write!(f, "egress policy denied private address {ip}"),
+            Self::CloudMetadataHost(host) => {
+                write!(f, "egress policy denied cloud-metadata host {host}")
+            }
         }
     }
 }
@@ -277,33 +488,304 @@ impl std::error::Error for EgressDenial {}
 /// Redirect hops followed before giving up, matching reqwest's default policy.
 const MAX_REDIRECTS: usize = 10;
 
-/// Start a `reqwest` client builder that enforces `policy` on every address
-/// it connects to: the [`EgressFilteredResolver`] filters resolved hostnames,
-/// and a redirect policy re-checks each hop's URL with
-/// [`EgressPolicy::check_url`] so a redirect to a denied IP literal is
-/// refused. The first hop's URL is not covered; check it with
-/// [`EgressPolicy::check_url`] before sending.
-pub(crate) fn egress_client_builder(policy: EgressPolicy) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .dns_resolver(EgressFilteredResolver::new(policy).into_dns_resolver())
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            // `previous` starts with the original URL, so it holds one more
-            // entry than the hops followed so far.
-            if attempt.previous().len() > MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if let Err(denial) = policy.check_url(attempt.url().as_str()) {
-                attempt.error(denial)
-            } else {
-                attempt.follow()
-            }
-        }))
+/// The clients an outbound request can leave by, built for one policy and
+/// one set of proxy routes.
+///
+/// A request that goes straight to its destination uses a client whose
+/// [`EgressFilteredResolver`] filters every lookup. A request that goes
+/// through a proxy uses a second client, built only when proxies are
+/// configured, that connects to nothing but the proxies: its resolver
+/// answers only for the proxies' own hosts, without filtering them, so a
+/// proxy on a loopback or private address keeps working under a policy
+/// that denies those addresses, while a direct request to the proxy's host
+/// is filtered like any other. Neither client follows redirects; send with
+/// [`send_checked`], which checks each destination first.
+#[derive(Clone)]
+pub(crate) struct EgressClient {
+    direct: reqwest::Client,
+    proxied: Option<reqwest::Client>,
+    policy: EgressPolicy,
+    routes: ProxyRoutes,
 }
 
-/// Render `err` followed by each error in its source chain, so a resolver or
-/// redirect denial wrapped inside a `reqwest::Error` reaches the operator.
-pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = err.to_string();
-    let mut source = err.source();
+impl EgressClient {
+    /// Build both clients, passing each builder through `configure` for
+    /// settings such as TLS roots or a connect timeout.
+    pub(crate) fn build(
+        policy: EgressPolicy,
+        routes: &ProxyRoutes,
+        configure: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> reqwest::Result<Self> {
+        let direct = configure(
+            reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(EgressFilteredResolver::new(policy).into_dns_resolver())
+                .redirect(reqwest::redirect::Policy::none()),
+        )
+        .build()?;
+        let proxied = if routes.proxies.is_empty() {
+            None
+        } else {
+            let proxies = routes.clone();
+            let builder = reqwest::Client::builder()
+                .no_proxy()
+                .proxy(reqwest::Proxy::custom(move |url| {
+                    proxies.proxy_for(url.as_str())
+                }))
+                .dns_resolver(Arc::new(ProxyHostResolver {
+                    routes: routes.clone(),
+                }))
+                .redirect(reqwest::redirect::Policy::none());
+            Some(configure(builder).build()?)
+        };
+        Ok(Self {
+            direct,
+            proxied,
+            policy,
+            routes: routes.clone(),
+        })
+    }
+
+    /// The client for requests that go straight to their destination.
+    pub(crate) fn direct(&self) -> &reqwest::Client {
+        &self.direct
+    }
+
+    /// The client `url` leaves by.
+    fn for_url(&self, url: &str) -> &reqwest::Client {
+        match &self.proxied {
+            Some(proxied) if self.routes.proxy_for(url).is_some() => proxied,
+            _ => &self.direct,
+        }
+    }
+}
+
+/// The resolver of the client that only connects to proxies: it resolves
+/// the configured proxies' hosts, unfiltered, and nothing else.
+struct ProxyHostResolver {
+    routes: ProxyRoutes,
+}
+
+impl Resolve for ProxyHostResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let is_proxy = self.routes.is_proxy_host(&host);
+        Box::pin(async move {
+            if !is_proxy {
+                return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                    "{host} is not a configured proxy"
+                )));
+            }
+            let resolved = tokio::net::lookup_host(format!("{host}:0"))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+            let addrs: Addrs = Box::new(resolved.collect::<Vec<_>>().into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Why [`send_checked`] did not return a response.
+#[derive(Debug)]
+pub(crate) enum SendError {
+    /// The egress policy refused a destination.
+    Denied(EgressDenial),
+    /// The request failed.
+    Request(reqwest::Error),
+    /// A redirect could not be followed.
+    Redirect(String),
+}
+
+impl SendError {
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::Request(e) if e.is_timeout())
+    }
+
+    /// Whether the egress policy refused the destination, before the
+    /// request was sent or when its host resolved only to denied addresses.
+    pub(crate) fn is_denied(&self) -> bool {
+        match self {
+            Self::Denied(_) => true,
+            Self::Request(e) => {
+                let mut source = std::error::Error::source(e);
+                while let Some(cause) = source {
+                    if cause.is::<EgressDenial>() {
+                        return true;
+                    }
+                    source = cause.source();
+                }
+                false
+            }
+            Self::Redirect(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denial) => denial.fmt(f),
+            Self::Request(e) => f.write_str(&request_error(e)),
+            Self::Redirect(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+/// Send `request` with `client`, checking its destination with
+/// [`EgressPolicy::check_destination`] first, then follow redirects one hop
+/// at a time with the same check before each hop. Each hop leaves by the
+/// client its own URL calls for, direct or through a proxy.
+///
+/// A 301, 302, or 303 turns any method but `GET` and `HEAD` into a `GET`
+/// without a body; 307 and 308 keep the method and body. A hop to another
+/// origin drops `Authorization`, `Cookie`, and `Proxy-Authorization`.
+pub(crate) async fn send_checked(
+    client: &EgressClient,
+    request: reqwest::Request,
+) -> Result<reqwest::Response, SendError> {
+    use reqwest::header;
+    use reqwest::{Method, StatusCode};
+
+    let mut request = request;
+    for _ in 0..=MAX_REDIRECTS {
+        client
+            .policy
+            .check_destination(request.url().as_str(), &client.routes)
+            .await
+            .map_err(SendError::Denied)?;
+        let retry = request.try_clone();
+        let current = request.url().clone();
+        let response = client
+            .for_url(current.as_str())
+            .execute(request)
+            .await
+            .map_err(SendError::Request)?;
+        let status = response.status();
+        if !status.is_redirection() {
+            return Ok(response);
+        }
+        let (Some(location), Some(mut next)) = (
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            retry,
+        ) else {
+            return Ok(response);
+        };
+        let target = current
+            .join(location)
+            .map_err(|e| SendError::Redirect(format!("invalid redirect location: {e}")))?;
+        if matches!(
+            status,
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+        ) {
+            *next.body_mut() = None;
+            for name in [
+                header::TRANSFER_ENCODING,
+                header::CONTENT_ENCODING,
+                header::CONTENT_TYPE,
+                header::CONTENT_LENGTH,
+            ] {
+                next.headers_mut().remove(name);
+            }
+            if !matches!(*next.method(), Method::GET | Method::HEAD) {
+                *next.method_mut() = Method::GET;
+            }
+        } else if !matches!(
+            status,
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        ) {
+            return Ok(response);
+        }
+        if target.origin() != current.origin() {
+            for name in [
+                header::AUTHORIZATION,
+                header::COOKIE,
+                header::PROXY_AUTHORIZATION,
+            ] {
+                next.headers_mut().remove(name);
+            }
+        }
+        *next.url_mut() = target;
+        request = next;
+    }
+    Err(SendError::Redirect("too many redirects".to_string()))
+}
+
+/// Connect a TCP stream to `host:port` under `policy`, trying only the
+/// addresses the policy permits. For clients, such as gRPC, that connect
+/// through their own connector rather than reqwest.
+#[cfg(feature = "otlp")]
+pub(crate) async fn connect_checked(
+    host: &str,
+    port: u16,
+    policy: EgressPolicy,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let denied = |denial: EgressDenial| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, denial.to_string())
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let url = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(_)) => format!("http://[{host}]:{port}/"),
+        _ => format!("http://{host}:{port}/"),
+    };
+    policy
+        .check_destination(&url, &ProxyRoutes::direct())
+        .await
+        .map_err(denied)?;
+    let mut first_error = None;
+    for addr in tokio::net::lookup_host((host, port)).await? {
+        if let Err(denial) = policy.permit_ip(addr.ip()) {
+            first_error.get_or_insert(denied(denial));
+            continue;
+        }
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no addresses resolved".to_string(),
+        )
+    }))
+}
+
+/// Describe a failed request without its URL: the kind of failure (timeout,
+/// connect, redirect, status, body, decode, invalid request) followed by each
+/// error in its cause chain, with any part of the request URL that still
+/// appears in a cause (its host, user name, password, path, query, or
+/// fragment) replaced by `<redacted>`.
+///
+/// A rendered URL can carry secrets from `${ENV}` references or event data,
+/// so a request error never reaches a log, a metric, or a dead-letter record
+/// through `reqwest::Error`'s own `Display`, which prints the URL.
+pub(crate) fn request_error(err: &reqwest::Error) -> String {
+    let kind = if err.is_timeout() {
+        "request timed out"
+    } else if err.is_connect() {
+        "connection failed"
+    } else if err.is_redirect() {
+        "redirect failed"
+    } else if let Some(status) = err.status() {
+        return format!("HTTP {status}");
+    } else if err.is_body() {
+        "request or response body failed"
+    } else if err.is_decode() {
+        "response body could not be decoded"
+    } else if err.is_builder() {
+        "invalid request"
+    } else {
+        "request failed"
+    };
+    let mut out = kind.to_string();
+    let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
         let text = cause.to_string();
         if !out.contains(&text) {
@@ -312,13 +794,101 @@ pub(crate) fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
         }
         source = cause.source();
     }
+    match err.url() {
+        Some(url) => redact_url_parts(&out, url),
+        None => out,
+    }
+}
+
+/// Replace every part of `url` that could carry a secret (the whole URL, its
+/// host, user name, password, path, query, fragment, and any path segment or
+/// query value of at least 8 bytes, raw and percent-decoded) wherever it
+/// appears in `text`.
+pub(crate) fn redact_url_parts(text: &str, url: &reqwest::Url) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |part: &str| {
+        if part.len() >= 3 && !parts.iter().any(|p| p == part) {
+            parts.push(part.to_string());
+        }
+        if let Ok(decoded) = percent_encoding::percent_decode_str(part).decode_utf8()
+            && decoded.len() >= 3
+            && !parts.iter().any(|p| p == decoded.as_ref())
+        {
+            parts.push(decoded.into_owned());
+        }
+    };
+    push(url.as_str());
+    if let Some(host) = url.host_str() {
+        push(host);
+    }
+    push(url.username());
+    if let Some(password) = url.password() {
+        push(password);
+    }
+    if url.path() != "/" {
+        push(url.path());
+    }
+    if let Some(query) = url.query() {
+        push(query);
+    }
+    // A cause may quote one segment or one query value on its own; short ones
+    // are ordinary words more often than secrets.
+    let pieces: Vec<String> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .map(str::to_string)
+        .chain(url.query_pairs().map(|(_, value)| value.into_owned()))
+        .filter(|piece| piece.len() >= 8)
+        .collect();
+    for piece in &pieces {
+        push(piece);
+    }
+    if let Some(fragment) = url.fragment() {
+        push(fragment);
+    }
+    parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+    let mut out = text.to_string();
+    for part in &parts {
+        if out.contains(part.as_str()) {
+            out = out.replace(part.as_str(), "<redacted>");
+        }
+    }
     out
+}
+
+/// `url` as it can be shown in a log: scheme, host, port, and path, without
+/// the user name, password, query, or fragment, which can carry credentials.
+/// A comma-separated server list is shown entry by entry, and an entry that
+/// does not parse as a URL is shown as `<unparseable URL>`.
+pub fn display_url(url: &str) -> String {
+    if url.contains(',') {
+        return url
+            .split(',')
+            .map(|entry| display_url(entry.trim()))
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    match reqwest::Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.to_string()
+        }
+        Err(_) => "<unparseable URL>".to_string(),
+    }
 }
 
 /// A [`reqwest::dns::Resolve`] implementation that delegates to
 /// `tokio::net::lookup_host` and then filters the resolved addresses
 /// through an [`EgressPolicy`]. Used by both the HTTP source resolver
 /// and the HTTP enricher so they share one safe deny list.
+///
+/// Every lookup is filtered, including one for the host of a configured
+/// proxy: the runtime's clients reach proxies through a separate client
+/// that never connects anywhere else.
 pub struct EgressFilteredResolver {
     policy: EgressPolicy,
 }
@@ -363,11 +933,12 @@ impl Resolve for EgressFilteredResolver {
                 }
             }
             if allowed.is_empty() {
-                let message: String = match first_denial {
-                    Some(d) => d.to_string(),
-                    None => format!("no addresses resolved for '{host}'"),
-                };
-                return Err(Box::<dyn std::error::Error + Send + Sync>::from(message));
+                return Err(match first_denial {
+                    Some(denial) => Box::new(denial),
+                    None => {
+                        Box::<dyn std::error::Error + Send + Sync>::from("no addresses resolved")
+                    }
+                });
             }
             let addrs: Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
@@ -559,24 +1130,109 @@ mod tests {
         );
     }
 
+    const MARKER: &str = "UrlSecretMarker7f3a";
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn client(policy: EgressPolicy, routes: &ProxyRoutes) -> EgressClient {
+        EgressClient::build(policy, routes, |builder| builder).unwrap()
+    }
+
+    async fn send_error(url: &str, timeout: Option<std::time::Duration>) -> String {
+        let client = client(EgressPolicy::default(), &ProxyRoutes::direct());
+        let mut request = client.direct().post(url).body("x");
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let request = request.build().unwrap();
+        match send_checked(&client, request).await {
+            Ok(response) => panic!("expected a failure, got HTTP {}", response.status()),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_errors_never_show_the_url() {
+        let port = closed_port();
+        let refused = send_error(
+            &format!("http://user:{MARKER}@127.0.0.1:{port}/hook/{MARKER}?token={MARKER}#{MARKER}"),
+            None,
+        )
+        .await;
+        assert!(refused.starts_with("connection failed"), "{refused}");
+        assert!(!refused.contains(MARKER), "{refused}");
+        assert!(!refused.contains(&port.to_string()), "{refused}");
+
+        let unresolved = send_error(&format!("http://{MARKER}.invalid/hook"), None).await;
+        assert!(
+            !unresolved.to_lowercase().contains(&MARKER.to_lowercase()),
+            "{unresolved}"
+        );
+
+        // An origin that accepts and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = listener.local_addr().unwrap().port();
+        let timed_out = send_error(
+            &format!("http://127.0.0.1:{silent}/hook/{MARKER}"),
+            Some(std::time::Duration::from_millis(200)),
+        )
+        .await;
+        drop(listener);
+        assert!(timed_out.starts_with("request timed out"), "{timed_out}");
+        assert!(!timed_out.contains(MARKER), "{timed_out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redirect_errors_never_show_a_url() {
+        let closed = closed_port();
+        for location in [
+            format!("http://127.0.0.1:{closed}/next/{MARKER}?again={MARKER}"),
+            format!("http://[{MARKER}"),
+        ] {
+            let (port, _) = origin(vec![redirect("307 Temporary Redirect", &location)]);
+            let error = send_error(&format!("http://127.0.0.1:{port}/hook/{MARKER}"), None).await;
+            assert!(!error.contains(MARKER), "{location}: {error}");
+        }
+        let hops: Vec<String> = (0..=MAX_REDIRECTS)
+            .map(|_| redirect("307 Temporary Redirect", &format!("/again/{MARKER}")))
+            .collect();
+        let (port, _) = origin(hops);
+        let error = send_error(&format!("http://127.0.0.1:{port}/hook/{MARKER}"), None).await;
+        assert_eq!(error, "too many redirects");
+    }
+
     #[test]
-    fn error_chain_appends_causes_once() {
-        #[derive(Debug)]
-        struct Outer(EgressDenial);
-        impl std::fmt::Display for Outer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("error sending request")
-            }
-        }
-        impl std::error::Error for Outer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-        let err = Outer(EgressDenial::LinkLocal(v4(169, 254, 169, 254)));
+    fn redact_url_parts_covers_raw_and_decoded_parts() {
+        let url = reqwest::Url::parse(&format!(
+            "https://u:p%40ss{MARKER}@{MARKER}.example/a%20b/{MARKER}?q={MARKER}#f{MARKER}"
+        ))
+        .unwrap();
+        let text = format!(
+            "x {url} {} segment {MARKER} p@ss{MARKER} invalid peer certificate for {}",
+            url.path(),
+            url.host_str().unwrap()
+        );
+        let redacted = redact_url_parts(&text, &url);
+        assert!(
+            !redacted.to_lowercase().contains(&MARKER.to_lowercase()),
+            "{redacted}"
+        );
+        assert_eq!(redact_url_parts("plain", &url), "plain");
+    }
+
+    #[test]
+    fn display_url_drops_credentials_query_and_fragment() {
         assert_eq!(
-            error_chain(&err),
-            "error sending request: egress policy denied link-local address 169.254.169.254"
+            display_url("nats://user:pass@nats.example:4222/x?token=t#f"),
+            "nats://nats.example:4222/x"
+        );
+        assert_eq!(display_url("not a url"), "<unparseable URL>");
+        assert_eq!(
+            display_url("nats://u:p@a:4222, nats://b:4222"),
+            "nats://a:4222,nats://b:4222"
         );
     }
 
@@ -598,6 +1254,453 @@ mod tests {
             msg.contains("link-local"),
             "expected link-local denial, got: {msg}"
         );
+    }
+
+    /// A plain HTTP/1.1 server on 127.0.0.1 that answers each connection
+    /// with the next of `responses` and records each request head.
+    pub(crate) fn origin(responses: Vec<String>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        std::thread::spawn(move || {
+            for (stream, response) in listener.incoming().zip(responses) {
+                let Ok(mut stream) = stream else { break };
+                seen.lock().unwrap().push(read_head(&mut stream));
+                let _ = stream.write_all(response.as_bytes());
+                let mut rest = [0u8; 1024];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                let _ = stream.read(&mut rest);
+            }
+        });
+        (port, heads)
+    }
+
+    fn read_head(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    /// A forward proxy on 127.0.0.1 for `http://` requests. A request for a
+    /// `.invalid` host gets `canned`; any other is relayed to its origin.
+    /// Records each request line.
+    pub(crate) fn forward_proxy(canned: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut client) = stream else { break };
+                let head = read_head(&mut client);
+                let line = head.lines().next().unwrap_or_default().to_string();
+                seen.lock().unwrap().push(line.clone());
+                let target = line.split_whitespace().nth(1).unwrap_or_default();
+                let Ok(url) = reqwest::Url::parse(target) else {
+                    continue;
+                };
+                if url.host_str().is_some_and(|h| h.ends_with(".invalid")) {
+                    let _ = client.write_all(canned.as_bytes());
+                    continue;
+                }
+                let addr = format!(
+                    "{}:{}",
+                    url.host_str().unwrap_or_default(),
+                    url.port_or_known_default().unwrap_or(80)
+                );
+                let Ok(mut upstream) = std::net::TcpStream::connect(addr) else {
+                    continue;
+                };
+                let rest: String = head.lines().skip(1).map(|l| format!("{l}\r\n")).collect();
+                let method = line.split_whitespace().next().unwrap_or("GET");
+                let _ = upstream
+                    .write_all(format!("{method} {} HTTP/1.1\r\n{rest}", url.path()).as_bytes());
+                let mut response = Vec::new();
+                let _ = upstream.read_to_end(&mut response);
+                let _ = client.write_all(&response);
+            }
+        });
+        (port, lines)
+    }
+
+    fn ok(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn redirect(status: &str, to: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    async fn get(
+        url: &str,
+        policy: EgressPolicy,
+        routes: &ProxyRoutes,
+    ) -> Result<String, SendError> {
+        let client = client(policy, routes);
+        let request = client.direct().get(url).build().unwrap();
+        let response = send_checked(&client, request).await?;
+        Ok(response.text().await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_go_through_the_configured_proxy() {
+        let (origin_port, _) = super::tests::origin(vec![ok("origin")]);
+        let (proxy_port, lines) = forward_proxy(ok("canned"));
+        let routes = ProxyRoutes::new(Some(&format!("http://127.0.0.1:{proxy_port}")), None, None);
+        let body = get(
+            &format!("http://127.0.0.1:{origin_port}/data"),
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "origin");
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            [format!("GET http://127.0.0.1:{origin_port}/data HTTP/1.1")]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_on_a_denied_address_keeps_working_for_allowed_destinations() {
+        let (proxy_port, lines) = forward_proxy(ok("through the proxy"));
+        let routes = ProxyRoutes::new(Some(&format!("http://localhost:{proxy_port}")), None, None);
+        let body = get(
+            "http://feed.rsigma-egress-test.invalid/indicators",
+            EgressPolicy::strict(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "through the proxy");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    /// A listener on 127.0.0.1 that accepts and closes connections, counting
+    /// them.
+    fn counting_listener() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stream.is_err() {
+                    break;
+                }
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (port, count)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_proxy_host_is_filtered_for_requests_that_do_not_go_through_it() {
+        let (origin_port, connections) = counting_listener();
+        let (proxy_port, lines) = forward_proxy(redirect(
+            "302 Found",
+            &format!("https://localhost:{origin_port}/"),
+        ));
+        let routes = ProxyRoutes::new(Some(&format!("http://localhost:{proxy_port}")), None, None);
+
+        let direct = get(
+            &format!("https://localhost:{origin_port}/"),
+            EgressPolicy::strict(),
+            &routes,
+        )
+        .await
+        .unwrap_err();
+        assert!(direct.to_string().contains("loopback address"), "{direct}");
+        assert!(direct.is_denied(), "{direct:?}");
+
+        let redirected = get(
+            "http://redirector.rsigma-egress-test.invalid/",
+            EgressPolicy::strict(),
+            &routes,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            redirected.to_string().contains("loopback address"),
+            "{redirected}"
+        );
+        assert_eq!(
+            lines.lock().unwrap().len(),
+            1,
+            "the redirect came through the proxy"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a request that does not go through the proxy reached a denied address on its host"
+        );
+
+        let (proxy_port, _) = forward_proxy(ok("through the proxy"));
+        let routes = ProxyRoutes::new(Some(&format!("http://localhost:{proxy_port}")), None, None);
+        let body = get(
+            "http://feed.rsigma-egress-test.invalid/",
+            EgressPolicy::strict(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "through the proxy");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxied_destinations_are_checked_before_the_proxy_sees_them() {
+        let (proxy_port, lines) = forward_proxy(ok("never"));
+        let routes = ProxyRoutes::new(Some(&format!("http://localhost:{proxy_port}")), None, None);
+        for (url, policy, expected) in [
+            (
+                "http://metadata.google.internal/computeMetadata/v1/",
+                EgressPolicy::default(),
+                "cloud-metadata host metadata.google.internal",
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                EgressPolicy::default(),
+                "link-local address 169.254.169.254",
+            ),
+            (
+                "http://localhost:1/",
+                EgressPolicy::strict(),
+                "loopback address",
+            ),
+        ] {
+            let error = get(url, policy, &routes).await.unwrap_err();
+            assert!(matches!(error, SendError::Denied(_)), "{url}: {error}");
+            assert!(error.to_string().contains(expected), "{url}: {error}");
+        }
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "the proxy saw a denied request"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redirect_through_the_proxy_is_checked_per_hop() {
+        let (proxy_port, lines) = forward_proxy(redirect(
+            "302 Found",
+            "http://169.254.169.254/latest/meta-data/iam/",
+        ));
+        let routes = ProxyRoutes::new(Some(&format!("http://127.0.0.1:{proxy_port}")), None, None);
+        let error = get(
+            "http://redirector.rsigma-egress-test.invalid/",
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SendError::Denied(_)), "{error}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_proxy_hosts_go_direct() {
+        let (origin_port, _) = super::tests::origin(vec![ok("direct")]);
+        let (proxy_port, lines) = forward_proxy(ok("never"));
+        let routes = ProxyRoutes::new(
+            Some(&format!("http://127.0.0.1:{proxy_port}")),
+            None,
+            Some("127.0.0.1"),
+        );
+        let body = get(
+            &format!("http://127.0.0.1:{origin_port}/"),
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "direct");
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redirects_are_followed_one_hop_at_a_time() {
+        let routes = ProxyRoutes::direct();
+        let (port, heads) = super::tests::origin(vec![redirect("302 Found", "/next"), ok("done")]);
+        let body = get(
+            &format!("http://127.0.0.1:{port}/start"),
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "done");
+        assert!(heads.lock().unwrap()[1].starts_with("GET /next "));
+
+        let (port, heads) = super::tests::origin(vec![
+            redirect("307 Temporary Redirect", "/again"),
+            ok("kept"),
+        ]);
+        let client = client(EgressPolicy::default(), &routes);
+        let request = client
+            .direct()
+            .post(format!("http://127.0.0.1:{port}/submit"))
+            .body("payload")
+            .build()
+            .unwrap();
+        let response = send_checked(&client, request).await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "kept");
+        assert!(heads.lock().unwrap()[1].starts_with("POST /again "));
+
+        let (other, other_heads) = super::tests::origin(vec![ok("elsewhere")]);
+        let (port, _) = super::tests::origin(vec![redirect(
+            "302 Found",
+            &format!("http://localhost:{other}/"),
+        )]);
+        let request = client
+            .direct()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .header(reqwest::header::AUTHORIZATION, "Bearer secret")
+            .build()
+            .unwrap();
+        let response = send_checked(&client, request).await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "elsewhere");
+        let head = other_heads.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(!head.contains("authorization"), "{head}");
+
+        let (port, _) = super::tests::origin(vec![redirect(
+            "302 Found",
+            "http://[fd00:ec2::254]/latest/",
+        )]);
+        let error = get(
+            &format!("http://127.0.0.1:{port}/"),
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, SendError::Denied(_)), "{error}");
+
+        let (port, _) =
+            super::tests::origin(vec![redirect("302 Found", "/loop"); MAX_REDIRECTS + 1]);
+        let error = get(
+            &format!("http://127.0.0.1:{port}/"),
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "too many redirects");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_credentials_reach_the_proxy() {
+        let (proxy_port, heads) = super::tests::origin(vec![ok("authorized")]);
+        let routes = ProxyRoutes::new(
+            Some(&format!("http://scanner:s3cret@127.0.0.1:{proxy_port}")),
+            None,
+            None,
+        );
+        let body = get(
+            "http://feed.rsigma-egress-test.invalid/",
+            EgressPolicy::default(),
+            &routes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(body, "authorized");
+        let head = heads.lock().unwrap()[0].clone();
+        assert!(
+            head.starts_with("GET http://feed.rsigma-egress-test.invalid/ "),
+            "{head}"
+        );
+        let auth = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("proxy-authorization")
+                    .then(|| value.trim().to_string())
+            })
+            .unwrap_or_default();
+        assert_eq!(auth, "Basic c2Nhbm5lcjpzM2NyZXQ=", "{head}");
+    }
+
+    #[test]
+    fn proxy_routes_follow_the_proxy_settings() {
+        let routes = ProxyRoutes::new(
+            Some("http://user:p%40ss@proxy.corp:3128"),
+            Some("http://secure.corp:8443"),
+            Some(".internal,10.0.0.0/8"),
+        );
+        let http = routes.proxy_for("http://feed.example/x").unwrap();
+        assert!(
+            http.starts_with("http://user:p%40ss@proxy.corp:3128"),
+            "{http}"
+        );
+        assert!(
+            routes
+                .proxy_for("https://feed.example/x")
+                .unwrap()
+                .contains("secure.corp:8443")
+        );
+        assert_eq!(routes.proxy_for("http://api.internal/x"), None);
+        assert_eq!(routes.proxy_for("http://10.1.2.3/x"), None);
+        assert!(routes.is_proxy_host("PROXY.corp."));
+        assert!(!routes.is_proxy_host("feed.example"));
+        assert_eq!(
+            ProxyRoutes::direct().proxy_for("http://feed.example/"),
+            None
+        );
+    }
+
+    #[test]
+    fn metadata_host_names_are_refused_without_a_proxy_too() {
+        let routes = ProxyRoutes::direct();
+        for host in [
+            "metadata.google.internal",
+            "METADATA.goog.",
+            "instance-data",
+        ] {
+            assert!(matches!(
+                EgressPolicy::default()
+                    .check_destination_blocking(&format!("http://{host}/"), &routes),
+                Err(EgressDenial::CloudMetadataHost(_))
+            ));
+        }
+        assert!(
+            EgressPolicy::permissive()
+                .check_destination_blocking("http://metadata.google.internal/", &routes)
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "otlp")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_checked_tries_only_permitted_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(
+            connect_checked("127.0.0.1", port, EgressPolicy::default())
+                .await
+                .is_ok()
+        );
+        let denied = connect_checked("localhost", port, EgressPolicy::strict())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        let denied = connect_checked("169.254.169.254", 80, EgressPolicy::default())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+        let denied = connect_checked("metadata.google.internal", 80, EgressPolicy::default())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test(flavor = "multi_thread")]

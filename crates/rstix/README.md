@@ -43,7 +43,7 @@ This library is part of [rsigma].
 
 ### Error types
 
-- `ParseError`: top-level parse error enum (JSON errors, bundle shape, duplicate ids, object limits, unknown types, and wrapped `ModelError`).
+- `ParseError`: top-level parse error enum (JSON errors, bundle shape, duplicate ids, object limits, unknown types, a passed `ParseOptions::deadline` as `DeadlineExceeded`, and wrapped `ModelError`).
 - `model::ModelError`: model-level invariant violations at T0 parse (for example non-empty `source_name`, external-reference §2.5.2 detail fields, granular-marking selectors).
 - `core::StixIdError`: errors for STIX ID parsing and typed-ID conversion.
 - `core::TimestampError`: errors for STIX/TAXII timestamp parsing.
@@ -63,7 +63,7 @@ Rust modules (`core`, `model`, …) are implementation layout. Enable capabiliti
 | `validate` | **Validation Pipeline** | `Validator`, profiles, `ValidationPhase`, structured `STIX-E/W/I/H` diagnostics, raw JSON entry points |
 | `graph` | **Graph + Marking + Store** (graph) | `StixGraph`, `EdgeTraversal`, `RelationshipExpander` |
 | `marking` | **Graph + Marking + Store** (marking) | `MarkingResolver`, `TlpV2Level`, granular selector resolution |
-| `store` | **Graph + Marking + Store** (store) | `StixStore`, `MemoryStore`, `StixQuery`, `ImportReport` |
+| `store` | **Graph + Marking + Store** (store) | `StixStore`, `MemoryStore`, `StixQuery`, `TextMatch`, `ImportReport` |
 | `store-fs` | **Graph + Marking + Store** (durable store) | `FsStore` (implies `store`) |
 | `taxii` | **TAXII Client** | `TaxiiClient`, `TaxiiEnvelope`, auth, pagination, TLS/DANE |
 | `taxii-store` | **TAXII collection ingest** | `ingest_collection` into `StixStore` (implies `taxii` + `store`) |
@@ -75,7 +75,7 @@ Rust modules (`core`, `model`, …) are implementation layout. Enable capabiliti
 - `validate`: profile-based Validation Pipeline (`Validator`, structured `STIX-E/W/I/H` diagnostics, raw JSON entry). Implies `serde` and `pattern`.
 - `graph`: STIX property graph over parsed bundles (`StixGraph::from_bundle`, SRO traversal, inlined refs, `RelationshipExpander`). Implies `serde`.
 - `marking`: TLP and statement marking resolution (`MarkingResolver`, `TlpV2Level`, granular selectors). Implies `serde`.
-- `store`: in-memory STIX object store (`MemoryStore`, `StixQuery`, `ImportReport`). Implies `serde`.
+- `store`: in-memory STIX object store (`MemoryStore`, `StixQuery`, `TextMatch`, `ImportReport`). Implies `serde`.
 - `store-fs`: filesystem-backed durable store (`FsStore`). Implies `store`.
 - `taxii`: TAXII 2.1 HTTP client (`TaxiiClient`, `TaxiiEnvelope`, Bearer/Basic/API-key auth, cursor + header pagination, retry, rustls TLS with PEM and PKCS#12 mTLS). Implies `serde`.
 - `taxii-store`: paginated collection fetch into `MemoryStore` / `FsStore` via `ingest_collection`. Implies `taxii` and `store`.
@@ -153,10 +153,13 @@ Requires the **`serde`** feature (default).
 | Method | Description |
 | ------ | ----------- |
 | `bundle.objects()` | All objects in document order. |
+| `bundle.into_objects()` | Take the objects, in document order, without cloning them. |
 | `bundle.get(&StixId)` | Untyped lookup by id. |
 | `bundle.get_typed::<T>(&StixId)` | Typed lookup (`Malware`, registered custom types, …). |
 | `bundle.objects_of_type::<T>()` | Iterator over all objects of type `T`. |
-| `bundle.extra_properties(&StixId)` | Top-level `x_*` and hoisted extension keys peeled at parse. |
+| `bundle.extra_properties(&StixId)` | Properties captured beside the typed fields at parse: top-level `x_*` keys, top-level extension properties, and other unknown top-level keys. |
+| `bundle.objects_with_extra_properties()` | Every object with its captured properties carried on the object itself, so each one serializes as it was read. Stores keep this form. |
+| `Bundle::from_objects(id, objects)` | Build a bundle without reference validation. A typed object's captured properties move to `extra_properties`; a custom object keeps all of its properties. |
 | `bundle.validate_refs()` | Re-run in-bundle ref existence and ref-kind checks (normally called during parse). |
 | `bundle.validate()` | Collect T1 SHOULD-level semantic warnings (see below). |
 
@@ -171,6 +174,8 @@ The originally sketched `get::<T>()` API is implemented as **`get_typed::<T>()`*
 | `max_bundle_bytes` | 256 MiB | Max bytes read from stream / checked for string parse. |
 | `max_object_count` | `usize::MAX` | Max objects in one bundle. |
 | `allow_custom` | `false` | Unknown `type` → error unless registered or allowed. |
+| `decode_email_encoded_words` | `true` | Decode RFC 2047 encoded-words in `email-message` headers while parsing, in time linear in each header's length. Turn off for STIX JSON whose values are already decoded. |
+| `deadline` | `None` | Stop with `ParseError::DeadlineExceeded` once this `Instant` has passed; checked before each object and before reference validation. Set with `ParseOptions::deadline(instant)`. `FsStore` drops it. |
 
 Register custom STIX types on a `ParseOptions` instance (not global). Implement [`BundleObjectCast`](model::BundleObjectCast) on your type and call `ParseOptions::register_custom_type::<T>("x-my-type")`. See `tests/integration.rs`.
 
@@ -228,12 +233,12 @@ flowchart LR
 | Component | Role | Status |
 | --------- | ---- | ------ |
 | Lexer | Tokenizer; 64 KiB input cap | Done |
-| Parser | Recursive-descent parser; dict keys, ref-list `[*]`, custom SCO types | Done |
+| Parser | Recursive-descent parser; dict keys, ref-list `[*]`, custom SCO types; 64-level depth (parentheses, `NOT`, `IN` lists, and qualifiers), 256 observations, and 256 comparisons per observation, all enforced while parsing | Done |
 | SCO type checker | Property paths, `extensions.'…'`, `_ref.type`, ISSUBSET on CIDR strings | Done |
-| Evaluator | Level 1-3 evaluation, `matches_single`, `matches_single_with_bundle`, `evaluate_observed_data` | Done |
+| Evaluator | Level 1-3 evaluation, `matches_single`, `matches_single_with_bundle`, `evaluate_observed_data`; each observation expression is matched against each observation once, within a step limit | Done |
 | Observation context | `ObservationContext`, `TimestampedObservation`, observed-data builder | Done |
-| Path resolver | Object-path resolution (extensions, ref lists, binary fields), CIDR, `_ref` via bundle | Done |
-| Regex safety | Regex compile size limit + PCRE DOTALL for `MATCHES` | Done |
+| Path resolver | Object-path resolution (extensions, ref lists, binary fields), CIDR, `_ref` via bundle; each dereference step keeps every object once and is capped | Done |
+| Regex safety | Regex compile size limit + PCRE DOTALL for `MATCHES`; regexes compiled once and shared by every pattern, within a 64 MiB cache | Done |
 | Canonical printer | `Pattern::canonical`, `Display` | Done |
 | Observable extraction | `Pattern::simple_observables` | Done. Exact `=` and `IN` values only. Qualifiers, `AND`, `FOLLOWEDBY`, and `NOT` return `UnsupportedReason`. |
 
@@ -294,6 +299,17 @@ Evaluation notes (STIX §9):
 - **`file:hashes.MD5`**: dictionary dot-key syntax per §9.7.3.
 - **`extensions.'…'`**: predefined SCO extension paths (e.g. `windows-pebinary-ext.sections[*].entropy`).
 - **`ISSUBSET` / `ISSUPERSET` on string**: IP/CIDR subset checks per §9.6.
+
+### Evaluation limits
+
+| Limit | Value | When exceeded |
+| ----- | ----- | ------------- |
+| `MAX_REF_DEREFERENCES` | 8 `_ref` or `_refs` dereferences in one object path | `Pattern::parse` fails with `PatternError::TypeError`. |
+| `MAX_PATH_TARGETS` | 10,000 distinct objects reached by one dereference step | Evaluation fails with `PatternMatchError::PathTooWide`. |
+| `MAX_EVAL_STEPS` | 10,000,000 steps in one evaluation | Evaluation fails with `PatternMatchError::StepLimitExceeded`. |
+| `MATCHES_REGEX_CACHE_BYTES_GLOBAL` | 64 MiB of compiled `MATCHES` regexes kept for every pattern in the process | The least recently used regexes are dropped and compiled again when next used. |
+
+Each dereference step keeps every object it reaches once, so a chain of `_refs[*]` over objects that reference each other visits each object once per step instead of once per path. Evaluation records whether each observation expression matches each observation, so nested `AND`, `OR`, `FOLLOWEDBY`, `WITHIN`, `REPEATS`, and `START`/`STOP` do not re-evaluate their operands. A step is one object visited on a path, one observation expression checked against one observation, one `IN` list item, or 64 bytes of a string scanned by `LIKE`. A `MATCHES` search walks the regex's lazy DFA with a fresh cache and costs one step per 64 bytes of the string it reads (at least one) and one per 16 bytes of DFA states it builds, charged every 4 KiB, so a long search stops at the limit as it goes and the same search always costs the same steps. When the lazy DFA quits (on a non-ASCII byte next to a Unicode word boundary) or gives up (when it keeps rebuilding its states), the search falls back to the full regex engine, whose work per byte grows with the regex's NFA states active at once: it costs one step per 64 bytes of the string for every 16 NFA states of the regex (at least one), charged before it starts, so it does not start when that does not fit in the steps left. Over 107 distinct `MATCHES` regexes from published STIX content (the OASIS elevator and slider idioms, the STIX 2.1 specification examples, the OASIS pattern validator tests, and the spuc examples) and common detection shapes (Unicode `\w`, `\d`, and `\b`, large repetitions, alternations), each evaluated against 1, 16, and 256 observations of 1 KiB to 64 KiB strings, ASCII or not, none reaches `MAX_EVAL_STEPS`. In a release build, regexes built to defeat the lazy DFA stop at it after 0.6 to 1.3 s when the lazy DFA gives up on them, and after 1.2 to 4 s when a Unicode `\b` sends non-ASCII strings to the full engine, the longest for the largest such regex a pattern can hold (`[ab]*a[ab]{14000}\b`, which keeps up to 14,000 NFA states active at once). Compiling a `MATCHES` regex costs one step per 8 bytes of the size limit it compiles under: 64 KiB, or 1 MiB for larger regexes. `MATCHES` regexes are compiled on first use and kept in one cache shared by every pattern, measured by the heap bytes of each compiled regex and its lazy DFA, and each fallback search reuses a search cache that no other search is using. `LIKE` places each `%`-separated segment at its leftmost match in one pass.
 
 Fixtures: `tests/fixtures/pattern/` (§9.8 examples) and `tests/fixtures/pattern/sco-fields/` (manifest-driven SCO field paths, 276 cases). Integration tests: `tests/pattern_parse.rs`, `tests/pattern_spec_eval.rs`, `tests/pattern_eval_operators.rs`, `tests/pattern_eval_sco_fields.rs`, `tests/pattern_eval_errors.rs`, `tests/pattern_eval_security.rs`, `tests/pattern_indicator.rs` (requires `pattern` feature).
 
@@ -378,8 +394,9 @@ Integration tests: `tests/graph.rs` (`graph` feature). Ref path inventory is sha
 The optional **`marking`** feature resolves effective TLP and statement markings at query time:
 
 - **`TlpV2Level`:** all five predefined TLP 2.0 UUIDs; `TLP:AMBER` vs `TLP:AMBER+STRICT` preserved with distinct `permits_disclosure` behavior.
-- **`MarkingResolver`:** indexes `marking-definition` objects from a bundle; `effective_for_object` (most restrictive wins), `effective_for_property` / `effective_for_selector` (granular selectors with JSON path resolution), `permits_disclosure(audience)`, and `EffectiveMarking::language_tags` for granular language markings.
-- **Granular selectors:** syntax validated at parse; `selector_matches_target` resolves selectors against wire JSON at marking resolution time.
+- **`MarkingResolver`:** indexes `marking-definition` objects from a bundle; `effective_for_object` (most restrictive wins), `effective_for_property` / `effective_for_selector` (object-level markings plus the granular markings that cover the selector, most restrictive wins), `permits_disclosure(audience)` (object-level and every granular marking), `permits_property_disclosure(selector, audience)`, and `EffectiveMarking::language_tags` for granular language markings.
+- **Fail closed:** the nine predefined TLP 1.x and 2.0 ids resolve from a built-in table whether or not their definitions are in the bundle, and a definition stored under one of them cannot change its level. A ref nothing resolves is in `EffectiveMarking::unresolved_marking_refs`; a custom definition whose TLP 2.0 extension, legacy `tlp` definition, or `TLP:` name claims an unknown level is in `unrecognized_tlp_refs`; a custom object's marking entry that does not parse is in `invalid_marking_refs`, as written. Markings on a marking definition apply transitively. `EffectiveMarking::is_resolved` is false while any of these lists is non-empty, and disclosure is then refused (`EffectiveMarking::permits_disclosure`).
+- **Granular selectors:** syntax validated at parse; `selector_matches_target` resolves selectors against wire JSON at marking resolution time, including the custom (`x_*`) and extension properties the bundle captured for the object.
 
 ```rust
 use rstix::marking::{MarkingResolver, TlpV2Level};
@@ -397,12 +414,15 @@ Acceptance tests: `tests/marking.rs` (`marking` feature).
 
 The optional **`store`** feature provides an object-safe [`StixStore`](store::StixStore) trait and [`MemoryStore`](store::MemoryStore):
 
-- **Versioned SDO/SRO storage:** `upsert` appends new versions when content changes; identical re-upserts deduplicate.
-- **SCO asserted-id preservation:** store key is always the source `id`; UUIDv5 fingerprint is computed for dedup **reporting** only (`FingerprintConflict` in [`ImportReport`](store::ImportReport)).
-- **Typed queries:** [`StixQuery`](store::StixQuery) builder with type-indexed scans, id filter, `modified_after`, labels, **`text_search`**, pagination (`QueryCursor` / `next_cursor`), and `StoreError::InvalidQuery` for out-of-range cursors.
+- **Every property kept:** stores keep each object with the properties a parse captured beside its typed fields (`x_*` properties, top-level extension properties, and other unknown top-level properties) on the object itself, as `Bundle::objects_with_extra_properties` gives them. `import_bundle` stores that form, `FsStore` writes and loads it, `get` returns it, and `export_bundle` hands the properties back to the bundle's `extra_properties`, so an exported bundle serializes, and resolves markings, as the bundle it came from. TAXII envelope objects carry the same form.
+- **Versioned SDO/SRO storage:** versions of an SDO, SRO, or custom object are kept in `modified` order. A version whose `modified` time is already stored deduplicates when identical and replaces the stored one otherwise; an older version joins the history without becoming the latest, so re-importing history cannot bring back a revoked object. Objects without a `modified` time keep their order of arrival, ahead of the versions that have one; storing one that is already kept makes it the newest of them again instead of adding a copy, so writing a history back leaves it as it was. At most [`MAX_VERSIONS_PER_ID`](store::MAX_VERSIONS_PER_ID) versions are kept per id: storing another drops the oldest, and a version older than all of them is not stored ([`ImportReport::versions_dropped`](store::ImportReport::versions_dropped) counts both). Storing a version costs the same however many versions the id has.
+- **Marking definitions are never versioned (STIX §7.2.1):** a marking definition that arrives under a stored definition's id with different content is not stored, so a permissive definition cannot replace a restrictive one. `import_objects` and `import_bundle` list the id in [`ImportReport::marking_conflicts`](store::ImportReport::marking_conflicts), and `export_bundle` returns the stored definition. A `FsStore` file holding differing entries for one marking definition loads the first and lists the id in `LoadReport::marking_conflicts`.
+- **SCO asserted-id preservation:** store key is always the source `id`; UUIDv5 fingerprint is computed for dedup **reporting** only (`FingerprintConflict` in [`ImportReport`](store::ImportReport)). An import reports the conflicts of the SCOs it imports, so paginated ingest lists each conflict once.
+- **Typed queries:** [`StixQuery`](store::StixQuery) builder with type-indexed scans, id filter, `modified_after`, labels, **`text_search`**, pagination (`QueryCursor` / `next_cursor`), and `StoreError::InvalidQuery` for out-of-range cursors. [`StixQuery::text_match`](store::StixQuery::text_match) compares `text_search` as a substring (default), a [`TextMatch::Token`](store::TextMatch::Token) with a boundary on both sides, or a [`TextMatch::Exact`](store::TextMatch::Exact) indexed value. `MemoryStore::query` filters borrowed objects against their indexed text, sorts the matching ids, and clones only the returned page. Every match mode reads each object's indexed text in one pass; a token search that finds an occurrence without a boundary continues from the term's longest overlap with itself instead of searching again one character later, so it finds overlapping occurrences without rescanning. A query fails with `StoreError::Budget` past [`MAX_QUERY_STEPS`](store::MAX_QUERY_STEPS) steps (one per object checked and one per 64 bytes of indexed text compared), or past [`StixQuery::step_limit`](store::StixQuery::step_limit), and releases the store when it does.
+- **Existence checks:** [`StixStore::contains`](store::StixStore::contains) checks for an id; `MemoryStore` and `FsStore` answer without cloning the object.
 - **SCO updates:** changed SCO content under the same asserted id updates the stored payload (`ImportReport::objects_updated`).
 - **Export / delete:** [`StixStore::export_bundle`](store::StixStore::export_bundle) and [`StixStore::delete`](store::StixStore::delete) on all store backends.
-- **`FsStore`** (`store-fs` feature): durable JSON-on-disk store with hot in-memory index; reopens persistently across process restarts. [`FsStore::reload_from_disk`](store::FsStore::reload_from_disk) re-reads object envelopes so long-lived handles (for example daemon `--stix-store` enrichment) observe writes from `taxii sync` without reopening the root directory.
+- **`FsStore`** (`store-fs` feature): durable JSON-on-disk store with hot in-memory index; reopens persistently across process restarts. [`FsStore::reload_from_disk`](store::FsStore::reload_from_disk) re-reads object envelopes so long-lived handles (for example daemon `--stix-store` enrichment) observe writes from `taxii sync` without reopening the root directory. A file that cannot be read or parsed under the store's `ParseOptions` is skipped and listed in the [`LoadReport`](store::LoadReport) that `reload_from_disk` returns and [`FsStore::load_report`](store::FsStore::load_report) keeps; the other files still load. A write whose stored form would not load back is refused with `StoreError::NotReloadable` before anything changes. `import_objects` and `import_bundle` write each id's file once per call, however many of its versions the call holds.
 
 ```rust
 use rstix::store::{FsStore, MemoryStore, StixQuery, StixStore};
@@ -419,19 +439,31 @@ let durable = FsStore::open("/var/lib/rstix/store")?;
 
 Acceptance tests: `tests/store.rs` (`store` feature), `tests/store_fs.rs` (`store-fs` feature).
 
+### Store and ingest limits
+
+| Limit | Value | When exceeded |
+| ----- | ----- | ------------- |
+| `store::MAX_QUERY_STEPS` | 10,000,000 steps in one query: one per object checked, one per 64 bytes of indexed text compared | The query fails with `StoreError::Budget`. `StixQuery::step_limit` sets a lower or higher limit for one query. |
+| `store::MAX_VERSIONS_PER_ID` | 1,000 versions of one object id | The oldest version is dropped, or the incoming one when it is older than all kept; `ImportReport::versions_dropped` and `LoadReport::versions_dropped` count them. |
+| `IngestOptions::max_pages_per_sync` | 10,000 objects pages in one ingest (`DEFAULT_MAX_PAGES_PER_SYNC`) | The ingest fails with `TaxiiError::SyncLimitExceeded`; the pages already imported stay in the store. |
+| `IngestOptions::max_objects_per_sync` | 1,000,000 objects in one ingest (`DEFAULT_MAX_OBJECTS_PER_SYNC`) | The ingest fails with `TaxiiError::SyncLimitExceeded` before importing the page that would pass it. |
+| Ingest page size | Twice the filter's `limit` objects on one page | The ingest fails with `TaxiiError::OversizedPage` before the page's objects are parsed. |
+
 ### Graph + Marking + Store invariant decisions
 
 | Area | Enforced behavior | Notes |
 | ---- | ----------------- | ----- |
 | Graph SRO edges | `relationship` and `sighting` indexed; sighting type is `"sighting"`. | Full payload via `SroEdgePayload` / `Edge::relationship()` / `Edge::sighting()`. |
 | Graph ref traversal | `out_refs` / `in_refs` return owned `(path, id)` pairs (including dangling targets). | Zero-copy not possible for owned inlined target ids outside the bundle. |
-| Marking resolution | Most restrictive TLP wins; granular selectors use JSON path matching; custom objects read wire common props. | `MarkingResolver` is query-time; validation pipeline emits separate TLP encoding warnings. |
-| Marking disclosure | `permits_disclosure(audience)` uses `created_by_ref` vs audience for SameOrganization vs ThirdParty. | Amber+Strict blocks third parties per TLP 2.0 rules. |
+| Marking resolution | Most restrictive TLP wins, across object-level markings, the granular markings that apply, and markings on those marking definitions; predefined TLP ids resolve without their definitions; granular selectors use JSON path matching on the object with its captured custom and extension properties; custom objects read wire common props. | `MarkingResolver` is query-time; validation pipeline emits separate TLP encoding warnings. |
+| Marking disclosure | `permits_disclosure(audience)` uses `created_by_ref` vs audience for SameOrganization vs ThirdParty, counts every granular marking, and is false while any marking is unresolved or claims an unknown TLP level. | Amber+Strict blocks third parties per TLP 2.0 rules. |
 | Store object-safety | `StixStore::get` returns owned clones; `MemoryStore::get_sco` returns owned `StoredSco`. | Required for `dyn StixStore` vtable safety. |
 | Store SCO keys | Asserted source id is always the store key; UUIDv5 fingerprint is reporting-only. | Never silently rewrite SCO ids. |
 | Store import refs | `ImportReport::unresolved_references` lists targets missing from **both** the imported bundle and the store. | Supports incremental TAXII ingest (`taxii-store`). |
-| Store search | Full-text index updated on upsert; `StixQuery::text_search` is case-insensitive substring match. | Typed filters compose with text search. |
+| Store search | Full-text index updated on upsert; `StixQuery::text_search` is a case-insensitive substring, token, or exact match per `StixQuery::text_match`, each one pass over an object's indexed text. | Typed filters compose with text search; only the returned page is cloned; a query is bounded by `MAX_QUERY_STEPS`. |
 | FsStore durability | One JSON file per object id under `objects/`; atomic write via temp file + rename. An id that does not map to a plain file name fails with `StoreError::InvalidObjectId` before anything is written. | `store-fs` feature implies `store`. |
+| FsStore load | Each `objects/*.json` file loads on its own. An unreadable or unparseable file, or one that holds an id other than its file name, is skipped and reported in `LoadReport::skipped`; leftover `*.json.tmp` files are ignored. Loading never applies RFC 2047 decoding, since stored values are already decoded. | Open the store with the `ParseOptions` it is written with, for example the same `allow_custom`. |
+| FsStore writes | Every object is serialized and parsed back under the store's `ParseOptions` before the in-memory index or disk changes; an object that fails is `StoreError::NotReloadable` and the whole call writes nothing. | Keeps every saved object loadable. |
 
 ## TAXII Client
 
@@ -452,7 +484,7 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 | ------ | ---------------- |
 | `new(config)` | Build client with rustls (TLS 1.2 **and** 1.3). |
 | `discover()` | `GET /taxii2/` |
-| `discover_via_srv(domain, config)` | DNS SRV `_taxii2._tcp.{domain}` then discovery |
+| `discover_via_srv(domain, config)` | DNS SRV `_taxii2._tcp.{domain}` then discovery. Unless the SRV record is DNSSEC-validated, the server certificate must be valid for `domain`, not the SRV target, and credentials are sent only after that check. |
 | `api_root(url)` | `GET {api_root}/` |
 | `collections(url)` / `collection(url, id)` | List / get collection |
 | `objects` / `objects_stream` / `poll_objects` / `poll_object_pages` | Paginated GET objects. `poll_object_pages` takes a [`PollBudget`](taxii::PollBudget) and delivers each page, returning [`PollStop::Budget`](taxii::PollStop) when the server still has more. `poll_objects` collects those pages and returns `PollBudgetExceeded` at that stop. |
@@ -470,19 +502,22 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 | `new(base_url)` | none | Server base URL (HTTPS required unless opted out). |
 | `base_url(s)` | none | Override base URL. |
 | `auth(provider)` | none | [`BearerAuth`](taxii::BearerAuth), [`BasicAuth`](taxii::BasicAuth), [`ApiKeyHeader`](taxii::ApiKeyHeader). |
-| `timeout(d)` | 30s | HTTP timeout. |
+| `timeout(d)` | 30s | HTTP timeout, and the time each objects page may take to parse. |
 | `user_agent(s)` | `rstix/{version}` | User-Agent header. |
-| `retry_policy(p)` | exponential | [`RetryPolicy`](taxii::RetryPolicy). |
+| `retry_policy(p)` | exponential | [`RetryPolicy`](taxii::RetryPolicy). No wait exceeds `max_delay`; a `Retry-After` longer than that ends the retries with the server's error. |
 | `preflight(p)` | `Enabled` | [`PreflightPolicy`](taxii::PreflightPolicy): client-side `can_read`/`can_write` guards. |
 | `post_submit(p)` | `PollUntilComplete` | [`PostSubmitPolicy`](taxii::PostSubmitPolicy): poll status after POST 202. |
 | `capability(p)` | `Enforce` | [`CapabilityPolicy`](taxii::CapabilityPolicy): verify API Root `versions` + collection `media_types`. |
 | `server_trust(p)` | `SystemRoots` | [`ServerTrustPolicy`](taxii::ServerTrustPolicy): PKIX, SPKI pin, or DANE. |
 | `tlsa_cache(c)` | empty | [`TlsaCache`](taxii::TlsaCache): shared TLSA store for DANE. |
 | `dns_nameserver(addr)` | system resolver | Override DNS for SRV/TLSA lookups (local CoreDNS). |
-| `dane_require_dnssec(b)` | `true` | When `server_trust` is `Dane`: DNSSEC-validate TLSA prefetch and SRV; set `false` for unsigned lab DNS only. |
+| `dane_require_dnssec(b)` | `true` | When `server_trust` is `Dane`: DNSSEC-validate TLSA prefetch and SRV and use only records proven Secure; set `false` for unsigned lab DNS only. |
+| `server_identity(name)` | URL host | Check the server certificate (and, under `Dane`, look up TLSA) for `name` instead of the URL host. The connection, SNI, and `Host` header keep the URL host. |
+| `clock_skew_correction(b)` | `true` | Shift a caller-supplied `added_after` by the server's HTTP `Date` offset. Cursors taken from `X-TAXII-Date-Added-Last` during pagination are never shifted, and an offset over 24 hours is ignored. Turn off when the caller's own `added_after` came from the server. |
 | `client_certificate(c)` | none | [`ClientCertificate`](taxii::ClientCertificate): mTLS (PEM or PKCS#12, rustls). |
 | `allow_insecure_http(b)` | `false` | Allow `http://` (tests/interop only). |
-| `address_filter(f)` | none | Keep only destinations `f` accepts. Name lookup drops rejected addresses and fails when none remain. IP literals are checked on every request, including absolute URLs from the server. Redirects and proxies are disabled. With no filter, resolver, redirect, and proxy behavior stay unchanged. |
+| `address_filter(f)` | none | Keep only destinations `f` accepts. Name lookup drops rejected addresses and fails when none remain. IP literals are checked on every request, including absolute URLs from the server. Requests go through the proxy the environment (or `proxies`) names, and each destination is checked before the proxy sees it: an IP literal, a cloud-metadata host name when `f` rejects `169.254.169.254`, or a host that resolves locally to a rejected address is refused. Redirects are followed one hop at a time with the same check, at most 10 hops, never from HTTPS to HTTP unless `allow_insecure_http` is set, and credentials go only to the original origin. With no filter, resolver, redirect, and proxy behavior stay unchanged. |
+| `proxies(http, https, no_proxy)` | environment | Proxy URLs for `http://` and `https://` destinations and the `NO_PROXY` list, in place of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. The proxy's own host is exempt from `address_filter`. |
 | `max_response_bytes(n)` | 512 MiB | Reject oversized bodies (`Content-Length` or streaming cap) → [`TaxiiError::ResponseTooLarge`](taxii::TaxiiError::ResponseTooLarge). |
 | `parse_options(o)` | default | STIX parse options for envelope objects. |
 | `status_poll_interval(d)` | 1s | Delay between status polls. |
@@ -502,7 +537,9 @@ The optional **`taxii`** feature provides an OASIS TAXII 2.1 HTTP client for all
 | [`resolve_tlsa_with_options(...)`](taxii::resolve_tlsa_with_options) | TLSA lookup with [`DnsLookupOptions`](taxii::DnsLookupOptions). |
 | [`DnsLookupOptions`](taxii::DnsLookupOptions) | `validate_dnssec` for `*_with_options` helpers (default `false`; TAXII client sets from `dane_require_dnssec` when `Dane`). |
 
-[`ServerTrustPolicy::Dane`](taxii::ServerTrustPolicy::Dane) prefetches TLSA into [`TlsaCache`](taxii::TlsaCache) before HTTPS, then matches the server certificate at handshake (RFC 7671, fail-closed, usages 0-3). With default [`dane_require_dnssec(true)`](taxii::TaxiiClientConfig::dane_require_dnssec), those TLSA lookups and SRV records in [`discover_via_srv`](taxii::TaxiiClient::discover_via_srv) are DNSSEC-validated (TAXII §8.5.2 SHOULD). Set `dane_require_dnssec(false)` only for unsigned lab DNS. [`dns_nameserver`](taxii::TaxiiClientConfig::dns_nameserver) overrides the resolver target; it does not disable DNSSEC.
+[`ServerTrustPolicy::Dane`](taxii::ServerTrustPolicy::Dane) prefetches TLSA into [`TlsaCache`](taxii::TlsaCache) before HTTPS, then matches the server certificate at handshake (RFC 7671, fail-closed, usages 0-3). With default [`dane_require_dnssec(true)`](taxii::TaxiiClientConfig::dane_require_dnssec), those TLSA lookups and SRV records in [`discover_via_srv`](taxii::TaxiiClient::discover_via_srv) are DNSSEC-validated (TAXII §8.5.2 SHOULD), and only records the resolver proves Secure are used: an answer that is Insecure, Bogus, or Indeterminate is an `InvalidServerTrust` error before any connection. Set `dane_require_dnssec(false)` only for unsigned lab DNS. [`dns_nameserver`](taxii::TaxiiClientConfig::dns_nameserver) overrides the resolver target; it does not disable DNSSEC.
+
+Usage 3 (DANE-EE) accepts a matching end-entity certificate without PKIX. Usage 2 (DANE-TA) builds the chain to the TLSA-matched anchor and checks name and expiry. Usage 1 (PKIX-EE) requires a matching end-entity certificate and PKIX. Usage 0 (PKIX-TA) requires PKIX and a match on an intermediate or the trust anchor of the validated path itself; a matching certificate the server sends but the path does not use does not count.
 
 ```mermaid
 flowchart LR
@@ -564,7 +601,9 @@ TLS version policy: `build_rustls_config` passes `[&TLS12, &TLS13]` to rustls. N
 | `MissingPaginationHeaders` | `more=true` without `next` or `X-TAXII-Date-Added-Last`. |
 | `StatusPollTimeout` | Status polling exceeded `status_max_polls`. |
 | `UnsupportedApiRoot` / `UnsupportedCollectionMedia` | Capability checks failed. |
-| `InvalidServerTrust` | Pinning/DANE/TLS config error; DANE TLSA missing/mismatch; DNSSEC-validated DNS failure when `dane_require_dnssec(true)`. |
+| `InvalidServerTrust` | Pinning/DANE/TLS config error; DANE TLSA missing/mismatch; DNSSEC-validated DNS failure, or an answer with no Secure record, when `dane_require_dnssec(true)`; an invalid `server_identity`. |
+| `RateLimited` / `ServerError` | HTTP 429 / 5xx after retries, or at once when `Retry-After` exceeds `RetryPolicy::max_delay`. |
+| `RepeatedPaginationCursor` | A page did not advance `next` or `added_after`. |
 | `Unauthorized { challenges, .. }` | HTTP 401 with parsed auth challenges. |
 | `RequestedRangeNotSatisfiable` | HTTP 416 (streams recover automatically). |
 
@@ -574,6 +613,8 @@ TLS version policy: `build_rustls_config` passes `[&TLS12, &TLS13]` to rustls. N
 cargo test -p rstix --features taxii --test taxii_client
 cargo test -p rstix --features taxii-store --test taxii_store
 ```
+
+`tests/taxii/dane_tests.rs` runs discovery against a local DNS responder and TLS server: an unvalidated TLSA answer fails before any connection, and an SRV target whose certificate names only itself receives no request or credential.
 
 Optional live TLS / DNS / mTLS harness ([`tests/taxii-live/README.md`](tests/taxii-live/README.md)):
 
@@ -649,7 +690,8 @@ Each object is validated as a one-object synthetic [`Bundle`](model::Bundle) bef
 
 Notes:
 
-- Each TAXII page is imported separately (memory bounded by page size).
+- Each TAXII page is imported separately (memory bounded by page size). A page holding more than twice the filter's `limit` objects fails the ingest with `TaxiiError::OversizedPage` before its objects are parsed.
+- An ingest fetches at most [`IngestOptions::max_pages_per_sync`](taxii::IngestOptions::max_pages_per_sync) pages (default 10,000) and receives at most [`IngestOptions::max_objects_per_sync`](taxii::IngestOptions::max_objects_per_sync) objects (default 1,000,000). Past either it fails with `TaxiiError::SyncLimitExceeded`, and the pages imported before stay in the store.
 - With **no validator**, reference checks run **after all pages** against the full store (forward refs across pages resolve correctly). With a validator, unresolved refs are still audited post-ingest via [`ImportReport::unresolved_references`](store::ImportReport::unresolved_references).
 - Re-ingest is **idempotent** (`ImportReport::objects_deduplicated`).
 **Offline test:**
@@ -709,24 +751,27 @@ Request invariants (all calls): `Accept: application/taxii+json;version=2.1`, `U
 | Envelope custom props | Flattened `x_*` on `TaxiiEnvelope` / `TaxiiStatus` | `with_custom`; CSD01 §3.15.1 |
 | Response media type | Success responses must include TAXII JSON `Content-Type` | `MissingContentType` / `InvalidContentType` |
 | TLS | rustls with **TLS 1.2 and TLS 1.3** (no 1.0/1.1); optional SPKI pinning and DANE | `ServerTrustPolicy`, `build_rustls_config`, `SpkiPin`, `TlsaCache`, `resolve_tlsa` |
-| DANE (`ServerTrustPolicy::Dane`) | Fail-closed TLSA association (RFC 7671 usages 0-3); default `dane_require_dnssec(true)` DNSSEC-validates TLSA prefetch and SRV | `evaluate_dane`, `dane_require_dnssec`, TLSA prefetch in `TaxiiHttp` |
+| DANE (`ServerTrustPolicy::Dane`) | Fail-closed TLSA association (RFC 7671 usages 0-3); default `dane_require_dnssec(true)` DNSSEC-validates TLSA prefetch and SRV and uses only Secure records. PKIX-TA matches only CAs on the validated path | `evaluate_dane`, `dane_require_dnssec`, TLSA prefetch in `TaxiiHttp` |
 | SPKI pin-only | `PinnedSpkiOnly` accepts matching pin without hostname or expiry checks (spec section 8.5.2 pinning) | Documented on `ServerTrustPolicy::PinnedSpkiOnly` |
 | Response size cap | Rejects when `Content-Length` exceeds `max_response_bytes` before read; streaming bodies capped chunk-by-chunk | `read_response_body` |
 | Capability checks | With `Enforce`: collection `media_types` must include TAXII 2.1 and/or STIX 2.1 object types; API Root `versions` must include TAXII 2.1; `max_content_length` must be integer **> 0** | `CapabilityPolicy::Disabled` skips checks (interop only); wire JSON is never coerced |
 | POST status | Poll until complete by default (`PostSubmitPolicy`) | `ReturnInitial` for one-shot 202 |
-| Pagination continuation | `more=true` requires `next` or `X-TAXII-Date-Added-Last`. `poll_object_pages` returns `PollStop::Budget` when the page or object budget is exhausted and `RepeatedPaginationCursor` when the filter does not advance. `poll_objects` reports the budget stop as `PollBudgetExceeded` | `MissingPaginationHeaders`, `PollBudgetExceeded`, `RepeatedPaginationCursor` |
-| HTTP 416 recovery | Streams reset the cursor and restore baseline `added_after`. `poll_object_pages` does that once, then returns the 416 when recovery would repeat the same filter. `poll_objects` uses that loop | Pagination streams and `PollBudget` |
-| Clock skew | When a prior response cached skew seconds, adjust `added_after` by that delta; **when skew is unset, leave `added_after` unchanged** (do not drop the filter) | `with_clock_skew_*`; unit-tested |
+| Pagination continuation | `more=true` requires `next` or `X-TAXII-Date-Added-Last`. `poll_object_pages` returns `PollStop::Budget` when the page or object budget is exhausted. Every paginated call (`poll_object_pages`, the streams, and `ingest_collection`) ends with `RepeatedPaginationCursor` when a page does not advance the filter. `poll_objects` reports the budget stop as `PollBudgetExceeded` | `MissingPaginationHeaders`, `PollBudgetExceeded`, `RepeatedPaginationCursor` |
+| HTTP 416 recovery | Streams, `poll_object_pages`, and `ingest_collection` reset the cursor and restore baseline `added_after` once, then return the 416 when recovery would repeat the same filter | Pagination streams and `PollBudget` |
+| Clock skew | When a prior response cached skew seconds, adjust the caller's `added_after` by that delta; **when skew is unset, leave `added_after` unchanged** (do not drop the filter). A cursor taken from a response during pagination is sent unchanged, a `Date` more than 24 hours off is ignored, and `clock_skew_correction(false)` turns the shift off. Shifts saturate at the RFC 3339 range instead of overflowing | `with_clock_skew_*`; unit-tested |
+| Retry-After | A server delay up to `RetryPolicy::max_delay` is honored; a longer one, including a far-future date, ends the retries with the server's error instead of sleeping | `RateLimited` / `ServerError` keep `retry_after` |
 | HTTP 401 | `WWW-Authenticate` challenges parsed on `Unauthorized`; auth-params must not become fake schemes (CSD01 Table 2 multi-challenge) | `AuthChallenge`, `parse_www_authenticate` |
-| SRV selection | RFC 2782 weighted random; `"."` targets skipped | `resolve_taxii_srv` |
+| SRV selection | RFC 2782 weighted random; `"."` targets, port 0, and targets that are not plain host names are skipped | `resolve_taxii_srv` |
+| SRV identity | Without a DNSSEC-validated SRV record, `discover_via_srv` checks the certificate against the queried domain (RFC 6125 §6.2.1); `server_identity` overrides the name | Credentials leave only after the TLS check |
 | Discovery default | `TaxiiDiscovery::default_api_root()` helper | Optional `default` field |
 | Status detail version | Optional on wire (spec example omits it) | `StatusDetail.version: Option<String>` |
-| `added_after` precision | Six fractional digits via `TaxiiTimestamp` | Filter encode + header fallback consume |
+| `added_after` precision | Six fractional digits via `TaxiiTimestamp`; digits past the microsecond are dropped at parse so a timestamp equals its wire form | Filter encode + header fallback consume |
 | Pagination cursor | `next` is opaque; never constructed client-side | Header fallback when `next` absent |
+| Envelope parsing | Envelope bodies are parsed on the Tokio blocking pool within the client's `timeout` (or an earlier `ParseOptions::deadline`), failing with `ParseError::DeadlineExceeded` past it; other JSON responses over 64 KiB are parsed there too; paging reads `X-TAXII-Date-Added-Last` from the response without copying the page | Async runtime threads stay free during large pages, and a slow page cannot run on unbounded |
 | Auth secrets | `SecretString`; redacted `Debug` | Credentials never in `TaxiiError` messages |
 | Pagination headers | `TaxiiPaged<T>` exposes `X-TAXII-Date-Added-First` / `Last` | One-shot GETs and streams |
 | HTTPS | Required by default; `allow_insecure_http(true)` for tests | Spec section 3.3 |
-| Destination filter | `address_filter` rejects IP literals before the request and drops rejected DNS answers. Redirects and proxies are off while a filter is set | `TaxiiError::DestinationRejected` for a rejected literal. No filter leaves redirects and the default resolver in place |
+| Destination filter | `address_filter` rejects IP literals before the request and drops rejected DNS answers. Behind a proxy it checks each destination before the proxy sees it, and redirects are followed one hop at a time with a check per hop | `TaxiiError::DestinationRejected` for a rejected destination, `TaxiiError::Redirect` for a redirect that cannot be followed. No filter leaves redirects and the default resolver in place |
 | DELETE preflight | Requires both `can_read` and `can_write` | Spec section 5.7 |
 | Manifest Accept | TAXII + STIX media types | Spec section 5.3 |
 | DNS SRV discovery | `resolve_taxii_srv` + `TaxiiClient::discover_via_srv` | `_taxii2._tcp` records |
@@ -818,7 +863,7 @@ The Validation Pipeline re-runs the same checks on typed objects during the sche
 
 SCO `*_enc` properties (§3.1 / §3.9.1) MUST be IANA character-set names and MUST NOT appear without their base property. Typed fields: **`file.name_enc`**, **`directory.path_enc`**, **`email-message.subject_enc`**, **`email-message.body_enc`**. Vendor `_enc` keys in [`ScoCommonProps::extra`](model::common::ScoCommonProps) follow the same pairing and charset rules via [`validate_vendor_enc_pairings`](model::common::ScoCommonProps::validate_vendor_enc_pairings) on every SCO type.
 
-`email-message` RFC 2047 encoded-words in header string fields (`subject`, `message_id`, `body`, `received_lines`, `additional_header_fields`) are decoded on ingest (§6.6). Pattern evaluation can still address vendor `_enc` siblings through `common.extra` (for example `[email-message:subject_enc = 'UTF-8']` when the wire object carries `subject_enc` alongside `subject`).
+`email-message` RFC 2047 encoded-words in header string fields (`subject`, `message_id`, `received_lines`, `additional_header_fields`) are decoded once, on wire ingest (§6.6): `parse_bundle`, `parse_object*`, and TAXII envelopes decode while [`ParseOptions::decode_email_encoded_words`](model::ParseOptions) is on (the default). `body` is message content and is not decoded. Serde deserialization never decodes, so serializing and deserializing a message returns it unchanged, and `FsStore` loads with decoding off. A malformed encoded-word or an unknown charset is kept as written. Pattern evaluation can still address vendor `_enc` siblings through `common.extra` (for example `[email-message:subject_enc = 'UTF-8']` when the wire object carries `subject_enc` alongside `subject`).
 
 Negative fixtures: `tests/fixtures/spec/sco/file-name-enc-*.json`, `directory-path-enc-*.json`, `file-extra-enc-without-base.json`; observed-data SRO embedding: `tests/fixtures/spec/sdo/observed-data-deprecated-objects-sro.json`; standalone `x_*` custom props: `tests/fixtures/spec/sdo/identity-standalone-extra.json`; bundle unmodeled top-level capture: `tests/bundle.rs` (`unmodeled_top_level_property_captured_in_extra_properties`).
 
@@ -1083,7 +1128,7 @@ The **Data Model + Serialization** phase validates STIX invariants at deserializ
 | `Relationship.relationship_type` | ASCII `[a-z0-9-]` only; `stop_time` must be later than `start_time` when both set. Per-type source/target matrix is checked by `Bundle::validate()` (T1). | T0 + T1 |
 | `Sighting.summary` | Wire bool or string; stored as `Option<String>` (`true`/`false` normalized); serializes bool for `"true"`/`"false"`. | T0 |
 | SDO/SRO common props | `SdoSroCommonProps::validate`: id prefix matches `type`, `modified >= created`, marking refs not self, ref kind checks for `created_by_ref` / marking refs, `ExtensionMap::validate`. | T0 |
-| Bundle container | Rejects bundle `spec_version`; requires bundle id prefix; `validate_refs` checks existence + ref kinds; serialize merges `x_*` from `extra_properties`. | T0 |
+| Bundle container | Rejects bundle `spec_version`; requires bundle id prefix; `validate_refs` checks existence + ref kinds; serialize writes every captured property from `extra_properties` back at the object's top level, so a parsed bundle writes back the objects it read. | T0 |
 | Semantic validation (`Bundle::validate()`) | Returns `ValidationReport` with SHOULD-level warnings (STIX-W0031, SCO deterministic id, ISO 3166 country, CAPEC/CVE, relationship matrix). Granular selector semantics and language-content §7.1.1 rules are enforced at parse; `Bundle::validate()` still emits matching warnings for bundles assembled without wire re-parse. | T1 |
 | SDO type-specific MUST (partial list) | Observed-data XOR + ordering + count range; indicator time window; malware family name when `is_family: true`; malware-analysis `result` or `analysis_sco_refs` + SCO kind on `analysis_sco_refs` + time ordering; location geo rules; kill-chain phase empties; `OpinionValue` closed vocab; non-empty SDO `name`; non-empty grouping `context`; non-empty report/grouping `object_refs`. | T0 |
 | Report / Grouping / Note / Opinion `object_refs` | Each ref must exist in bundle; ref kind is any STIX Object (`validate_stix_object_ref`); all four types require non-empty lists. | T0 |
@@ -1092,19 +1137,19 @@ The **Data Model + Serialization** phase validates STIX invariants at deserializ
 | `Relationship` per-type matrix | Advisory via `Bundle::validate()` (`ValidationCode::RelationshipEndpointMatrixInvalid`). | T1 |
 | `language-content` | `object_modified` is `Option<StixTimestamp>`; `lang` rejected on common props; bundle requires STIX Object `object_ref` to exist; `object_modified` mismatch and translation type/list-length/object-shape mirroring for existing target fields rejected at parse (§7.1.1); keys for properties that do not exist on the target MUST be ignored (no error, no warning). | T0 |
 | SCO `*_enc` (§3.1 / §3.9.1) | Typed `file.name_enc`, `directory.path_enc`, `email-message.subject_enc` / `body_enc`; all SCO types validate vendor `_enc` keys in `common.extra` via `validate_vendor_enc_pairings`. | T0 |
-| `email-message` headers (§6.6) | RFC 2047 encoded-words decoded on ingest for `subject`, `message_id`, `body`, `received_lines`, and `additional_header_fields`. | T0 |
+| `email-message` headers (§6.6) | RFC 2047 encoded-words decoded once on wire ingest for `subject`, `message_id`, `received_lines`, and `additional_header_fields` (`ParseOptions::decode_email_encoded_words`); serde round trips and `FsStore` reloads do not decode again. | T0 |
 | `marking-definition` | `spec_version` required; legacy `definition_type` + `definition` required when `extensions` empty. | T0 |
 | `extension-definition` | Rejects `extensions`, `confidence`, and `lang` on common props. | T0 |
 | SCO ref/format checks | `file.contains_refs` SCO kind; domain-name/email-addr/url RFC MUST format validation at parse; ipv4/ipv6/mac address format at parse; hash map key syntax and known-algorithm value formats (§2.7 / §10.7); observed-data `object_refs` SCO or SRO kind; artifact `encryption_algorithm` closed vocab at parse. | T0 |
 | Standalone unknown top-level keys | `serde_json::from_str::<T>()` captures unmodeled keys in `common.extra` / meta `extra` via flatten; [`parse_object_with_extras`](crate::parse_object_with_extras) matches bundle peel/hoist/capture. Bundle parse drains into `Bundle::extra_properties()`. | T0 capture |
 | Observed-data deprecated `objects` | Embedded map accepts SCO and SRO members; refs between embedded members resolve at bundle parse (not required as top-level bundle objects). | T0 |
-| Extension map | Predefined extension keys (`*-ext`, TLP definition id) must not carry `extension_type`; toplevel-property-extension entries peeled before typed deserialize and hoisted keys stored in `extra_properties` (with unmodeled top-level keys captured on reparse via `common.extra` drain). | T0 |
+| Extension map | Predefined extension keys (`*-ext`, TLP definition id) must not carry `extension_type`; a toplevel-property-extension entry stays in `extensions`, its properties at the object's top level land in `extra_properties` with the other unmodeled top-level keys, and a property nested in the entry that the top level lacks is copied there. | T0 |
 | `Sighting.count` | `0..=999_999_999` when present. | T0 |
 | `Sighting` time window | `last_seen >= first_seen` when both set. | T0 |
 | `Sighting.where_sighted_refs` | Each entry must be `identity` or `location` (`WhereSightedRef`). | T0 |
 | `Relationship` / `Sighting` ref kind | `source_ref` / `target_ref` must be SDO or SCO kinds; `sighting_of_ref` must be SDO kind (checked via `StixObjectKind` on the id prefix). | T0 |
 | Bundle reference existence | After parse, every collected internal ref must resolve to an object id present in the same bundle (`BundleReferenceMissing`). | T0 |
-| `x_*` top-level properties | Keys prefixed `x_` are peeled before typed deserialize and stored in `Bundle::extra_properties()` keyed by object id; re-merged on bundle serialize. | T0 |
+| `x_*` top-level properties | Keys prefixed `x_` are peeled before typed deserialize and stored in `Bundle::extra_properties()` keyed by object id; written back at the top level on bundle serialize. | T0 |
 | SDO `type` field | Each SDO struct rejects wrong/missing `"type"` at deserialize. | T0 |
 | SDO typed refs | `Malware.operating_system_refs` and `MalwareAnalysis` VM/OS/software refs use `SoftwareId`; sample refs use typed unions. | T0 |
 | `Indicator.pattern` | Stored as `IndicatorPattern` enum (`Stix` vs `Other`); wire JSON remains flat `pattern` / `pattern_type` / `pattern_version`. | T0 |

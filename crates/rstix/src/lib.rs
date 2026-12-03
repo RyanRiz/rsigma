@@ -101,6 +101,9 @@ pub enum ParseError {
     /// A STIX id string failed to parse (`type--uuid` / UUID shape).
     #[error(transparent)]
     InvalidStixId(#[from] core::StixIdError),
+    /// Parsing passed [`ParseOptions::deadline`](model::ParseOptions::deadline).
+    #[error("parse did not finish before its deadline")]
+    DeadlineExceeded,
 }
 
 #[cfg(feature = "pattern")]
@@ -129,13 +132,13 @@ pub use marking::{
     DisclosureContext, EffectiveMarking, MarkingResolver, StatementMarking, TlpV1Level, TlpV2Level,
 };
 
-#[cfg(feature = "store-fs")]
-pub use store::FsStore;
 #[cfg(feature = "store")]
 pub use store::{
     FingerprintConflict, ImportReport, MemoryStore, QueryCursor, QueryResult, StixQuery, StixStore,
-    StoreError, StoredSco,
+    StoreError, StoredSco, TextMatch,
 };
+#[cfg(feature = "store-fs")]
+pub use store::{FsStore, LoadReport, SkippedFile};
 
 #[cfg(feature = "serde")]
 pub use model::{

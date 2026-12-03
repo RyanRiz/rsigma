@@ -2,7 +2,7 @@ name: Engine (PostgreSQL)
 
 # Runs the PostgreSQL backend's SQL in a real PostgreSQL server, for the shared
 # engine cases and for SigmaHQ rules whose conditions need grouping (checked
-# against eval). Triggered only by changes to that backend, its engine tests,
+# against eval), and its TimescaleDB formats in a real TimescaleDB. Triggered only by changes to that backend, its engine tests,
 # the shared engine cases, the shared conversion core, or eval.
 on:
   push:
@@ -15,6 +15,8 @@ on:
       - "crates/rsigma-convert/Cargo.toml"
       - "crates/rsigma-convert/src/*.rs"
       - "crates/rsigma-convert/src/backends/postgres/**"
+      - "crates/rsigma-convert/src/backends/regex_bounds.rs"
+      - "crates/rsigma-convert/src/backends/regex_bounds/**"
       - "crates/rsigma-parser/Cargo.toml"
       - "crates/rsigma-parser/src/**"
       - "crates/rsigma-ir/Cargo.toml"
@@ -48,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read # read repo for checkout
-    # Same pinned SigmaHQ commit as the corpus regression job in ci.yml.
+    # Same pinned SigmaHQ commit as the `cli-smoke` job in ci.yml.
     env:
       SIGMA_CORPUS_SHA: "994da16651194500b607a3007186c29779e1f961"
     steps:
@@ -58,6 +60,9 @@ jobs:
       - uses: $/.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # The engine workflows all build `rsigma-convert` tests with default
+          # features, so they share one cache entry instead of saving three.
+          shared-key: rsigma-convert-engines
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch SigmaHQ rules at pinned SHA
         run: |

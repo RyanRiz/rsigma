@@ -1,15 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use axum::Router;
 use axum::extract::{Extension, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use rsigma_eval::{
     CorrelationConfig, MatchDetailLevel, OnUnknown, Pipeline, ProcessResult, RoutingPlan, TenantId,
     load_schema_config,
@@ -28,6 +28,7 @@ use rsigma_runtime::{
 use super::auth::AuthIdentity;
 use super::batch;
 use super::bundle::BundleFormat;
+use super::enrichment::intake::EnrichmentIntake;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
@@ -106,6 +107,7 @@ struct EvaluatedBatch {
 type SharedEventFilter = Arc<dyn Fn(serde_json::Value) -> Vec<serde_json::Value> + Send + Sync>;
 
 use super::health::HealthState;
+use super::json::Json;
 use super::listen::ListenAddr;
 use super::metrics::Metrics;
 use super::reload;
@@ -117,6 +119,20 @@ enum BoundListener {
     Tcp(tokio::net::TcpListener),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener),
+}
+
+/// Effective API listener protections, resolved from `daemon.api.*` and the
+/// matching flags.
+#[derive(Debug, Clone)]
+pub struct ApiListenerSettings {
+    /// `Host` and `Origin` validation for a TCP listener. `None` on a
+    /// `unix://` listener, which filesystem permissions guard instead.
+    pub host_guard: Option<rsigma_runtime::HostGuard>,
+    /// Connection cap and read timeouts.
+    pub limits: rsigma_runtime::http_server::ServeLimits,
+    /// How long a client may take to finish the TLS handshake.
+    #[cfg(feature = "daemon-tls")]
+    pub tls_handshake_timeout: std::time::Duration,
 }
 
 /// Effective live event-tap limits, resolved from `daemon.tap.*` plus the
@@ -210,13 +226,20 @@ struct AppState {
     start_time: Instant,
     /// Channel for HTTP event ingestion. Set when --input is http.
     event_tx: Option<mpsc::Sender<RawEvent>>,
-    /// Channel for on-demand source resolution triggers.
-    sources_trigger_tx: Option<mpsc::Sender<rsigma_runtime::sources::refresh::RefreshTrigger>>,
+    /// On-demand source resolution requests.
+    source_requests: Option<rsigma_runtime::RefreshRequests>,
     /// The instrumented source resolver (provides cache access for invalidation API).
     source_resolver: Option<Arc<super::instrumented_resolver::InstrumentedResolver>>,
     /// Channel for OTLP event ingestion. Always set when daemon-otlp is compiled in.
     #[cfg(feature = "daemon-otlp")]
     otlp_event_tx: mpsc::Sender<RawEvent>,
+    /// Limits on how far one OTLP request may expand.
+    #[cfg(feature = "daemon-otlp")]
+    otlp_limits: rsigma_runtime::OtlpLimits,
+    /// Request slots and receive and decode budgets shared by both OTLP
+    /// transports.
+    #[cfg(feature = "daemon-otlp")]
+    otlp_budgets: super::otlp::OtlpBudgets,
     /// The daemon-wide source registry for API endpoints.
     source_registry: Arc<rsigma_runtime::sources::registry::DaemonSourceRegistry>,
     /// Opt-in field observer. `Some` when the daemon was started with
@@ -279,18 +302,22 @@ pub struct DaemonConfig {
     /// Tenant bound to the single selected pull source.
     pub input_tenant: Option<rsigma_eval::TenantId>,
     /// Tenant-bound NATS subscriptions.
-    #[allow(dead_code)]
     pub nats_tenants: Vec<super::tenancy::NatsTenantBinding>,
     /// Retain detection events engine-wide: `--include-event` or capture.
     /// Enrichers that read the event also turn retention on.
     pub include_event: bool,
     pub pretty: bool,
     pub api_addr: super::listen::ListenAddr,
+    /// Host validation, connection limits, and timeouts for the API listener.
+    pub api_listener: ApiListenerSettings,
     pub event_filter: Arc<EventFilter>,
     pub state_db: Option<PathBuf>,
     pub state_save_interval: u64,
     pub input: String,
     pub stdin_mode: StdinMode,
+    /// Limits on how far one OTLP logs request may expand into events.
+    #[cfg(feature = "daemon-otlp")]
+    pub otlp_limits: rsigma_runtime::OtlpLimits,
     pub output: Vec<String>,
     pub buffer_size: usize,
     pub batch_size: usize,
@@ -311,6 +338,10 @@ pub struct DaemonConfig {
     pub allow_remote_include: bool,
     /// Refuse a rule load in which any rule fails to parse.
     pub strict_rules: bool,
+    /// What a rule load does with rules that have runtime placeholders.
+    pub runtime_placeholders: rsigma_runtime::RuntimePlaceholderPolicy,
+    /// Steps one runtime placeholder match may take.
+    pub runtime_placeholder_budget: u64,
     /// Enable opt-in bloom-filter pre-filtering of positive substring
     /// matchers. Off by default; benefit is workload-dependent.
     pub bloom_prefilter: bool,
@@ -577,6 +608,53 @@ fn watch_dir_for_file(path: &Path) -> PathBuf {
     }
 }
 
+/// Load and build the alert pipeline at `path`, refusing a subject override
+/// that overlaps the daemon's input.
+fn checked_alert_pipeline(
+    path: &Path,
+    input: &super::tenancy::InputSubjects,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+) -> Result<AlertPipeline, String> {
+    let pipeline = load_alert_pipeline_file(path)
+        .and_then(|file| build_alert_pipeline(file, enrichment_fields))
+        .map_err(|e| e.to_string())?;
+    if let Some(subject) = pipeline.incident_nats_subject() {
+        input.check("group.nats_subject", subject)?;
+    }
+    Ok(pipeline)
+}
+
+/// Load and build the risk layer at `path`, refusing a subject override that
+/// overlaps the daemon's input.
+fn checked_risk_layer(
+    path: &Path,
+    input: &super::tenancy::InputSubjects,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+) -> Result<RiskLayer, String> {
+    let layer = load_risk_file(path)
+        .and_then(|file| build_risk_layer(file, enrichment_fields))
+        .map_err(|e| e.to_string())?;
+    if let Some(subject) = layer.risk_event_nats_subject() {
+        input.check("nats_subject", subject)?;
+    }
+    if let Some(subject) = layer.incident_nats_subject() {
+        input.check("incident.nats_subject", subject)?;
+    }
+    Ok(layer)
+}
+
+/// The enricher id behind each `inject_field` path of the current
+/// enrichment pipeline, empty without one.
+fn enrichment_fields_of(
+    swap: &ArcSwap<Option<Arc<EnrichmentPipeline>>>,
+) -> Arc<HashMap<Vec<String>, String>> {
+    swap.load()
+        .as_ref()
+        .as_ref()
+        .map(|pipeline| pipeline.enrichment_fields())
+        .unwrap_or_default()
+}
+
 pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let batch = config.runs_batch();
     let metrics = Arc::new(Metrics::new());
@@ -642,6 +720,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     engine.set_pipeline_paths(config.pipeline_paths.clone());
     engine.set_allow_remote_include(config.allow_remote_include);
     engine.set_strict_rules(config.strict_rules);
+    engine.set_runtime_placeholder_policy(config.runtime_placeholders);
+    engine.set_runtime_placeholder_budget(config.runtime_placeholder_budget);
+    engine.set_follow_external_links(crate::follow_external_links());
     engine.set_match_detail(config.match_detail);
     engine.set_require_tenant(config.tenancy.enabled);
     engine.set_max_state_entries_per_tenant(config.tenancy.quotas.correlation_state);
@@ -685,9 +766,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // pipeline references external sources.
     let has_dynamic =
         !config.source_registry.is_empty() || config.pipelines.iter().any(|p| p.is_dynamic());
-    let mut sources_trigger_tx_val: Option<
-        mpsc::Sender<rsigma_runtime::sources::refresh::RefreshTrigger>,
-    > = None;
+    let mut source_requests: Option<rsigma_runtime::RefreshRequests> = None;
     let mut source_results: Option<
         tokio::sync::watch::Receiver<Option<rsigma_runtime::RefreshResult>>,
     > = None;
@@ -747,6 +826,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let mut instrumented =
             super::instrumented_resolver::InstrumentedResolver::new(metrics.clone());
         instrumented.set_watchlists(watchlist_registry.clone());
+        #[cfg(feature = "daemon-nats")]
+        instrumented.set_nats_config(config.nats_config.clone());
         if let Err(err) = instrumented.prepare_taxii(&declared_sources) {
             tracing::error!(error = %err, "Failed to prepare TAXII sources");
             eprintln!("Error preparing TAXII sources: {err}");
@@ -814,11 +895,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         if !all_sources.is_empty() {
             let scheduler = rsigma_runtime::sources::refresh::RefreshScheduler::new();
             source_results = Some(scheduler.result_receiver());
-            sources_trigger_tx_val = Some(scheduler.trigger_sender());
+            source_requests = Some(scheduler.requests());
             if !watchlist_ids.is_empty() {
                 super::watchlist_api::spawn_sweeper(
                     watchlist_registry.clone(),
-                    sources_trigger_tx_val.clone(),
+                    source_requests.clone(),
                     metrics.clone(),
                     state_store.clone(),
                 );
@@ -826,22 +907,26 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
             // Spawn NATS control subject listener for remote re-resolution triggers
             #[cfg(feature = "daemon-nats")]
-            {
-                let nats_url = config.nats_config.url.clone();
-                let trigger_tx = scheduler.trigger_sender();
-                tokio::spawn(async move {
-                    let subject = rsigma_runtime::sources::refresh::NATS_CONTROL_SUBJECT;
-                    if let Err(e) = rsigma_runtime::sources::refresh::nats_control_loop(
-                        &nats_url, subject, trigger_tx,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            error = %e,
-                            "NATS control subject listener failed"
-                        );
-                    }
-                });
+            match control_connect_config(&config.input, &config.nats_config) {
+                Some(control) => {
+                    let trigger_tx = scheduler.trigger_sender();
+                    tokio::spawn(async move {
+                        let subject = rsigma_runtime::sources::refresh::NATS_CONTROL_SUBJECT;
+                        if let Err(e) = rsigma_runtime::sources::refresh::nats_control_loop(
+                            &control, subject, trigger_tx,
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                "NATS control subject listener failed"
+                            );
+                        }
+                    });
+                }
+                None => tracing::debug!(
+                    "NATS control subject not started: the event input is not a nats:// URL"
+                ),
             }
 
             // Collect optional source IDs for background retry
@@ -900,6 +985,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 .correlation_rules_loaded
                 .set(stats.correlation_rules as i64);
             metrics.rule_parse_errors.set(stats.parse_errors as i64);
+            metrics
+                .runtime_placeholder_rules
+                .set(stats.runtime_placeholder_rules as i64);
             health.set_ready(true);
         }
         Err(e) => {
@@ -944,6 +1032,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                                 untenanted = stats.discarded_untenanted,
                                 tenanted = stats.discarded_tenanted,
                                 "Discarded correlation entries that do not match the tenancy mode"
+                            );
+                        }
+                        if stats.discarded_future > 0 {
+                            tracing::warn!(
+                                discarded = stats.discarded_future,
+                                "Discarded correlation entries whose timestamps are past max_future_skew"
                             );
                         }
                         tracing::info!(
@@ -999,7 +1093,14 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 .allow_custom(config.stix_store_allow_custom);
             match rstix::store::FsStore::open_with_parse_options(path, parse_options) {
             Ok(store) => {
-                tracing::info!(path = %path.display(), "STIX store opened for enrichment");
+                let report = store.load_report();
+                warn_skipped_stix_files(&report);
+                tracing::info!(
+                    path = %path.display(),
+                    versions = report.versions_loaded,
+                    skipped = report.skipped.len(),
+                    "STIX store opened for enrichment"
+                );
                 std::sync::Arc::new(store)
             }
             Err(e) => {
@@ -1038,10 +1139,14 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         }
     }
 
+    let input_subjects =
+        super::tenancy::InputSubjects::new(&config.input, &config.nats_tenants, &config.output);
+    let enrichment_fields = enrichment_fields_of(&enrichment_swap);
+
     // Build the alert pipeline. Failures exit cleanly because no I/O has
     // started yet.
     if let Some(path) = config.alert_pipeline_path.as_ref() {
-        match load_alert_pipeline_file(path).and_then(build_alert_pipeline) {
+        match checked_alert_pipeline(path, &input_subjects, enrichment_fields.clone()) {
             Ok(mut pipeline) => {
                 pipeline.set_tenant_quotas(config.tenancy.quotas.alert_pipeline());
                 tracing::info!(path = %path.display(), "Alert pipeline loaded");
@@ -1054,29 +1159,45 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // pruning entries past their window at boot.
                 if restore_state && let Some(ref store) = state_store {
                     match store.load_alert_pipeline().await {
-                        Ok(Some(snap)) => {
+                        Ok(Some((snap, skips))) => {
                             let version = snap.version;
                             let now = chrono::Utc::now().timestamp();
+                            metrics.record_alert_pipeline_restore_skips(&skips);
+                            if skips.total() > 0 {
+                                tracing::warn!(
+                                    dedup = skips.dedup,
+                                    incidents = skips.incidents,
+                                    silences = skips.silences,
+                                    inhibit_sources = skips.inhibit_sources,
+                                    "Left out unreadable alert-pipeline snapshot entries"
+                                );
+                            }
                             let restored = alert_state
                                 .write()
                                 .map(|mut state| {
-                                    let stats = pipeline.restore_detailed(
+                                    let report = pipeline.restore_report(
                                         &mut state,
                                         snap,
                                         now,
                                         config.tenancy.enabled,
                                     );
-                                    if let Some(stats) = &stats
-                                        && (stats.discarded_untenanted > 0
-                                            || stats.discarded_tenanted > 0)
-                                    {
-                                        tracing::warn!(
-                                            untenanted = stats.discarded_untenanted,
-                                            tenanted = stats.discarded_tenanted,
-                                            "Discarded alert-pipeline entries that do not match the tenancy mode"
-                                        );
+                                    if let Some(report) = &report {
+                                        let stats = &report.stats;
+                                        if stats.discarded_untenanted > 0
+                                            || stats.discarded_tenanted > 0
+                                        {
+                                            tracing::warn!(
+                                                untenanted = stats.discarded_untenanted,
+                                                tenanted = stats.discarded_tenanted,
+                                                "Discarded alert-pipeline entries that do not match the tenancy mode"
+                                            );
+                                        }
+                                        metrics
+                                            .alert_pipeline_restore_skipped_total
+                                            .with_label_values(&["silence", "over_limit"])
+                                            .inc_by(report.silences_skipped as u64);
                                     }
-                                    stats.is_some()
+                                    report.is_some()
                                 })
                                 .unwrap_or(false);
                             if restored {
@@ -1134,7 +1255,15 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         (true, Some(dir), Some(ring)) => {
             match super::capture::CaptureSpool::start(
                 dir,
-                config.capture.max_spool_bytes,
+                super::capture::SpoolBudget {
+                    max_spool_bytes: config.capture.max_spool_bytes,
+                    max_tenant_bytes: config
+                        .tenancy
+                        .enabled
+                        .then_some(config.tenancy.quotas.capture_spool_bytes)
+                        .flatten()
+                        .map(|bytes| bytes as u64),
+                },
                 config.capture.spool_queue_capacity,
                 ring,
                 metrics.clone(),
@@ -1151,7 +1280,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // Build the risk layer. Failures exit cleanly because no I/O has started yet.
     if let Some(path) = config.risk_path.as_ref() {
-        match load_risk_file(path).and_then(build_risk_layer) {
+        match checked_risk_layer(path, &input_subjects, enrichment_fields.clone()) {
             Ok(mut layer) => {
                 layer.set_max_open_entities_per_tenant(config.tenancy.quotas.risk_entities);
                 tracing::info!(path = %path.display(), "Risk layer loaded");
@@ -1159,9 +1288,17 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // entries past their window at boot.
                 if restore_state && let Some(ref store) = state_store {
                     match store.load_risk().await {
-                        Ok(Some(snap)) => {
+                        Ok(Some((snap, skips))) => {
                             let version = snap.version;
                             let now = chrono::Utc::now().timestamp();
+                            metrics.record_risk_restore_skips(&skips);
+                            if skips.entities > 0 || skips.contributions > 0 {
+                                tracing::warn!(
+                                    entities = skips.entities,
+                                    samples = skips.contributions,
+                                    "Left out unreadable risk snapshot entries"
+                                );
+                            }
                             let restored = risk_state
                                 .write()
                                 .map(|mut state| {
@@ -1380,12 +1517,16 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // their contributing rules through the live incident map.
     let disposition_state = if config.dispositions.enabled {
         tracing::info!("Triage feedback loop enabled (POST/GET /api/v1/dispositions)");
-        let state = super::dispositions::DispositionState::with_capture(
+        let mut state = super::dispositions::DispositionState::with_capture(
             config.dispositions.config.clone(),
             metrics.clone(),
             alert_state.clone(),
             capture_spool,
         );
+        let rules = processor.clone();
+        state.set_rule_catalog(Arc::new(move |tenant, rule_id: &str| {
+            rules.knows_rule(tenant, rule_id)
+        }));
         // Roll the window forward for idle rules on a timer.
         state.spawn_pruner();
         // Restore persisted disposition state (unless --clear-state), pruning
@@ -1419,9 +1560,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         // Optional pull source: load the declared dynamic source(s) and ingest
         // each refreshed payload as dispositions over the Phase 0 seam.
         if let Some(src_path) = config.dispositions.source.as_ref() {
-            match rsigma_runtime::sources::registry::load_external_sources(std::slice::from_ref(
-                src_path,
-            )) {
+            match rsigma_runtime::sources::registry::load_external_sources_with(
+                std::slice::from_ref(src_path),
+                crate::follow_external_links(),
+            ) {
                 Ok(loaded) => {
                     let sources: Vec<_> = loaded.into_iter().map(|(s, _)| s).collect();
                     if sources.is_empty() {
@@ -1435,7 +1577,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             count = sources.len(),
                             "Disposition pull source loaded"
                         );
-                        state.spawn_source(sources);
+                        #[cfg_attr(not(feature = "daemon-nats"), allow(unused_mut))]
+                        let mut resolver = rsigma_runtime::DefaultSourceResolver::new();
+                        #[cfg(feature = "daemon-nats")]
+                        resolver.set_nats_config(config.nats_config.clone());
+                        state.spawn_source(sources, resolver);
                     }
                 }
                 Err(e) => {
@@ -1463,7 +1609,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let sink = if let Some(ref spec) = config.audit.sink {
             let spec = super::audit::audit_sink_spec(spec);
             let (sink, _on_full) = build_sink(&spec, config.pretty, SinkRole::Audit, &config).await;
-            Some(Arc::new(tokio::sync::Mutex::new(sink)))
+            Some(sink)
         } else {
             None
         };
@@ -1473,6 +1619,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 max_entries: config.audit.max_entries,
                 max_age: config.audit.max_age,
                 max_body_bytes: config.audit.max_body_bytes,
+                rate_limit: config.audit.rate_limit,
+                known_tenants: Arc::new(configured_tenants(&config)),
             },
             metrics.clone(),
             sink,
@@ -1490,7 +1638,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let mut watchlists = super::watchlist_api::WatchlistApi::new(
         watchlist_registry,
         source_registry.clone(),
-        sources_trigger_tx_val.clone(),
+        source_requests.clone(),
         metrics.clone(),
     );
     if let Some(store) = state_store.clone() {
@@ -1500,6 +1648,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         }));
     }
 
+    // One set of request slots and budgets for both OTLP transports.
+    #[cfg(feature = "daemon-otlp")]
+    let otlp_budgets = super::otlp::OtlpBudgets::new();
+
     let app_state = AppState {
         processor: processor.clone(),
         metrics: metrics.clone(),
@@ -1507,10 +1659,14 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         reload_tx: reload_tx.clone(),
         start_time,
         event_tx: http_event_tx,
-        sources_trigger_tx: sources_trigger_tx_val.clone(),
+        source_requests: source_requests.clone(),
         source_resolver: source_resolver_val,
         #[cfg(feature = "daemon-otlp")]
         otlp_event_tx,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_limits: config.otlp_limits,
+        #[cfg(feature = "daemon-otlp")]
+        otlp_budgets: otlp_budgets.clone(),
         source_registry,
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
@@ -1526,6 +1682,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         watchlists: watchlists.clone(),
     };
 
+    let silence_routes =
+        get(list_silences)
+            .post(create_silence)
+            .layer(axum::extract::DefaultBodyLimit::max(
+                rsigma_runtime::MAX_SILENCE_REQUEST_BYTES,
+            ));
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -1538,7 +1700,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         .route("/api/v1/incidents/{id}", get(get_incident))
         .route("/api/v1/incidents/{id}/bundle", get(get_incident_bundle))
         .route("/api/v1/risk", get(list_risk_entities))
-        .route("/api/v1/silences", get(list_silences).post(create_silence))
+        .route("/api/v1/silences", silence_routes)
         .route("/api/v1/silences/{id}", delete(delete_silence))
         .route(
             "/api/v1/dispositions",
@@ -1585,8 +1747,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // routing, where `MatchedPath` carries the route pattern into the
     // permission lookup. The TraceLayer added below wraps it, so rejected
     // requests are traced too. OTLP/gRPC does not pass through this layer;
-    // the gRPC service checks its own request metadata (see
-    // `OtlpLogsGrpcService::export`).
+    // its server checks the same credentials from the request headers before
+    // reading the body (see `otlp::OtlpGrpcServer`).
     let app = match config.api_auth.as_ref() {
         Some(auth) => {
             tracing::info!("API authentication enabled");
@@ -1655,30 +1817,32 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // before any client can observe the daemon as ready. The same streams
     // are moved into the serve task below, so a signal delivered during the
     // remaining setup is coalesced and still triggers a clean drain.
-    let mut shutdown_fut: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = {
+    let shutdown_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
             let sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
             let sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-            Some(Box::pin(shutdown_signal(sigint, sigterm)))
+            Box::pin(shutdown_signal(sigint, sigterm))
         }
         #[cfg(not(unix))]
         {
-            Some(Box::pin(shutdown_signal()))
+            Box::pin(shutdown_signal())
         }
     };
 
     #[cfg(feature = "daemon-otlp")]
     let otlp_routes = {
-        let grpc_service = rsigma_runtime::LogsServiceServer::new(OtlpLogsGrpcService {
-            event_tx: event_tx.clone(),
-            metrics: metrics.clone(),
-            auth: config.api_auth.clone(),
-            tenancy: config.tenancy.enabled,
-        })
-        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+        let grpc_service = super::otlp::OtlpGrpcServer::new(
+            super::otlp::OtlpLogsGrpcService {
+                event_tx: event_tx.clone(),
+                metrics: metrics.clone(),
+                limits: config.otlp_limits,
+                tenancy: config.tenancy.enabled,
+            },
+            config.api_auth.clone(),
+            otlp_budgets,
+        );
         tonic::service::Routes::from(app).add_service(grpc_service)
     };
 
@@ -1715,9 +1879,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // same `reload_tx` channel the file watcher and HTTP endpoint
     // use, so every reload trigger funnels through one task).
     let sighup_reload_tx = reload_tx.clone();
-    let sighup_sources_tx = sources_trigger_tx_val.clone();
+    let sighup_sources = source_requests.clone();
     tokio::spawn(async move {
-        reload::sighup_listener(sighup_reload_tx, sighup_sources_tx).await;
+        reload::sighup_listener(sighup_reload_tx, sighup_sources).await;
     });
 
     // Spawn reload handler — uses LogProcessor::reload_rules for atomic hot-reload.
@@ -1733,6 +1897,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let reload_enrichment_metrics = enrichment_metrics.clone();
     let reload_source_cache = initial_source_cache.clone();
     let reload_applied = applied_sources.clone();
+    let reload_source_requests = source_requests.clone();
     #[cfg(feature = "stix-enrich")]
     let reload_stix_fs_store = stix_fs_store.clone();
     let reload_alert_pipeline_swap = alert_pipeline_swap.clone();
@@ -1741,6 +1906,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let reload_risk_swap = risk_swap.clone();
     let reload_risk_state = risk_state.clone();
     let reload_risk_path = config.risk_path.clone();
+    let reload_input_subjects = input_subjects.clone();
     let reload_tenant_quotas = config.tenancy.quotas;
     #[cfg(feature = "daemon-tls")]
     let reload_tls_state = tls_state.clone();
@@ -1789,6 +1955,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         reload_metrics
                             .rule_parse_errors
                             .set(stats.parse_errors as i64);
+                        reload_metrics
+                            .runtime_placeholder_rules
+                            .set(stats.runtime_placeholder_rules as i64);
                         *reload_applied.lock().unwrap() =
                             applied_from_capture(&reload_processor, &captured);
                         refresh_watchlist_caps(&reload_watchlists, &reload_processor);
@@ -1811,7 +1980,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             tracing::info!("Reloading rules and pipelines...");
             let captured = seed_applied(&reload_processor, reload_source_cache.as_deref());
 
-            match reload_processor.reload_rules() {
+            // With a refresh scheduler, sources are re-fetched in the
+            // background and their new values trigger a rebuild, so a source
+            // that does not answer cannot hold the reload.
+            let reloaded = match &reload_source_requests {
+                Some(requests) => {
+                    let reloaded = reload_processor.rebuild_from_sources();
+                    requests.request_all();
+                    reloaded
+                }
+                None => reload_processor.reload_rules(),
+            };
+            match reloaded {
                 Ok(stats) => {
                     tracing::info!(
                         detection_rules = stats.detection_rules,
@@ -1838,6 +2018,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     reload_metrics
                         .rule_parse_errors
                         .set(stats.parse_errors as i64);
+                    reload_metrics
+                        .runtime_placeholder_rules
+                        .set(stats.runtime_placeholder_rules as i64);
                     reload_health.set_ready(true);
                     *reload_applied.lock().unwrap() =
                         applied_from_capture(&reload_processor, &captured);
@@ -1855,14 +2038,25 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             // detection enrichment in production.
             if let Some(path) = reload_enrichers_path.as_deref() {
                 #[cfg(feature = "stix-enrich")]
-                if let Some(store) = reload_stix_fs_store.as_ref()
-                    && let Err(e) = store.reload_from_disk()
-                {
-                    tracing::error!(
-                        error = %e,
-                        "Failed to reload STIX store from disk; keeping previous enrichment index"
-                    );
-                    reload_metrics.reloads_failed.inc();
+                if let Some(store) = reload_stix_fs_store.clone() {
+                    let reloaded =
+                        match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
+                            Ok(reloaded) => reloaded,
+                            Err(err) if err.is_panic() => {
+                                std::panic::resume_unwind(err.into_panic())
+                            }
+                            Err(_) => continue,
+                        };
+                    match reloaded {
+                        Ok(report) => warn_skipped_stix_files(&report),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "Failed to reload STIX store from disk; keeping previous enrichment index"
+                            );
+                            reload_metrics.reloads_failed.inc();
+                        }
+                    }
                 }
                 match super::enrichment::load_enrichers_file(path).and_then(|file| {
                     super::enrichment::build_enrichers_full(
@@ -1913,13 +2107,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
             }
 
+            let reload_enrichment_fields = enrichment_fields_of(&reload_enrichment_swap);
+
             // Reload the alert pipeline. Failures keep the previous pipeline
             // in place so a typo cannot take down dedup in production. The
             // in-flight active-alert and incident stores survive a config
             // swap; stale entries age out via the new pipeline's
             // resolve_timeout, and anything above its caps is trimmed now.
             if let Some(path) = reload_alert_pipeline_path.as_deref() {
-                match load_alert_pipeline_file(path).and_then(build_alert_pipeline) {
+                match checked_alert_pipeline(
+                    path,
+                    &reload_input_subjects,
+                    reload_enrichment_fields.clone(),
+                ) {
                     Ok(mut new_pipeline) => {
                         new_pipeline.set_tenant_quotas(reload_tenant_quotas.alert_pipeline());
                         // Re-seed static silences (replacing the previous static
@@ -1954,19 +2154,23 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             // per-entity accumulators are owned by the sink task and survive a
             // config swap; stale entries age out via the new window.
             if let Some(path) = reload_risk_path.as_deref() {
-                match load_risk_file(path).and_then(build_risk_layer) {
+                match checked_risk_layer(
+                    path,
+                    &reload_input_subjects,
+                    reload_enrichment_fields.clone(),
+                ) {
                     Ok(mut new_layer) => {
                         new_layer
                             .set_max_open_entities_per_tenant(reload_tenant_quotas.risk_entities);
                         if new_layer.incident_config().is_some()
-                            && let Some(max) = reload_tenant_quotas.risk_entities
                             && let Ok(mut st) = reload_risk_state.write()
                         {
-                            let evicted = st.enforce_tenant_cap(max);
-                            if evicted > 0 {
+                            let trim = new_layer.enforce_caps(&mut st, reload_metrics.as_ref());
+                            if trim.tenant > 0 || trim.global > 0 {
                                 tracing::warn!(
-                                    evicted,
-                                    "Evicted the stalest risk entities to fit the per-tenant quota"
+                                    tenant = trim.tenant,
+                                    global = trim.global,
+                                    "Reclaimed the lowest-scoring risk entities to fit the configured caps"
                                 );
                             }
                         }
@@ -2078,16 +2282,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     #[cfg_attr(not(feature = "daemon-otlp"), allow(unused_mut))]
     let mut source_handle: Option<tokio::task::JoinHandle<()>> = match config.input.as_str() {
         "stdin" | "stdin://" => {
-            let source = StdinSource::new();
-            stdin_status = Some(source.read_status());
             let hook = Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>);
+            let source = StdinSource::with_metrics(hook.clone());
+            let status = source.read_status();
+            stdin_status = Some(status.clone());
             let tenant = config.input_tenant.clone();
-            let h = match config.stdin_mode {
-                StdinMode::Batch => spawn_input_source(source, tenant, event_tx, hook),
-                StdinMode::Stream => {
-                    spawn_input_source(batch::HoldOpen::new(source), tenant, event_tx, hook)
-                }
-            };
+            let source = batch::StdinInput::new(source, status, config.stdin_mode, health.clone());
+            let h = spawn_input_source(source, tenant, event_tx, hook);
             tracing::info!(input = "stdin", mode = ?config.stdin_mode, "Event source started");
             Some(h)
         }
@@ -2119,6 +2320,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 .await
                 {
                     Ok(source) => {
+                        let source = source.with_metrics(Some(
+                            metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>
+                        ));
                         let h = spawn_source(
                             rsigma_runtime::WithTenant::new(source, binding.tenant.clone()),
                             event_tx.clone(),
@@ -2164,6 +2368,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             .await
             {
                 Ok(source) => {
+                    let source = source.with_metrics(Some(
+                        metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>
+                    ));
                     let h = match config.input_tenant.clone() {
                         Some(tenant) => spawn_source(
                             rsigma_runtime::WithTenant::new(source, tenant),
@@ -2176,11 +2383,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>),
                         ),
                     };
-                    tracing::info!(url = url, subject = subject, "NATS source started");
+                    tracing::info!(
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        subject = subject,
+                        "NATS source started"
+                    );
                     Some(h)
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, url = url, "Failed to connect NATS source");
+                    tracing::error!(
+                        error = %e,
+                        url = %rsigma_runtime::egress::display_url(&url),
+                        "Failed to connect NATS source"
+                    );
                     std::process::exit(crate::exit_code::CONFIG_ERROR);
                 }
             }
@@ -2188,7 +2403,12 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         #[cfg(unix)]
         input if input.starts_with("unix://") => {
             let path = input.strip_prefix("unix://").unwrap_or(input);
-            match rsigma_runtime::UnixSocketSource::bind(std::path::Path::new(path)).await {
+            match rsigma_runtime::UnixSocketSource::bind_with_metrics(
+                std::path::Path::new(path),
+                Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>),
+            )
+            .await
+            {
                 Ok(source) => {
                     let h = match config.input_tenant.clone() {
                         Some(tenant) => spawn_source(
@@ -2244,6 +2464,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         });
     }
 
+    // Set at the start of the shutdown branch so the engine task can tell a
+    // natural end of input from an operator shutdown.
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+
     // Overlap detection-only batches so one batch's serial merge can run while
     // another occupies rayon. Correlation engines stay at 1 (ordered windows).
     let concurrent = processor.allows_concurrent_detection();
@@ -2274,6 +2498,42 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // Channel depth matches in-flight detection so a quiet input queue cannot
     // stall completed workers behind a capacity-1 handoff.
     let (eval_tx, mut eval_rx) = mpsc::channel::<EvaluatedBatch>(detect_inflight);
+
+    // Idle absence clock: a 1s tick advances each tenant with absence state by
+    // real elapsed time. The task holds only a weak sender, so it never keeps
+    // the sink channel alive at shutdown.
+    let tick_sink = sink_tx.downgrade();
+    let tick_processor = processor.clone();
+    let tick_metrics = metrics.clone();
+    let _tick_handle = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(sink_tx) = tick_sink.upgrade() else {
+                break;
+            };
+            let processor = tick_processor.clone();
+            let Ok(results) = tokio::task::spawn_blocking(move || {
+                if processor.has_absence_correlations() {
+                    processor.advance_idle()
+                } else {
+                    Vec::new()
+                }
+            })
+            .await
+            else {
+                continue;
+            };
+            if results.is_empty() {
+                continue;
+            }
+            tick_metrics.on_output_queue_depth_change(1);
+            if sink_tx.send((results, Vec::new())).await.is_err() {
+                break;
+            }
+        }
+    });
 
     let dispatch_metrics = metrics.clone();
     let dispatch_ack_tx = ack_tx.clone();
@@ -2346,6 +2606,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // Engine task: reads RawEvents, evaluates rules, hands outcomes to dispatch.
     let engine_processor = processor.clone();
     let engine_metrics = metrics.clone();
+    let engine_shutdown_requested = shutdown_requested.clone();
+    let engine_state_db_none = config.state_db.is_none();
+    let engine_stdin_batch = stdin_status
+        .clone()
+        .filter(|_| matches!(config.stdin_mode, StdinMode::Batch));
     let event_filter = config.event_filter.clone();
     let event_filter_enabled = !matches!(event_filter.as_ref(), EventFilter::None);
     let batch_size = config.batch_size;
@@ -2529,7 +2794,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             let mut payloads = Vec::with_capacity(batch.len());
             let mut tokens = Vec::with_capacity(batch.len());
             let mut tenants = Vec::with_capacity(batch.len());
+            let mut formats = Vec::with_capacity(batch.len());
             for raw_event in batch {
+                formats.push(raw_event.format);
                 payloads.push(raw_event.payload);
                 tokens.push(raw_event.ack_token);
                 tenants.push(raw_event.tenant);
@@ -2549,17 +2816,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // Keep the single-batch path on the engine task: no extra thread
                 // hop, same ordering as before concurrent detection.
                 let process_start = Instant::now();
-                let outcome = match filter.as_ref() {
-                    Some(f) => processor.process_batch_with_format_detailed_for_tenants(
-                        &payloads,
-                        &tenants,
-                        &format,
-                        Some(f.as_ref()),
-                    ),
-                    None => processor.process_batch_with_format_detailed_for_tenants(
-                        &payloads, &tenants, &format, None,
-                    ),
-                };
+                let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                    &payloads,
+                    &tenants,
+                    &formats,
+                    &format,
+                    filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
+                );
                 let process_elapsed_ms = process_start.elapsed().as_millis() as u64;
                 let match_count = outcome.results.iter().filter(|r| !r.is_empty()).count();
                 tracing::debug!(
@@ -2588,17 +2851,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             } else {
                 join_set.spawn_blocking(move || {
                     let process_start = Instant::now();
-                    let outcome = match filter.as_ref() {
-                        Some(f) => processor.process_batch_with_format_detailed_for_tenants(
-                            &payloads,
-                            &tenants,
-                            &format,
-                            Some(f.as_ref()),
-                        ),
-                        None => processor.process_batch_with_format_detailed_for_tenants(
-                            &payloads, &tenants, &format, None,
-                        ),
-                    };
+                    let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                        &payloads,
+                        &tenants,
+                        &formats,
+                        &format,
+                        filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
+                    );
                     let process_elapsed_ms = process_start.elapsed().as_millis() as u64;
                     let match_count = outcome.results.iter().filter(|r| !r.is_empty()).count();
                     tracing::debug!(
@@ -2626,6 +2885,42 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 break;
             }
         }
+
+        // A stdin batch run that read to end of input without a state database
+        // is the whole observation, so fire the absence obligations still
+        // pending before the pipeline ends. Any other end of input, such as a
+        // lost connection or a failed read, leaves them pending.
+        let finished_input = engine_stdin_batch
+            .as_ref()
+            .is_some_and(|status| !status.failed());
+        if finished_input
+            && !shutdown
+            && !engine_shutdown_requested.load(Ordering::Relaxed)
+            && engine_state_db_none
+        {
+            let processor = engine_processor.clone();
+            match tokio::task::spawn_blocking(move || processor.finalize()).await {
+                Ok(results) if !results.is_empty() => {
+                    let seq = next_seq;
+                    let batch = EvaluatedBatch {
+                        outcome: BatchProcessOutcome {
+                            results: vec![results],
+                            parse_error_indices: Vec::new(),
+                        },
+                        payloads: vec![String::new()],
+                        tokens: vec![AckToken::Noop],
+                        tenants: vec![None],
+                        pipeline_start: Instant::now(),
+                    };
+                    if seq_tx.send((seq, batch)).await.is_err() {
+                        tracing::debug!("Dispatch channel closed, finalize results dropped");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::error!(error = %e, "Absence finalize task panicked"),
+            }
+        }
+
         drop(seq_tx);
         let _ = reducer_handle.await;
         tracing::info!("Event source exhausted, engine shutting down");
@@ -2746,206 +3041,32 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         // pipeline is configured.
         let mut alert_tick = tokio::time::interval(tokio::time::Duration::from_secs(1));
         alert_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Enrichment runs in its own tasks, so a slow enricher holds up
+        // neither the tick below nor, unless the enrichers ask for ordered
+        // delivery, the batches behind it: each batch is delivered, and its
+        // events acknowledged, as soon as its own enrichment finishes. A
+        // batch no enricher applies to skips enrichment, and one that waits
+        // too long for an enrichment slot is shed. The results of one batch
+        // keep their order.
+        let mut enriching = EnrichmentIntake::new(false);
+        let mut input_open = true;
         loop {
-            tokio::select! {
-                maybe = sink_rx.recv() => {
-                    let Some((mut result, ack_tokens)) = maybe else { break };
-                    sink_metrics.on_output_queue_depth_change(-1);
-
-                    // Post-evaluation enrichment may suppress every entry; if
-                    // so, ack the events and skip sink delivery. `load_full`
-                    // keeps the pipeline alive across the await without holding
-                    // an `ArcSwap` guard.
-                    let pipeline_snapshot = enrichment_swap_for_sink.load_full();
-                    if let Some(pipeline) = pipeline_snapshot.as_ref()
-                        && !pipeline.is_empty()
-                    {
-                        pipeline.run(&mut result).await;
-                        if result.is_empty() {
-                            for token in ack_tokens {
-                                let _ = empty_ack_tx.send(token);
-                            }
-                            continue;
-                        }
-                    }
-                    if strip_retained_for_enrichment {
-                        for r in &mut result {
-                            strip_auto_retained_event(r);
-                        }
-                    }
-
-                    let mut delivery = DeliveryContext::new();
-                    let mut finding_uids: Option<Vec<String>> = link_findings
-                        .then(|| (0..result.len()).map(|i| delivery.finding_uid(i)).collect());
-
-                    // Risk layer: annotate each in-scope firing with a risk
-                    // score and risk objects, then (opt-in) emit a compact risk
-                    // event per (detection, risk object) pair. Runs before the
-                    // alert pipeline so risk accrues on every firing, before
-                    // dedup, silencing, or inhibition can fold or drop it.
-                    let risk_snapshot = risk_swap_for_sink.load_full();
-                    if let Some(risk_layer) = risk_snapshot.as_ref() {
-                        let now = chrono::Utc::now().timestamp();
-                        let out = {
-                            let mut st = risk_state_for_sink
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
-                            risk_layer.process_with_finding_uids(
-                                result,
-                                finding_uids.as_deref().unwrap_or_default(),
-                                &mut st,
-                                now,
-                                risk_metrics.as_ref(),
-                            )
-                        };
-                        result = out.kept;
-                        if !out.risk_events.is_empty() {
-                            let subject =
-                                risk_layer.risk_event_nats_subject().map(|s| s.to_string());
-                            for event in out.risk_events {
-                                let Ok(json) = serde_json::to_string(&event) else {
-                                    tracing::warn!("Failed to serialize risk event");
-                                    continue;
-                                };
-                                let typed = serde_json::from_value::<rsigma_runtime::RiskEvent>(
-                                    event.clone(),
-                                );
-                                if typed.is_err() && !ocsf_options.is_empty() {
-                                    tracing::warn!("risk event JSON is not a risk event");
-                                }
-                                let ocsf = if typed.is_ok() {
-                                    ocsf_options.as_slice()
-                                } else {
-                                    &[]
-                                };
-                                let env = with_ocsf_lines(
-                                    FormattedIncidentEnvelope::new(
-                                        IncidentEnvelope::new(json, subject.clone())
-                                            .with_tenant(tenant_from_json(&event)),
-                                    ),
-                                    ocsf,
-                                    "risk event",
-                                    |opts| {
-                                        Ok(rsigma_runtime::ocsf::risk_event_finding_opts(
-                                            typed.as_ref().expect("risk event"),
-                                            opts,
-                                        ))
-                                    },
-                                );
-                                dispatcher.dispatch_formatted_incident(env).await;
-                            }
-                        }
-                        if !out.incidents.is_empty() {
-                            let subject =
-                                risk_layer.incident_nats_subject().map(|s| s.to_string());
-                            for (incident, links) in
-                                out.incidents.into_iter().zip(out.finding_links)
-                            {
-                                match serde_json::to_string(&incident) {
-                                    Ok(json) => {
-                                        let env = with_ocsf_lines(
-                                            FormattedIncidentEnvelope::new(
-                                                IncidentEnvelope::new(json, subject.clone())
-                                                    .with_tenant(incident.tenant_id.clone()),
-                                            ),
-                                            &ocsf_options,
-                                            "risk incident",
-                                            |opts| {
-                                                rsigma_runtime::ocsf::risk_incident_finding_in_class(
-                                                    &incident, &links, opts,
-                                                )
-                                            },
-                                        );
-                                        dispatcher.dispatch_formatted_incident(env).await;
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "Failed to serialize risk incident");
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Alert pipeline: dedup folds duplicates and grouping
-                    // assigns survivors to incidents (annotating `incident_id`).
-                    // If the whole batch folds away, ack and skip dispatch,
-                    // mirroring the enrichment empty-result path. The incident
-                    // store is locked only for the synchronous process call.
-                    let alert_snapshot = alert_pipeline_swap_for_sink.load_full();
-                    if let Some(alert_pipeline) = alert_snapshot.as_ref() {
-                        let now = chrono::Utc::now().timestamp();
-                        let kept = {
-                            let mut st = alert_state_for_sink
-                                .write()
-                                .unwrap_or_else(|e| e.into_inner());
-                            // A reload trims the stores and swaps the pipeline
-                            // under this lock; re-read it so this batch cannot
-                            // refill them under the retired pipeline's caps.
-                            let current = alert_pipeline_swap_for_sink.load_full();
-                            let alert_pipeline = current.as_ref().as_ref().unwrap_or(alert_pipeline);
-                            let mut ring = capture_ring_for_sink
-                                .as_ref()
-                                .map(|ring| ring.lock().unwrap_or_else(|e| e.into_inner()));
-                            let mut capture_sink = ring.as_mut().map(|ring| CaptureRingSink {
-                                ring,
-                                metrics: capture_metrics.as_ref(),
-                            });
-                            let capture = capture_sink
-                                .as_mut()
-                                .map(|sink| sink as &mut dyn rsigma_runtime::CaptureSink);
-                            let mut kept = match finding_uids.take() {
-                                Some(uids) => {
-                                    let (kept, kept_uids) = alert_pipeline
-                                        .process_with_finding_uids(
-                                            result,
-                                            uids,
-                                            &mut st,
-                                            now,
-                                            alert_pipeline_metrics.as_ref(),
-                                            capture,
-                                        );
-                                    finding_uids = Some(kept_uids);
-                                    kept
-                                }
-                                None => alert_pipeline.process_with_capture(
-                                    result,
-                                    &mut st,
-                                    now,
-                                    alert_pipeline_metrics.as_ref(),
-                                    capture,
-                                ),
-                            };
-                            if ring.is_some() && !operator_include_event {
-                                for result in &mut kept {
-                                    strip_auto_retained_event(result);
-                                }
-                            }
-                            kept
-                        };
-                        if kept.is_empty() {
-                            for token in ack_tokens {
-                                let _ = empty_ack_tx.send(token);
-                            }
-                            continue;
-                        }
-                        result = kept;
-                    }
-
-                    // Live detection tail: fan the post-enrichment result out to
-                    // any active tail sessions before dispatch. Lossy and
-                    // non-blocking, so it can never stall the sink task or the
-                    // ack-join.
-                    if let Some(tail) = &tail_for_sink {
-                        tail.capture(&result);
-                    }
-
-                    if let Some(uids) = finding_uids {
-                        delivery.set_finding_uids(uids);
-                    }
-                    dispatcher
-                        .dispatch_with_context(result, ack_tokens, delivery)
-                        .await;
-                }
+            if !input_open && enriching.is_empty() {
+                break;
+            }
+            let current = enrichment_swap_for_sink.load_full();
+            let current = current.as_ref().as_ref();
+            let max_enriching =
+                current.map_or(1, |p| pending_enrichment_batches(p.max_concurrent()));
+            let ordered = current.is_some_and(|p| p.ordered_delivery());
+            if enriching.is_empty() && enriching.ordered() != ordered {
+                enriching = EnrichmentIntake::new(ordered);
+            }
+            let ready = tokio::select! {
+                // The tick first, so it is never starved, then finished
+                // batches before new ones, so a fast pipeline drains its
+                // slots before the intake fills them again.
+                biased;
                 _ = alert_tick.tick() => {
                     // Emit any due dedup repeat/resolved records and incident
                     // emissions. These are synthetic (no input event): dedup
@@ -3021,8 +3142,221 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             .unwrap_or_else(|e| e.into_inner());
                         risk_layer.tick(&mut st, now, risk_metrics.as_ref());
                     }
+                    None
+                }
+                done = enriching.next() => match done {
+                    Ok(ready) => Some((ready.results, ready.token, ready.enriched)),
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            "Enrichment task failed; its results were not delivered or acknowledged"
+                        );
+                        None
+                    }
+                },
+                maybe = sink_rx.recv(), if input_open && enriching.accepts(max_enriching) => {
+                    match maybe {
+                        None => {
+                            input_open = false;
+                            None
+                        }
+                        Some((result, ack_tokens)) => {
+                            sink_metrics.on_output_queue_depth_change(-1);
+                            let pipeline = enrichment_swap_for_sink
+                                .load_full()
+                                .as_ref()
+                                .clone()
+                                .filter(|p| !p.is_empty());
+                            enriching
+                                .push(pipeline, result, ack_tokens, max_enriching)
+                                .map(|ready| (ready.results, ready.token, ready.enriched))
+                        }
+                    }
+                }
+            };
+            let Some((mut result, ack_tokens, enriched)) = ready else {
+                continue;
+            };
+
+            // Post-evaluation enrichment may suppress every entry; if so, ack
+            // the events and skip sink delivery.
+            if enriched && result.is_empty() {
+                for token in ack_tokens {
+                    let _ = empty_ack_tx.send(token);
+                }
+                continue;
+            }
+            if strip_retained_for_enrichment {
+                for r in &mut result {
+                    strip_auto_retained_event(r);
                 }
             }
+
+            let mut delivery = DeliveryContext::new();
+            let mut finding_uids: Option<Vec<String>> =
+                link_findings.then(|| (0..result.len()).map(|i| delivery.finding_uid(i)).collect());
+
+            // Risk layer: annotate each in-scope firing with a risk
+            // score and risk objects, then (opt-in) emit a compact risk
+            // event per (detection, risk object) pair. Runs before the
+            // alert pipeline so risk accrues on every firing, before
+            // dedup, silencing, or inhibition can fold or drop it.
+            let risk_snapshot = risk_swap_for_sink.load_full();
+            if let Some(risk_layer) = risk_snapshot.as_ref() {
+                let now = chrono::Utc::now().timestamp();
+                let out = {
+                    let mut st = risk_state_for_sink
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    risk_layer.process_with_finding_uids(
+                        result,
+                        finding_uids.as_deref().unwrap_or_default(),
+                        &mut st,
+                        now,
+                        risk_metrics.as_ref(),
+                    )
+                };
+                result = out.kept;
+                if !out.risk_events.is_empty() {
+                    let subject = risk_layer.risk_event_nats_subject().map(|s| s.to_string());
+                    for event in out.risk_events {
+                        let Ok(json) = serde_json::to_string(&event) else {
+                            tracing::warn!("Failed to serialize risk event");
+                            continue;
+                        };
+                        let typed =
+                            serde_json::from_value::<rsigma_runtime::RiskEvent>(event.clone());
+                        if typed.is_err() && !ocsf_options.is_empty() {
+                            tracing::warn!("risk event JSON is not a risk event");
+                        }
+                        let ocsf = if typed.is_ok() {
+                            ocsf_options.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let env = with_ocsf_lines(
+                            FormattedIncidentEnvelope::new(
+                                IncidentEnvelope::new(json, subject.clone())
+                                    .with_tenant(tenant_from_json(&event)),
+                            ),
+                            ocsf,
+                            "risk event",
+                            |opts| {
+                                Ok(rsigma_runtime::ocsf::risk_event_finding_opts(
+                                    typed.as_ref().expect("risk event"),
+                                    opts,
+                                ))
+                            },
+                        );
+                        dispatcher.dispatch_formatted_incident(env).await;
+                    }
+                }
+                if !out.incidents.is_empty() {
+                    let subject = risk_layer.incident_nats_subject().map(|s| s.to_string());
+                    for (incident, links) in out.incidents.into_iter().zip(out.finding_links) {
+                        match serde_json::to_string(&incident) {
+                            Ok(json) => {
+                                let env = with_ocsf_lines(
+                                    FormattedIncidentEnvelope::new(
+                                        IncidentEnvelope::new(json, subject.clone())
+                                            .with_tenant(incident.tenant_id.clone()),
+                                    ),
+                                    &ocsf_options,
+                                    "risk incident",
+                                    |opts| {
+                                        rsigma_runtime::ocsf::risk_incident_finding_in_class(
+                                            &incident, &links, opts,
+                                        )
+                                    },
+                                );
+                                dispatcher.dispatch_formatted_incident(env).await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Failed to serialize risk incident");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Alert pipeline: dedup folds duplicates and grouping
+            // assigns survivors to incidents (annotating `incident_id`).
+            // If the whole batch folds away, ack and skip dispatch,
+            // mirroring the enrichment empty-result path. The incident
+            // store is locked only for the synchronous process call.
+            let alert_snapshot = alert_pipeline_swap_for_sink.load_full();
+            if let Some(alert_pipeline) = alert_snapshot.as_ref() {
+                let now = chrono::Utc::now().timestamp();
+                let kept = {
+                    let mut st = alert_state_for_sink
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    // A reload trims the stores and swaps the pipeline
+                    // under this lock; re-read it so this batch cannot
+                    // refill them under the retired pipeline's caps.
+                    let current = alert_pipeline_swap_for_sink.load_full();
+                    let alert_pipeline = current.as_ref().as_ref().unwrap_or(alert_pipeline);
+                    let mut ring = capture_ring_for_sink
+                        .as_ref()
+                        .map(|ring| ring.lock().unwrap_or_else(|e| e.into_inner()));
+                    let mut capture_sink = ring.as_mut().map(|ring| CaptureRingSink {
+                        ring,
+                        metrics: capture_metrics.as_ref(),
+                    });
+                    let capture = capture_sink
+                        .as_mut()
+                        .map(|sink| sink as &mut dyn rsigma_runtime::CaptureSink);
+                    let mut kept = match finding_uids.take() {
+                        Some(uids) => {
+                            let (kept, kept_uids) = alert_pipeline.process_with_finding_uids(
+                                result,
+                                uids,
+                                &mut st,
+                                now,
+                                alert_pipeline_metrics.as_ref(),
+                                capture,
+                            );
+                            finding_uids = Some(kept_uids);
+                            kept
+                        }
+                        None => alert_pipeline.process_with_capture(
+                            result,
+                            &mut st,
+                            now,
+                            alert_pipeline_metrics.as_ref(),
+                            capture,
+                        ),
+                    };
+                    if ring.is_some() && !operator_include_event {
+                        for result in &mut kept {
+                            strip_auto_retained_event(result);
+                        }
+                    }
+                    kept
+                };
+                if kept.is_empty() {
+                    for token in ack_tokens {
+                        let _ = empty_ack_tx.send(token);
+                    }
+                    continue;
+                }
+                result = kept;
+            }
+
+            // Live detection tail: fan the post-enrichment result out to
+            // any active tail sessions before dispatch. Lossy and
+            // non-blocking, so it can never stall the sink task or the
+            // ack-join.
+            if let Some(tail) = &tail_for_sink {
+                tail.capture(&result);
+            }
+
+            if let Some(uids) = finding_uids {
+                delivery.set_finding_uids(uids);
+            }
+            dispatcher
+                .dispatch_with_context(result, ack_tokens, delivery)
+                .await;
         }
         dispatcher.shutdown().await;
     });
@@ -3078,13 +3412,20 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // Build the unified axum router: with `daemon-otlp`, the OTLP/gRPC
     // service is folded into the same axum::Router via Tonic's
-    // `Routes::into_axum_router`. axum::serve handles HTTP/1 and HTTP/2
+    // `Routes::into_axum_router`. The serve loop handles HTTP/1 and HTTP/2
     // (including h2c for plaintext gRPC) via hyper-util's auto::Builder.
     #[cfg(feature = "daemon-otlp")]
-    let unified_app: axum::Router = otlp_routes.into_axum_router();
+    let mut unified_app: axum::Router = otlp_routes.into_axum_router();
     #[cfg(not(feature = "daemon-otlp"))]
-    let unified_app: axum::Router = app;
+    let mut unified_app: axum::Router = app;
 
+    if let Some(guard) = config.api_listener.host_guard.clone() {
+        unified_app = unified_app.layer(axum::middleware::from_fn_with_state(
+            Arc::new(guard),
+            super::host_guard::check_host,
+        ));
+    }
+    let limits = config.api_listener.limits;
     let mut serve_handle = match bound {
         BoundListener::Tcp(listener) => {
             #[cfg(feature = "daemon-tls")]
@@ -3093,56 +3434,50 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     let tls_listener = super::tls::RustlsListener::new(
                         listener,
                         state.config.clone(),
-                        metrics.tls_active_connections.clone(),
-                    );
-                    let shutdown_fut = shutdown_fut.take().expect("shutdown future consumed once");
-                    tokio::spawn(async move {
-                        if let Err(e) = axum::serve(tls_listener, unified_app)
-                            .with_graceful_shutdown(shutdown_fut)
-                            .await
-                        {
-                            tracing::error!(error = %e, "server error");
-                        }
-                    })
+                        super::tls::TlsListenerMetrics {
+                            active_connections: metrics.tls_active_connections.clone(),
+                            handshake_failures: metrics.tls_handshake_failures_total.clone(),
+                        },
+                        config.api_listener.tls_handshake_timeout,
+                    )
+                    .unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "Failed to start the TLS listener");
+                        std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    });
+                    tokio::spawn(rsigma_runtime::http_server::serve(
+                        tls_listener,
+                        unified_app,
+                        limits,
+                        shutdown_fut,
+                    ))
                 } else {
-                    let shutdown_fut = shutdown_fut.take().expect("shutdown future consumed once");
-                    tokio::spawn(async move {
-                        if let Err(e) = axum::serve(listener, unified_app)
-                            .with_graceful_shutdown(shutdown_fut)
-                            .await
-                        {
-                            tracing::error!(error = %e, "server error");
-                        }
-                    })
+                    tokio::spawn(rsigma_runtime::http_server::serve(
+                        listener,
+                        unified_app,
+                        limits,
+                        shutdown_fut,
+                    ))
                 }
             }
             #[cfg(not(feature = "daemon-tls"))]
             {
-                let shutdown_fut = shutdown_fut.take().expect("shutdown future consumed once");
-                tokio::spawn(async move {
-                    if let Err(e) = axum::serve(listener, unified_app)
-                        .with_graceful_shutdown(shutdown_fut)
-                        .await
-                    {
-                        tracing::error!(error = %e, "server error");
-                    }
-                })
+                tokio::spawn(rsigma_runtime::http_server::serve(
+                    listener,
+                    unified_app,
+                    limits,
+                    shutdown_fut,
+                ))
             }
         }
         // A unix:// listener never terminates TLS (rejected at config time), so
         // it always serves plaintext over the socket.
         #[cfg(unix)]
-        BoundListener::Unix(listener) => {
-            let shutdown_fut = shutdown_fut.take().expect("shutdown future consumed once");
-            tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, unified_app)
-                    .with_graceful_shutdown(shutdown_fut)
-                    .await
-                {
-                    tracing::error!(error = %e, "server error");
-                }
-            })
-        }
+        BoundListener::Unix(listener) => tokio::spawn(rsigma_runtime::http_server::serve(
+            listener,
+            unified_app,
+            limits,
+            shutdown_fut,
+        )),
     };
 
     let mut task_failed = false;
@@ -3162,6 +3497,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     if shutdown_triggered {
         tracing::info!("Shutdown signal received, draining pipeline...");
+        shutdown_requested.store(true, Ordering::Relaxed);
 
         if let Some(h) = source_handle {
             h.abort();
@@ -3207,6 +3543,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         tracing::debug!("Ack task finished");
     }
 
+    if let Some(audit) = audit_for_save.as_ref() {
+        audit.finish().await;
+    }
+
     // Save state on shutdown. After a drain timeout the ack task may still be
     // advancing the position; `capture` reads it before exporting, so the
     // saved position never runs ahead of the snapshots.
@@ -3233,13 +3573,17 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         None => false,
     };
 
+    let input_read_error = stdin_status.as_ref().is_some_and(StdinReadStatus::failed);
     if !batch {
+        if input_read_error {
+            return crate::exit_code::RUNTIME_ERROR;
+        }
         return crate::exit_code::SUCCESS;
     }
 
     let failures = batch::BatchFailures {
         interrupted: shutdown_triggered,
-        input_read_error: stdin_status.as_ref().is_some_and(StdinReadStatus::failed),
+        input_read_error,
         undelivered: undelivered.load(Ordering::Relaxed),
         state_save_failed,
         task_failed,
@@ -3828,7 +4172,11 @@ async fn build_sink(
         nats_cfg.url = url.clone();
         return match rsigma_runtime::NatsSink::connect(&nats_cfg, &subject).await {
             Ok(nats_sink) => {
-                tracing::info!(url = url, subject = subject, "NATS sink started");
+                tracing::info!(
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    subject = subject,
+                    "NATS sink started"
+                );
                 (
                     Sink::Nats(Box::new(
                         nats_sink
@@ -3840,7 +4188,11 @@ async fn build_sink(
                 )
             }
             Err(e) => {
-                tracing::error!(error = %e, url = url, "Failed to connect NATS sink");
+                tracing::error!(
+                    error = %e,
+                    url = %rsigma_runtime::egress::display_url(&url),
+                    "Failed to connect NATS sink"
+                );
                 std::process::exit(crate::exit_code::CONFIG_ERROR);
             }
         };
@@ -3934,6 +4286,22 @@ async fn build_sink(
     std::process::exit(crate::exit_code::CONFIG_ERROR);
 }
 
+/// The connection the source control subject listens on: the server of a
+/// `nats://` event input, with the daemon's NATS authentication and TLS
+/// settings. `None` when the input is not NATS.
+#[cfg(feature = "daemon-nats")]
+fn control_connect_config(
+    input: &str,
+    base: &rsigma_runtime::NatsConnectConfig,
+) -> Option<rsigma_runtime::NatsConnectConfig> {
+    input
+        .starts_with("nats://")
+        .then(|| rsigma_runtime::NatsConnectConfig {
+            url: parse_nats_url(input).0,
+            ..base.clone()
+        })
+}
+
 /// Parse a nats:// URL into (server_url, subject).
 ///
 /// Input: "nats://host:port/subject.path.>"
@@ -3949,6 +4317,18 @@ fn parse_nats_url(url: &str) -> (String, String) {
         }
         None => (format!("nats://{without_scheme}"), ">".to_string()),
     }
+}
+
+/// Every tenant the operator configured: in a token binding, a source
+/// binding, or a ruleset binding.
+fn configured_tenants(config: &DaemonConfig) -> std::collections::HashSet<rsigma_eval::TenantId> {
+    let tokens = config.api_auth.iter().flat_map(|auth| auth.tenants());
+    let sources = config
+        .input_tenant
+        .iter()
+        .chain(config.nats_tenants.iter().map(|binding| &binding.tenant));
+    let rulesets = config.rulesets.iter().flat_map(|binding| &binding.tenants);
+    tokens.chain(sources).chain(rulesets).cloned().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4103,6 +4483,16 @@ async fn readyz(State(state): State<AppState>) -> Response {
             Json(serde_json::json!({ "status": "ready", "rules_loaded": true })),
         )
             .into_response()
+    } else if state.health.input_failed() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "rules_loaded": state.health.rules_loaded(),
+                "input_failed": true,
+            })),
+        )
+            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4131,7 +4521,14 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     state.metrics.update_logsource_metrics(
         state.processor.logsource_pruned_total(),
         state.processor.logsource_absent_total(),
+        state.processor.logsource_ambiguous_total(),
     );
+    state.metrics.update_runtime_placeholder_budget_metrics(
+        state.processor.runtime_placeholder_budget_exceeded_total(),
+    );
+    state
+        .metrics
+        .update_cross_rule_ac_metrics(state.processor.cross_rule_ac_unindexed_fields());
     state
         .metrics
         .update_schema_pruning_metrics(&state.processor.schema_pruning_summary());
@@ -4185,9 +4582,7 @@ async fn list_rules(
     if let Some(tenant) = &tenant
         && ruleset_mode
     {
-        rulesets.retain(|ruleset| {
-            ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-        });
+        rulesets.retain(|ruleset| rsigma_eval::ruleset_visible_to(&ruleset.tenants, Some(tenant)));
         // Counts and bindings describe only what this tenant can see, so a
         // shared binding does not reveal the other tenants it names.
         for ruleset in &mut rulesets {
@@ -4389,7 +4784,9 @@ async fn get_incident_bundle(
     // Each component is read in turn and released before the next is taken, so
     // assembling a bundle can never hold two of the daemon's locks at once.
     let keys: Vec<&str> = incident.rule_counts.keys().map(String::as_str).collect();
-    let metadata = state.processor.rule_metadata_batch(keys);
+    let metadata = state
+        .processor
+        .rule_metadata_batch_for_tenant(keys, incident.tenant_id.as_ref());
 
     let risk_snapshot = state.risk_swap.load_full();
     let risk = risk_snapshot
@@ -4403,22 +4800,26 @@ async fn get_incident_bundle(
         });
 
     let generated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let bundle = super::bundle::build(incident, &metadata, risk.as_deref(), generated_at);
-
-    let body = match format {
-        BundleFormat::Json => match serde_json::to_string_pretty(&bundle) {
-            Ok(json) => json,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("failed to render bundle: {e}") })),
-                )
-                    .into_response();
-            }
-        },
-        BundleFormat::Markdown => super::bundle::render_markdown(&bundle),
-    };
-    ([(header::CONTENT_TYPE, format.content_type())], body).into_response()
+    // Rendering is CPU-bound and grows with the incident's retained samples,
+    // so it runs off the async workers that serve every other request.
+    let rendered = tokio::task::spawn_blocking(move || {
+        let bundle = super::bundle::build(incident, &metadata, risk.as_deref(), generated_at);
+        match format {
+            BundleFormat::Json => serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string()),
+            BundleFormat::Markdown => Ok(super::bundle::render_markdown(&bundle)),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|rendered| rendered);
+    match rendered {
+        Ok(body) => ([(header::CONTENT_TYPE, format.content_type())], body).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("failed to render bundle: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// Keep only the risk entities of `tenant`, so a bundle never joins an
@@ -4501,28 +4902,11 @@ async fn list_correlations(
         Ok(tenant) => tenant,
         Err(response) => return response,
     };
-    let mut correlations = state
+    let correlations = state
         .processor
         .introspect_correlations_for_tenant(None, None, tenant.as_ref())
         .map(|s| s.correlations)
         .unwrap_or_default();
-    if let Some(tenant) = &tenant {
-        let allowed: std::collections::HashSet<String> = state
-            .processor
-            .ruleset_stats()
-            .into_iter()
-            .filter(|ruleset| {
-                ruleset.tenants.is_empty() || ruleset.tenants.iter().any(|t| t == tenant)
-            })
-            .map(|ruleset| ruleset.name.to_string())
-            .collect();
-        correlations.retain(|correlation| {
-            correlation
-                .ruleset
-                .as_deref()
-                .is_none_or(|ruleset| allowed.contains(ruleset))
-        });
-    }
     let count = correlations.len();
     Json(serde_json::json!({ "correlations": correlations, "count": count })).into_response()
 }
@@ -4655,15 +5039,26 @@ async fn ingest_dispositions(
     identity: Option<Extension<AuthIdentity>>,
     body: String,
 ) -> Response {
-    let Some(dispositions) = state.disposition_state.as_ref() else {
+    let Some(dispositions) = state.disposition_state.clone() else {
         return dispositions_disabled();
+    };
+    let raws = match dispositions.parse_request(&body) {
+        Ok(raws) => raws,
+        Err(e) => {
+            let status = match e {
+                super::dispositions::IngestError::Parse(_) => StatusCode::BAD_REQUEST,
+                super::dispositions::IngestError::TooMany { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            };
+            return (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+        }
     };
     // Every record's `tenant` is checked against the token by `write_tenant`,
     // which refuses a foreign tenant with 403, so a batch may name at most one.
-    let mut body_tenants: Vec<String> = rsigma_runtime::parse_dispositions(&body)
-        .map(|raws| raws.into_iter().filter_map(|raw| raw.tenant).collect())
-        .unwrap_or_default();
-    body_tenants.sort();
+    let mut body_tenants: Vec<&str> = raws
+        .iter()
+        .filter_map(|raw| raw.tenant.as_deref())
+        .collect();
+    body_tenants.sort_unstable();
     body_tenants.dedup();
     if body_tenants.len() > 1 {
         return (
@@ -4674,7 +5069,7 @@ async fn ingest_dispositions(
         )
             .into_response();
     }
-    let body_tenant = body_tenants.pop();
+    let body_tenant = body_tenants.pop().map(str::to_string);
     let tenant = match super::tenancy::write_tenant(
         state.tenancy_enabled,
         identity.as_ref().map(|e| &e.0),
@@ -4684,14 +5079,19 @@ async fn ingest_dispositions(
         Err(response) => return response,
     };
     let target = tenant.clone();
-    let response = match dispositions.ingest_with_tenant(&body, "api", tenant) {
-        Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
-    };
+    let response =
+        match tokio::task::spawn_blocking(move || dispositions.ingest_raws(raws, "api", tenant))
+            .await
+        {
+            Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    serde_json::json!({ "error": format!("disposition ingest task failed: {e}") }),
+                ),
+            )
+                .into_response(),
+        };
     super::audit::with_audit_target(response, target.as_ref())
 }
 
@@ -4793,7 +5193,19 @@ async fn create_silence_for(state: &AppState, spec: SilenceSpec) -> Response {
             .into_response();
     };
     let now = chrono::Utc::now().timestamp();
-    match Silence::build_api(spec, &limits, now) {
+    let built = match tokio::task::spawn_blocking(move || Silence::build_api(spec, &limits, now))
+        .await
+    {
+        Ok(built) => built,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("silence compile task failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    match built {
         Ok(silence) => {
             let id = silence.id().to_string();
             let added = {
@@ -4824,6 +5236,37 @@ async fn create_silence_for(state: &AppState, spec: SilenceSpec) -> Response {
                     })),
                 )
                     .into_response(),
+                Err(SilenceRejection::RegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of API silences would hold more than {} MiB; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
+                Err(SilenceRejection::TenantsRegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of all tenants' API silences would hold more than {} MiB, the share left after the {} MiB kept for operator silences; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS >> 20,
+                            rsigma_runtime::SILENCE_REGEX_MEMORY_OPERATOR_RESERVE >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
+                Err(SilenceRejection::TenantRegexMemory) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "the regexes of this tenant's API silences would hold more than {} MiB; delete silences or use `=` matchers",
+                            rsigma_runtime::MAX_SILENCE_REGEX_MEMORY_PER_TENANT >> 20
+                        )
+                    })),
+                )
+                    .into_response(),
                 Err(SilenceRejection::TenantFull) => (
                     StatusCode::TOO_MANY_REQUESTS,
                     Json(serde_json::json!({
@@ -4844,6 +5287,9 @@ async fn create_silence_for(state: &AppState, spec: SilenceSpec) -> Response {
                 SilenceError::TooBroad => Some(
                     "add a `=` matcher on rule, match.<field>, or correlation.group_key.<field>, or set allow_broad_silences: true in the alert pipeline config",
                 ),
+                SilenceError::TooManyMatchers { .. } => {
+                    Some("split the silence into several silences with fewer matchers")
+                }
                 _ => None,
             };
             let mut body = serde_json::json!({ "error": e.to_string() });
@@ -4994,50 +5440,40 @@ async fn list_sources(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn resolve_sources(State(state): State<AppState>) -> impl IntoResponse {
-    use rsigma_runtime::sources::refresh::RefreshTrigger;
-
-    let Some(tx) = &state.sources_trigger_tx else {
+    let Some(requests) = &state.source_requests else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "no dynamic sources configured" })),
         );
     };
-
-    match tx.try_send(RefreshTrigger::All) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "resolve_triggered" })),
-        ),
-        Err(_) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "status": "resolve_already_pending" })),
-        ),
-    }
+    requests.request_all();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "resolve_triggered" })),
+    )
 }
 
 async fn resolve_source_by_id(
     State(state): State<AppState>,
     axum::extract::Path(source_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    use rsigma_runtime::sources::refresh::RefreshTrigger;
-
-    let Some(tx) = &state.sources_trigger_tx else {
+    let Some(requests) = &state.source_requests else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "no dynamic sources configured" })),
         );
     };
-
-    match tx.try_send(RefreshTrigger::Single(source_id.clone())) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "status": "resolve_triggered", "source_id": source_id })),
-        ),
-        Err(_) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "status": "resolve_already_pending" })),
-        ),
+    if state.source_registry.get(&source_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "unknown source", "source_id": source_id })),
+        );
     }
+    requests.request_source(&source_id);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "status": "resolve_triggered", "source_id": source_id })),
+    )
 }
 
 async fn invalidate_source_cache(
@@ -5051,7 +5487,22 @@ async fn invalidate_source_cache(
         );
     };
 
-    resolver.cache().invalidate(&source_id);
+    resolver.invalidate(&source_id);
+    if state.source_registry.get(&source_id).is_some_and(|entry| {
+        matches!(
+            entry.source.source_type,
+            rsigma_eval::pipeline::sources::SourceType::Watchlist { .. }
+        )
+    }) {
+        state
+            .metrics
+            .watchlist_refresh_pending
+            .with_label_values(&[source_id.as_str()])
+            .set(1);
+    }
+    if let Some(requests) = &state.source_requests {
+        requests.request_source(&source_id);
+    }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "status": "invalidated", "source_id": source_id })),
@@ -5404,6 +5855,8 @@ async fn fields_full(
             "unique_keys_observed": snapshot.unique_keys,
             "rule_fields_loaded": rule_field_set.len(),
             "overflow_dropped": snapshot.overflow_dropped,
+            "oversized_keys": snapshot.oversized_keys,
+            "truncated_events": snapshot.truncated_events,
             "max_keys": snapshot.max_keys,
             "uptime_seconds": snapshot.uptime_seconds,
             "intersection_count": intersection_count,
@@ -5659,13 +6112,28 @@ fn ingest_tenant(
     })
 }
 
+/// Batches the sink enriches at once for a pipeline with
+/// `max_concurrent` permits, and batches that may wait for one of those
+/// slots. Batches waiting on a slow enricher's share of the permits stay
+/// under the timeouts and the circuit breaker, so the headroom over the
+/// permit count keeps batches that need other enrichers flowing while they
+/// wait.
+fn pending_enrichment_batches(max_concurrent: usize) -> usize {
+    max_concurrent.saturating_mul(4).max(64)
+}
+
+/// Bytes of a `POST /api/v1/events` body framed between two yields.
+const EVENTS_FRAME_PIECE_BYTES: usize = 64 * 1024;
+
 /// Accept events via HTTP POST for processing.
 /// Each non-empty line in the request body is parsed using the configured
-/// `--input-format` and forwarded to the engine.
+/// `--input-format` and forwarded to the engine. A line that is not valid
+/// UTF-8 is forwarded with the invalid bytes replaced. A line over the
+/// per-line cap refuses the whole request before any line is forwarded.
 async fn ingest_events(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
-    body: String,
+    body: axum::body::Bytes,
 ) -> Response {
     let tenant = match ingest_tenant(state.tenancy_enabled, identity.as_ref().map(|e| &e.0)) {
         Ok(tenant) => tenant,
@@ -5687,48 +6155,61 @@ async fn ingest_events(
         }
     };
 
-    const MAX_LINE_BYTES: usize = 1_048_576; // 1 MB
+    if rsigma_runtime::LineFramer::has_too_long_line(&body, rsigma_runtime::MAX_LINE_BYTES) {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "line exceeds maximum size",
+                "max_bytes": rsigma_runtime::MAX_LINE_BYTES,
+            })),
+        )
+            .into_response();
+    }
 
+    // Frame and forward the body a piece at a time, yielding between
+    // pieces, so a body of many short lines neither holds every line in
+    // memory at once nor keeps the worker thread from other requests.
     let mut accepted = 0u64;
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if line.len() > MAX_LINE_BYTES {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({
-                    "error": "line exceeds maximum size",
-                    "max_bytes": MAX_LINE_BYTES,
-                })),
-            )
-                .into_response();
-        }
-        let raw_event = RawEvent {
-            payload: line.to_string(),
-            ack_token: AckToken::Noop,
-            tenant: tenant.clone(),
-        };
-        // Mirror `spawn_source`'s accounting so the input-queue-depth and
-        // back-pressure metrics are accurate for the HTTP push source too,
-        // not just the pull sources (stdin/NATS).
-        match event_tx.try_send(raw_event) {
-            Ok(()) => state.metrics.on_input_queue_depth_change(1),
-            Err(mpsc::error::TrySendError::Full(ev)) => {
-                state.metrics.on_back_pressure();
-                if event_tx.send(ev).await.is_err() {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "error": "event channel closed",
-                            "accepted": accepted,
-                        })),
-                    )
-                        .into_response();
-                }
-                state.metrics.on_input_queue_depth_change(1);
+    let mut framer = rsigma_runtime::LineFramer::default();
+    let mut lines = Vec::new();
+    let mut pieces = body.chunks(EVENTS_FRAME_PIECE_BYTES);
+    let mut finished = false;
+    while !finished {
+        match pieces.next() {
+            Some(piece) => framer.push(piece, &mut |line| lines.push(line)),
+            None => {
+                framer.finish(&mut |line| lines.push(line));
+                finished = true;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+        }
+        for line in lines.drain(..) {
+            let rsigma_runtime::FramedLine::Line { text, invalid_utf8 } = line else {
+                continue;
+            };
+            if invalid_utf8 {
+                state.metrics.on_input_invalid_utf8("http");
+            }
+            if text.trim().is_empty() {
+                continue;
+            }
+            let raw_event = RawEvent {
+                payload: text,
+                ack_token: AckToken::Noop,
+                tenant: tenant.clone(),
+                format: None,
+            };
+            // Mirror `spawn_source`'s accounting so the input-queue-depth and
+            // back-pressure metrics are accurate for the HTTP push source too,
+            // not just the pull sources (stdin/NATS).
+            let sent = match event_tx.try_send(raw_event) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    state.metrics.on_back_pressure();
+                    event_tx.send(ev).await.is_ok()
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            };
+            if !sent {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({
@@ -5738,8 +6219,10 @@ async fn ingest_events(
                 )
                     .into_response();
             }
+            state.metrics.on_input_queue_depth_change(1);
+            accepted += 1;
         }
-        accepted += 1;
+        tokio::task::yield_now().await;
     }
 
     (
@@ -5756,15 +6239,25 @@ async fn ingest_events(
 /// Always mounted on `/v1/logs` when the `daemon-otlp` feature is compiled in.
 ///
 /// Per the OTLP/HTTP spec, both `application/x-protobuf` and
-/// `application/json` content types are supported. When no Content-Type is
-/// provided, protobuf is assumed (spec default). Gzip content encoding is
-/// supported and transparently decompressed.
+/// `application/json` content types are supported, and the response is
+/// encoded like the request. When no Content-Type is provided, protobuf is
+/// assumed (spec default). Gzip content encoding is supported and
+/// transparently decompressed. A request with more log records than
+/// `OtlpLimits::max_records` is refused, before it is decoded and again from
+/// the decoded request, and records rejected during conversion are reported
+/// as a partial success. The body must arrive within
+/// `otlp::MAX_RECEIVE_TIME` (else 408) and within its peer's share of the
+/// receive budget. Decoding runs on the blocking pool once the whole body has
+/// arrived and a decode slot and decoded-bytes budget are free; the request
+/// then waits up to `otlp::SLOT_WAIT` for one of the shared OTLP slots and is
+/// refused with 503 when none frees up.
 #[cfg(feature = "daemon-otlp")]
 async fn otlp_http_logs(
     State(state): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
+    connect: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let tenant = match ingest_tenant(state.tenancy_enabled, identity.as_ref().map(|e| &e.0)) {
         Ok(tenant) => tenant,
@@ -5804,77 +6297,34 @@ async fn otlp_http_logs(
                 .into_response();
         }
 
-        let body = match otlp_maybe_decompress(&headers, body) {
-            Ok(b) => b,
-            Err(OtlpDecompressError::TooLarge) => {
-                state
-                    .metrics
-                    .otlp_errors
-                    .with_label_values(&["http", "body_too_large"])
-                    .inc();
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    Json(serde_json::json!({
-                        "error": format!(
-                            "decompressed body exceeds {OTLP_HTTP_MAX_DECOMPRESSED_BYTES} bytes"
-                        )
-                    })),
-                )
-                    .into_response();
-            }
-            Err(OtlpDecompressError::Io(e)) => {
-                state
-                    .metrics
-                    .otlp_errors
-                    .with_label_values(&["http", "decompression"])
-                    .inc();
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("decompression error: {e}")
-                    })),
-                )
-                    .into_response();
-            }
+        let content_length = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let peer = super::otlp::peer_key(
+            identity.as_ref().map(|e| &e.0),
+            connect.map(|Extension(info)| info.0),
+        );
+        let budgets = &state.otlp_budgets;
+        let (body, receiving) =
+            match super::otlp::read_body(body, content_length, budgets, peer).await {
+                Ok(read) => read,
+                Err(refusal) => return otlp_body_refusal(&state.metrics, refusal),
+            };
+        let limits = state.otlp_limits;
+        let gzip = headers
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            == Some("gzip");
+        let decoded = otlp_decode_http(budgets, body, gzip, is_proto, limits, &state.metrics).await;
+        drop(receiving);
+        let (request, decode) = match decoded {
+            Ok(decoded) => decoded,
+            Err(response) => return response,
         };
 
-        let request = if is_proto {
-            use prost::Message;
-            match rsigma_runtime::ExportLogsServiceRequest::decode(body) {
-                Ok(req) => req,
-                Err(e) => {
-                    state
-                        .metrics
-                        .otlp_errors
-                        .with_label_values(&["http", "decode"])
-                        .inc();
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("protobuf decode error: {e}")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        } else {
-            match serde_json::from_slice::<rsigma_runtime::ExportLogsServiceRequest>(&body) {
-                Ok(req) => req,
-                Err(e) => {
-                    state
-                        .metrics
-                        .otlp_errors
-                        .with_label_values(&["http", "decode"])
-                        .inc();
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(serde_json::json!({
-                            "error": format!("JSON decode error: {e}")
-                        })),
-                    )
-                        .into_response();
-                }
-            }
+        let Some(_slot) = super::otlp::acquire_slot(&budgets.permits).await else {
+            return otlp_busy(&state.metrics);
         };
 
         state
@@ -5883,70 +6333,287 @@ async fn otlp_http_logs(
             .with_label_values(&["http", encoding])
             .inc();
 
-        let raw_events = rsigma_runtime::logs_request_to_raw_events_for(&request, tenant.as_ref());
-        let record_count = raw_events.len();
-        state.metrics.otlp_log_records.inc_by(record_count as u64);
-        tracing::debug!(record_count, "OTLP logs ingested");
-
-        for event in raw_events {
-            if send_counting_back_pressure(&state.otlp_event_tx, event, &state.metrics)
-                .await
-                .is_err()
-            {
-                state
-                    .metrics
-                    .otlp_errors
-                    .with_label_values(&["http", "channel_closed"])
-                    .inc();
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "error": "event channel closed"
-                    })),
-                )
-                    .into_response();
-            }
-            state.metrics.on_input_queue_depth_change(1);
-        }
-
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "partialSuccess": {
-                    "rejectedLogRecords": 0,
-                    "errorMessage": ""
-                }
-            })),
+        let Ok(forwarded) = super::otlp::forward_records(
+            &request,
+            tenant.as_ref(),
+            limits,
+            &state.otlp_event_tx,
+            &state.metrics,
+            "http",
         )
-            .into_response()
+        .await
+        else {
+            state
+                .metrics
+                .otlp_errors
+                .with_label_values(&["http", "channel_closed"])
+                .inc();
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "event channel closed"
+                })),
+            )
+                .into_response();
+        };
+        drop(decode);
+        tracing::debug!(record_count = forwarded.accepted, "OTLP logs ingested");
+
+        let partial = super::otlp::partial_success(forwarded.rejected, &limits);
+        if is_proto {
+            use prost::Message;
+            let response = rsigma_runtime::ExportLogsServiceResponse {
+                partial_success: partial,
+            };
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/x-protobuf")],
+                response.encode_to_vec(),
+            )
+                .into_response()
+        } else {
+            let (rejected, message) = partial
+                .map(|p| (p.rejected_log_records, p.error_message))
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "partialSuccess": {
+                        "rejectedLogRecords": rejected,
+                        "errorMessage": message,
+                    }
+                })),
+            )
+                .into_response()
+        }
     }
     .instrument(span)
     .await
 }
 
-/// Forward one OTLP event to the engine, counting a full channel as
-/// back-pressure before waiting for room.
+/// The response to an OTLP/HTTP request refused because a slot or budget
+/// stayed busy.
 #[cfg(feature = "daemon-otlp")]
-async fn send_counting_back_pressure(
-    tx: &mpsc::Sender<RawEvent>,
-    event: RawEvent,
-    metrics: &Metrics,
-) -> Result<(), mpsc::error::SendError<RawEvent>> {
-    match tx.try_send(event) {
-        Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Full(event)) => {
-            metrics.on_back_pressure();
-            tx.send(event).await
+fn otlp_busy(metrics: &Metrics) -> Response {
+    metrics
+        .otlp_errors
+        .with_label_values(&["http", "busy"])
+        .inc();
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(serde_json::json!({ "error": super::otlp::busy_message() })),
+    )
+        .into_response()
+}
+
+/// Decode an OTLP/HTTP body on the blocking pool within a decode slot and
+/// the decoded-bytes budget, returning the request with the decoded bytes it
+/// holds, or the error response that refuses it.
+#[cfg(feature = "daemon-otlp")]
+async fn otlp_decode_http(
+    budgets: &super::otlp::OtlpBudgets,
+    body: prost::bytes::Bytes,
+    gzip: bool,
+    is_proto: bool,
+    limits: rsigma_runtime::OtlpLimits,
+    metrics: &Arc<Metrics>,
+) -> Result<
+    (
+        rsigma_runtime::ExportLogsServiceRequest,
+        super::otlp::DecodePermits,
+    ),
+    Response,
+> {
+    let Some(mut decode) = budgets.acquire_decode().await else {
+        return Err(otlp_busy(metrics));
+    };
+    let decode_metrics = metrics.clone();
+    let decode_budgets = budgets.clone();
+    #[allow(clippy::result_large_err)]
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_budgets.decode(|| decode_otlp_http(&body, gzip, is_proto, limits, &decode_metrics))
+    })
+    .await;
+    decode.decoded();
+    match decoded {
+        Ok(Ok(request)) => Ok((request, decode)),
+        Ok(Err(response)) => Err(response),
+        Err(e) => {
+            tracing::error!(error = %e, "OTLP decode task failed");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(mpsc::error::TrySendError::Closed(event)) => Err(mpsc::error::SendError(event)),
     }
 }
 
-/// Upper bound on a gzip-decoded OTLP/HTTP body. Matches tonic's default
-/// decoded-message limit on the gRPC path (4 MiB), so both transports bound
-/// decoded requests the same way.
+/// The response to an OTLP/HTTP body that was not read.
 #[cfg(feature = "daemon-otlp")]
-const OTLP_HTTP_MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+fn otlp_body_refusal(metrics: &Metrics, refusal: super::otlp::BodyRefusal) -> Response {
+    use super::otlp::BodyRefusal;
+    let (reason, response) = match refusal {
+        BodyRefusal::TooLarge => (
+            "body_too_large",
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "request body exceeds {} bytes",
+                        super::otlp::MAX_HTTP_BODY_BYTES
+                    )
+                })),
+            )
+                .into_response(),
+        ),
+        BodyRefusal::Busy => (
+            "busy",
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                Json(serde_json::json!({ "error": super::otlp::busy_message() })),
+            )
+                .into_response(),
+        ),
+        BodyRefusal::Timeout => (
+            "receive_timeout",
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                Json(serde_json::json!({ "error": super::otlp::receive_timeout_message() })),
+            )
+                .into_response(),
+        ),
+        BodyRefusal::Read(error) => (
+            "body_read",
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("reading the request body: {error}") })),
+            )
+                .into_response(),
+        ),
+    };
+    metrics
+        .otlp_errors
+        .with_label_values(&["http", reason])
+        .inc();
+    response
+}
+
+/// Decompress, count, and decode an OTLP/HTTP body, or the error response
+/// that refuses it. Refuses a request with more than
+/// `OtlpLimits::max_records` records or more than
+/// `otlp::MAX_ELEMENTS_PER_REQUEST` repeated elements before decoding it,
+/// and again after, so an encoding the count reads differently cannot slip
+/// past either limit.
+#[cfg(feature = "daemon-otlp")]
+#[allow(clippy::result_large_err)]
+fn decode_otlp_http(
+    body: &[u8],
+    gzip: bool,
+    is_proto: bool,
+    limits: rsigma_runtime::OtlpLimits,
+    metrics: &Metrics,
+) -> Result<rsigma_runtime::ExportLogsServiceRequest, Response> {
+    let error = |reason: &str, status: StatusCode, body: serde_json::Value| {
+        metrics
+            .otlp_errors
+            .with_label_values(&["http", reason])
+            .inc();
+        (status, Json(body)).into_response()
+    };
+    let too_many = |records: usize| {
+        error(
+            "too_many_records",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": super::otlp::too_many_records_message(records, limits.max_records),
+                "max_records": limits.max_records,
+            }),
+        )
+    };
+    let too_many_elements = |elements: usize| {
+        error(
+            "too_many_elements",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": super::otlp::too_many_elements_message(elements),
+                "max_elements": super::otlp::MAX_ELEMENTS_PER_REQUEST,
+            }),
+        )
+    };
+    let inflated;
+    let body = if gzip {
+        inflated = match otlp_gunzip_bounded(body, OTLP_HTTP_MAX_DECOMPRESSED_BYTES) {
+            Ok(inflated) => inflated,
+            Err(OtlpDecompressError::TooLarge) => {
+                return Err(error(
+                    "body_too_large",
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({
+                        "error": format!(
+                            "decompressed body exceeds {OTLP_HTTP_MAX_DECOMPRESSED_BYTES} bytes"
+                        )
+                    }),
+                ));
+            }
+            Err(OtlpDecompressError::Io(e)) => {
+                return Err(error(
+                    "decompression",
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("decompression error: {e}") }),
+                ));
+            }
+        };
+        &inflated[..]
+    } else {
+        body
+    };
+
+    let counted = if is_proto {
+        rsigma_runtime::count_request(body)
+    } else {
+        rsigma_runtime::count_request_json(body)
+    };
+    if let Some(counts) = counted {
+        if counts.records > limits.max_records {
+            return Err(too_many(counts.records));
+        }
+        if counts.elements > super::otlp::MAX_ELEMENTS_PER_REQUEST {
+            return Err(too_many_elements(counts.elements));
+        }
+    }
+
+    let request = if is_proto {
+        use prost::Message;
+        rsigma_runtime::ExportLogsServiceRequest::decode(body).map_err(|e| {
+            error(
+                "decode",
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("protobuf decode error: {e}") }),
+            )
+        })?
+    } else {
+        serde_json::from_slice::<rsigma_runtime::ExportLogsServiceRequest>(body).map_err(|e| {
+            error(
+                "decode",
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": format!("JSON decode error: {e}") }),
+            )
+        })?
+    };
+    let records = rsigma_runtime::log_record_count(&request);
+    if records > limits.max_records {
+        return Err(too_many(records));
+    }
+    let elements = rsigma_runtime::element_count(&request);
+    if elements > super::otlp::MAX_ELEMENTS_PER_REQUEST {
+        return Err(too_many_elements(elements));
+    }
+    Ok(request)
+}
+
+/// Upper bound on a gzip-decoded OTLP/HTTP body, the same as the gRPC
+/// decoded-message limit.
+#[cfg(feature = "daemon-otlp")]
+const OTLP_HTTP_MAX_DECOMPRESSED_BYTES: usize = super::otlp::MAX_DECODED_BYTES;
 
 #[cfg(feature = "daemon-otlp")]
 #[derive(Debug)]
@@ -5955,20 +6622,29 @@ enum OtlpDecompressError {
     Io(std::io::Error),
 }
 
-#[cfg(feature = "daemon-otlp")]
-fn otlp_maybe_decompress(
-    headers: &axum::http::HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<axum::body::Bytes, OtlpDecompressError> {
-    let content_encoding = headers
-        .get(axum::http::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if content_encoding == "gzip" {
-        otlp_gunzip_bounded(&body, OTLP_HTTP_MAX_DECOMPRESSED_BYTES).map(axum::body::Bytes::from)
-    } else {
-        Ok(body)
+/// Warn about each STIX store file a load left out, the versions it dropped,
+/// and the marking definitions it kept over differing entries.
+#[cfg(feature = "stix-enrich")]
+fn warn_skipped_stix_files(report: &rstix::store::LoadReport) {
+    for skipped in &report.skipped {
+        tracing::warn!(
+            path = %skipped.path.display(),
+            reason = %skipped.reason,
+            "Skipped unreadable STIX store file"
+        );
+    }
+    if report.versions_dropped > 0 {
+        tracing::warn!(
+            dropped = report.versions_dropped,
+            max_per_object = rstix::store::MAX_VERSIONS_PER_ID,
+            "Left out STIX object versions past the per-object limit"
+        );
+    }
+    for id in &report.marking_conflicts {
+        tracing::warn!(
+            id = %id,
+            "Kept the first STIX marking definition of a store file with differing entries"
+        );
     }
 }
 
@@ -5989,123 +6665,26 @@ fn otlp_gunzip_bounded(body: &[u8], max: usize) -> Result<Vec<u8>, OtlpDecompres
     Ok(decompressed)
 }
 
-#[cfg(feature = "daemon-otlp")]
-struct OtlpLogsGrpcService {
-    event_tx: mpsc::Sender<RawEvent>,
-    metrics: Arc<Metrics>,
-    /// API auth table shared with the HTTP layer. The gRPC service is folded
-    /// into the router after the axum auth middleware is applied, so it
-    /// authenticates its own request metadata and answers with proper gRPC
-    /// status codes instead of bare HTTP 401/403.
-    auth: Option<super::auth::ApiAuth>,
-    /// Whether tenancy is enabled, so a missing tenant is refused.
-    tenancy: bool,
-}
-
-#[cfg(feature = "daemon-otlp")]
-#[tonic::async_trait]
-impl rsigma_runtime::LogsService for OtlpLogsGrpcService {
-    async fn export(
-        &self,
-        request: tonic::Request<rsigma_runtime::ExportLogsServiceRequest>,
-    ) -> Result<tonic::Response<rsigma_runtime::ExportLogsServiceResponse>, tonic::Status> {
-        let mut identity = None;
-        if let Some(auth) = &self.auth {
-            let authorization = request
-                .metadata()
-                .get("authorization")
-                .and_then(|v| v.to_str().ok());
-            match auth.check(authorization, super::auth::EVENTS_INGEST) {
-                super::auth::Decision::Allowed(allowed) => {
-                    identity = Some(allowed);
-                }
-                super::auth::Decision::Unauthorized => {
-                    self.metrics
-                        .api_auth_failures
-                        .with_label_values(&["unauthorized"])
-                        .inc();
-                    return Err(tonic::Status::unauthenticated(
-                        "missing or invalid bearer token",
-                    ));
-                }
-                super::auth::Decision::Forbidden { token } => {
-                    self.metrics
-                        .api_auth_failures
-                        .with_label_values(&["forbidden"])
-                        .inc();
-                    tracing::warn!(
-                        token = %token,
-                        "OTLP gRPC auth failure: token lacks events:ingest"
-                    );
-                    return Err(tonic::Status::permission_denied(
-                        "token lacks required permission 'events:ingest'",
-                    ));
-                }
-            }
-        }
-        let tenant = if self.tenancy {
-            match identity.as_ref().and_then(|identity| {
-                if identity.all_tenants {
-                    None
-                } else {
-                    identity.tenant.clone()
-                }
-            }) {
-                Some(tenant) => Some(tenant),
-                None => {
-                    self.metrics
-                        .api_auth_failures
-                        .with_label_values(&["forbidden"])
-                        .inc();
-                    self.metrics.on_tenant_rejected("otlp_grpc", "no_tenant");
-                    return Err(tonic::Status::permission_denied(
-                        "tenancy is enabled; the token must name exactly one tenant to ingest",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-        let span = tracing::debug_span!("otlp_ingest", transport = "grpc", encoding = "protobuf");
-        async move {
-            self.metrics
-                .otlp_requests
-                .with_label_values(&["grpc", "protobuf"])
-                .inc();
-
-            let raw_events = rsigma_runtime::logs_request_to_raw_events_for(
-                &request.into_inner(),
-                tenant.as_ref(),
-            );
-            let record_count = raw_events.len();
-            self.metrics.otlp_log_records.inc_by(record_count as u64);
-            tracing::debug!(record_count, "OTLP logs ingested");
-
-            for event in raw_events {
-                send_counting_back_pressure(&self.event_tx, event, &self.metrics)
-                    .await
-                    .map_err(|_| {
-                        self.metrics
-                            .otlp_errors
-                            .with_label_values(&["grpc", "channel_closed"])
-                            .inc();
-                        tonic::Status::unavailable("event channel closed")
-                    })?;
-                self.metrics.on_input_queue_depth_change(1);
-            }
-
-            Ok(tonic::Response::new(
-                rsigma_runtime::ExportLogsServiceResponse::default(),
-            ))
-        }
-        .instrument(span)
-        .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "daemon-nats")]
+    #[test]
+    fn the_control_subject_uses_the_nats_input_server_and_settings() {
+        let base = rsigma_runtime::NatsConnectConfig {
+            token: Some("t".into()),
+            require_tls: true,
+            ..Default::default()
+        };
+        let control = control_connect_config("nats://10.0.0.5:4222/events.>", &base).unwrap();
+        assert_eq!(control.url, "nats://10.0.0.5:4222");
+        assert_eq!(control.token.as_deref(), Some("t"));
+        assert!(control.require_tls);
+        for input in ["stdin", "http", "unix:///run/rsigma.sock"] {
+            assert!(control_connect_config(input, &base).is_none(), "{input}");
+        }
+    }
 
     #[test]
     fn a_configured_inflight_depth_beats_the_environment() {
@@ -6259,6 +6838,108 @@ mod tests {
     }
 
     #[cfg(feature = "daemon-otlp")]
+    mod otlp_http_decode {
+        use std::sync::Arc;
+
+        use axum::http::StatusCode;
+        use opentelemetry_proto::tonic::logs::v1::ResourceLogs;
+        use prost::Message;
+
+        use super::super::{Metrics, decode_otlp_http, otlp_decode_http};
+        use crate::daemon::otlp::{MAX_CONCURRENT_DECODES, MAX_ELEMENTS_PER_REQUEST, OtlpBudgets};
+
+        fn empty_resources(n: usize) -> rsigma_runtime::ExportLogsServiceRequest {
+            rsigma_runtime::ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs::default(); n],
+            }
+        }
+
+        fn too_many_elements(metrics: &Metrics) -> u64 {
+            metrics
+                .otlp_errors
+                .with_label_values(&["http", "too_many_elements"])
+                .get()
+        }
+
+        #[test]
+        fn rejects_request_with_many_empty_resources() {
+            let protobuf = empty_resources(300_000).encode_to_vec();
+            let json = format!("{{\"resourceLogs\":[{}{{}}]}}", "{},".repeat(299_999));
+            for (body, is_proto) in [(protobuf, true), (json.into_bytes(), false)] {
+                assert!(body.len() <= crate::daemon::otlp::MAX_DECODED_BYTES);
+                let metrics = Metrics::new();
+                let refused = decode_otlp_http(
+                    &body,
+                    false,
+                    is_proto,
+                    rsigma_runtime::OtlpLimits::default(),
+                    &metrics,
+                )
+                .unwrap_err();
+                assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(too_many_elements(&metrics), 1);
+                assert_eq!(
+                    metrics
+                        .otlp_errors
+                        .with_label_values(&["http", "decode"])
+                        .get(),
+                    0,
+                    "refused before it is decoded"
+                );
+            }
+        }
+
+        #[test]
+        fn a_body_within_the_element_limit_decodes() {
+            let body = empty_resources(MAX_ELEMENTS_PER_REQUEST).encode_to_vec();
+            let metrics = Metrics::new();
+            let request = decode_otlp_http(
+                &body,
+                false,
+                true,
+                rsigma_runtime::OtlpLimits::default(),
+                &metrics,
+            )
+            .unwrap();
+            assert_eq!(request.resource_logs.len(), MAX_ELEMENTS_PER_REQUEST);
+            assert_eq!(too_many_elements(&metrics), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn decodes_are_bounded_by_decoding_semaphore() {
+            let budgets = OtlpBudgets::new();
+            budgets.stretch_decodes(50);
+            let metrics = Arc::new(Metrics::new());
+            let body = prost::bytes::Bytes::from(empty_resources(1).encode_to_vec());
+            let decodes: Vec<_> = (0..10)
+                .map(|_| {
+                    let (budgets, metrics, body) = (budgets.clone(), metrics.clone(), body.clone());
+                    tokio::spawn(async move {
+                        otlp_decode_http(
+                            &budgets,
+                            body,
+                            false,
+                            true,
+                            rsigma_runtime::OtlpLimits::default(),
+                            &metrics,
+                        )
+                        .await
+                        .map(|(request, _)| request.resource_logs.len())
+                    })
+                })
+                .collect();
+            for decode in decodes {
+                assert_eq!(decode.await.unwrap().ok(), Some(1));
+            }
+            let peak = budgets.peak_decodes();
+            assert!(
+                (1..=MAX_CONCURRENT_DECODES).contains(&peak),
+                "{peak} decodes ran at once"
+            );
+        }
+    }
+
+    #[cfg(feature = "daemon-otlp")]
     mod otlp_sink_timeout {
         use super::super::{otlp_timeout_from_params, split_query};
         use std::time::Duration;
@@ -6295,133 +6976,6 @@ mod tests {
             assert!(parse("otlp://c:4317?timeout=soon").is_err());
             assert!(parse("otlp://c:4317?timeout=").is_err());
             assert!(parse("otlp://c:4317?timeout=1s&timeout=2s").is_err());
-        }
-    }
-
-    #[cfg(feature = "daemon-otlp")]
-    mod otlp_grpc_auth {
-        use super::super::OtlpLogsGrpcService;
-        use super::*;
-        use crate::daemon::auth::{ApiAuth, TokenSpec};
-
-        fn auth_table() -> ApiAuth {
-            let tokens = [
-                TokenSpec {
-                    name: "shipper".into(),
-                    role: Some("ingest".into()),
-                    permissions: None,
-                    token_env: "SHIPPER".into(),
-                    tenant: None,
-                    all_tenants: false,
-                },
-                TokenSpec {
-                    name: "viewer".into(),
-                    role: Some("reader".into()),
-                    permissions: None,
-                    token_env: "VIEWER".into(),
-                    tenant: None,
-                    all_tenants: false,
-                },
-            ];
-            ApiAuth::build(&[], &tokens, &[], |key| match key {
-                "SHIPPER" => Some("ship-secret".into()),
-                "VIEWER" => Some("view-secret".into()),
-                _ => None,
-            })
-            .unwrap()
-        }
-
-        fn service(auth: Option<ApiAuth>) -> (OtlpLogsGrpcService, mpsc::Receiver<RawEvent>) {
-            let (event_tx, event_rx) = mpsc::channel(8);
-            (
-                OtlpLogsGrpcService {
-                    event_tx,
-                    metrics: Arc::new(Metrics::new()),
-                    auth,
-                    tenancy: false,
-                },
-                event_rx,
-            )
-        }
-
-        fn request_with_token(
-            token: Option<&str>,
-        ) -> tonic::Request<rsigma_runtime::ExportLogsServiceRequest> {
-            let mut request =
-                tonic::Request::new(rsigma_runtime::ExportLogsServiceRequest::default());
-            if let Some(token) = token {
-                request
-                    .metadata_mut()
-                    .insert("authorization", format!("Bearer {token}").parse().unwrap());
-            }
-            request
-        }
-
-        #[tokio::test]
-        async fn grpc_export_rejects_missing_token_as_unauthenticated() {
-            use rsigma_runtime::LogsService;
-            let (svc, _rx) = service(Some(auth_table()));
-            let status = svc.export(request_with_token(None)).await.unwrap_err();
-            assert_eq!(status.code(), tonic::Code::Unauthenticated);
-        }
-
-        #[tokio::test]
-        async fn grpc_export_rejects_read_token_as_permission_denied() {
-            use rsigma_runtime::LogsService;
-            let (svc, _rx) = service(Some(auth_table()));
-            let status = svc
-                .export(request_with_token(Some("view-secret")))
-                .await
-                .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::PermissionDenied);
-        }
-
-        #[tokio::test]
-        async fn grpc_export_accepts_ingest_token() {
-            use rsigma_runtime::LogsService;
-            let (svc, _rx) = service(Some(auth_table()));
-            let response = svc.export(request_with_token(Some("ship-secret"))).await;
-            assert!(response.is_ok(), "{response:?}");
-        }
-
-        #[tokio::test]
-        async fn grpc_export_into_a_full_channel_counts_back_pressure() {
-            use rsigma_runtime::LogsService;
-            let (event_tx, mut event_rx) = mpsc::channel(1);
-            let metrics = Arc::new(Metrics::new());
-            let svc = OtlpLogsGrpcService {
-                event_tx,
-                metrics: metrics.clone(),
-                auth: None,
-                tenancy: false,
-            };
-            let request: rsigma_runtime::ExportLogsServiceRequest =
-                serde_json::from_value(serde_json::json!({
-                    "resourceLogs": [{"scopeLogs": [{"logRecords": [
-                        {"body": {"stringValue": "a"}},
-                        {"body": {"stringValue": "b"}},
-                        {"body": {"stringValue": "c"}}
-                    ]}]}]
-                }))
-                .unwrap();
-            let export =
-                tokio::spawn(async move { svc.export(tonic::Request::new(request)).await });
-            let mut received = 0;
-            while received < 3 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                event_rx.recv().await.expect("event");
-                received += 1;
-            }
-            assert!(export.await.unwrap().is_ok());
-            assert!(metrics.back_pressure_events.get() >= 1);
-        }
-
-        #[tokio::test]
-        async fn grpc_export_open_without_auth_table() {
-            use rsigma_runtime::LogsService;
-            let (svc, _rx) = service(None);
-            let response = svc.export(request_with_token(None)).await;
-            assert!(response.is_ok(), "{response:?}");
         }
     }
 

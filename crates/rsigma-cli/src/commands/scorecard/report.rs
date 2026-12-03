@@ -17,8 +17,11 @@ use serde::Serialize;
 use super::fuse::ScorecardRecord;
 use super::verdict::{FailOn, Thresholds, Verdict};
 use crate::commands::reports::CoverageReport;
+use crate::fsutil::{ProjectTarget, artifacts};
+use crate::output::ProjectOutput;
 use crate::output::{
-    DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, render_json, render_ndjson,
+    DelimitedWriter, OutputCtx, OutputFormat, Painter, Tabular, escape_controls, render_json,
+    render_ndjson,
 };
 
 /// Which optional inputs contributed to this run (the two JSON reports are
@@ -137,7 +140,12 @@ impl Scorecard {
 
     /// Render to stdout in the selected format, then write the optional
     /// `--report` program artifact.
-    pub(crate) fn render(&self, ctx: &OutputCtx, report: Option<(&Path, ReportFormat)>) {
+    pub(crate) fn render(
+        &self,
+        ctx: &OutputCtx,
+        report: Option<(&Path, ReportFormat)>,
+        project: Option<&ProjectOutput>,
+    ) {
         let format = ctx.format;
         match format {
             OutputFormat::Json => render_json(self, ctx.pretty_json()),
@@ -156,7 +164,7 @@ impl Scorecard {
                 ReportFormat::Markdown => self.to_markdown(),
                 ReportFormat::Html => self.to_html(),
             };
-            if let Err(e) = write_string_file(path, &artifact) {
+            if let Err(e) = write_string_file(path, &artifact, project) {
                 eprintln!("Failed to write report to {}: {e}", path.display());
             } else if ctx.show_progress() {
                 eprintln!("Wrote scorecard report to {}", path.display());
@@ -237,7 +245,11 @@ impl Scorecard {
             println!("\n{} ({})", paint(&p, label), group.len());
             crate::output::render_table(&group);
             for r in &group {
-                println!("  {}: {}", p.dim(&r.rule_title), r.reason);
+                println!(
+                    "  {}: {}",
+                    p.dim(&escape_controls(&r.rule_title)),
+                    escape_controls(&r.reason)
+                );
             }
         }
     }
@@ -283,11 +295,15 @@ impl Scorecard {
                 out.push_str(&format!(
                     "| {} | {} | {} | {} | {} | {} | {} |\n",
                     md_cell(&r.rule_title),
-                    md_cell(r.level.as_deref().unwrap_or("-")),
+                    r.level.as_deref().map_or_else(|| "-".to_string(), md_cell),
                     opt_f2(r.precision_proxy),
                     r.volume,
                     r.fp_signal,
-                    md_cell(&attack_cell(r)),
+                    if r.attack.techniques.is_empty() {
+                        "-".to_string()
+                    } else {
+                        md_cell(&attack_cell(r))
+                    },
                     md_cell(&r.reason),
                 ));
             }
@@ -456,9 +472,9 @@ fn attack_cell(r: &ScorecardRecord) -> String {
     }
 }
 
-/// Escape a markdown table cell: pipes break the row, newlines break the table.
+/// Escape a markdown table cell as literal text on one line.
 fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace('\n', " ")
+    crate::output::markdown::cell(s).into_owned()
 }
 
 /// Escape the HTML special characters for element text.
@@ -477,13 +493,43 @@ fn html_cell(s: &str) -> String {
     out
 }
 
-fn write_string_file(path: &Path, contents: &str) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(contents.as_bytes())?;
+/// Largest existing report read back to recognize an earlier run's report.
+const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Write the report. A path from a project config file is written through a
+/// [`ProjectTarget`] and recorded as an rsigma artifact. It replaces an
+/// existing file only when that file is a scorecard report, rsigma recorded
+/// writing it, or the operator allowed overwrites.
+fn write_string_file(
+    path: &Path,
+    contents: &str,
+    project: Option<&ProjectOutput>,
+) -> io::Result<()> {
+    let mut contents = contents.to_string();
     if !contents.ends_with('\n') {
-        file.write_all(b"\n")?;
+        contents.push('\n');
     }
-    file.flush()
+    let Some(project) = project else {
+        let mut file = File::create(path)?;
+        file.write_all(contents.as_bytes())?;
+        return file.flush();
+    };
+    let target = ProjectTarget::open(path, &project.root)?;
+    target
+        .check_replace(project.allow_overwrite, None, |file| {
+            let mut existing = Vec::new();
+            io::Read::read_to_end(
+                &mut io::Read::take(file, MAX_REPORT_BYTES + 1),
+                &mut existing,
+            )
+            .is_ok()
+                && existing.len() as u64 <= MAX_REPORT_BYTES
+                && crate::fsutil::project_files::holds_scorecard_report(&existing)
+        })
+        .map_err(io::Error::other)?;
+    target.replace(contents.as_bytes())?;
+    artifacts::record(&target.real_path(), &artifacts::digest(contents.as_bytes()));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -512,6 +558,12 @@ mod tests {
     #[test]
     fn md_and_html_cells_escape() {
         assert_eq!(md_cell("a|b\nc"), "a\\|b c");
+        assert_eq!(md_cell("process_creation"), "process_creation");
+        assert_eq!(md_cell("T1059|T1003"), "T1059\\|T1003");
+        assert_eq!(
+            md_cell("x\r\u{2028}[l](u) <b> `c`"),
+            "x  [l&#93;(u) &lt;b> \\`c\\`"
+        );
         assert_eq!(html_cell("a & b <c>"), "a &amp; b &lt;c&gt;");
     }
 

@@ -5,10 +5,11 @@ use arc_swap::ArcSwap;
 use rsigma_eval::event::Event;
 use rsigma_eval::pipeline::sources::DynamicSource;
 use rsigma_eval::{
-    CorrelationConfig, CorrelationEngine, CorrelationSnapshot, CorrelationStateSnapshot, Engine,
-    LogSourceExtractor, MatchDetailLevel, Pipeline, ProcessResult, RoutingPlan, RuleFieldSet,
-    RuleMetadataLookup, RulesetEngines, RulesetStats, RulesetUnit, SchemaClassifier, SchemaPruning,
-    SchemaRouter, TenantId, UnitEngine, parse_pipeline_file,
+    AbsenceCounters, CorrelationConfig, CorrelationEngine, CorrelationSnapshot,
+    CorrelationStateSnapshot, Engine, LogSourceExtractor, MatchDetailLevel, Pipeline,
+    ProcessResult, RoutingPlan, RuleFieldSet, RuleMetadataLookup, RulesetEngines, RulesetStats,
+    RulesetUnit, SchemaClassifier, SchemaPruning, SchemaRouter, TenantId, UnitEngine,
+    parse_pipeline_file,
 };
 use rsigma_parser::SigmaCollection;
 use rsigma_parser::ruleset::{ResolveOptions, resolve_ruleset};
@@ -19,14 +20,16 @@ use crate::sources::{self, SourceResolver, TemplateExpander};
 /// How `load_rules` obtains dynamic source values.
 ///
 /// A full reload fetches every source. A rebuild triggered by a source
-/// change reads the cache and fetches only sources that have no cached value,
-/// so the rebuild does not poll every source again.
+/// change reads the cache and fetches only sources that have no cached value
+/// and no value in the running rules, so the rebuild does not poll every
+/// source again (see [`sources::resolve_all_cache_first_with_previous`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceFetch {
     /// Fetch every source.
     #[default]
     Fresh,
-    /// Use cached values, fetching only cache misses.
+    /// Use cached values, then the running rules' values for optional
+    /// sources, fetching only what neither holds.
     CacheFirst,
 }
 
@@ -34,6 +37,9 @@ pub enum SourceFetch {
 /// the runtime needs: process events, reload rules, and query state.
 pub struct RuntimeEngine {
     engine: EngineVariant,
+    /// The pipelines as configured, with their `${source.*}` references.
+    configured_pipelines: Vec<Pipeline>,
+    /// The configured pipelines with their source references expanded.
     pipelines: Vec<Pipeline>,
     pipeline_paths: Vec<PathBuf>,
     rules_path: std::path::PathBuf,
@@ -44,6 +50,10 @@ pub struct RuntimeEngine {
     /// [`SourceFetch::Fresh`]. A cache-first rebuild sets
     /// [`SourceFetch::CacheFirst`] for that load only.
     source_fetch: SourceFetch,
+    /// The source values the loaded pipelines were expanded with. A
+    /// cache-first rebuild keeps these for optional sources that have no
+    /// cached value.
+    resolved_sources: Arc<std::collections::HashMap<String, serde_json::Value>>,
     /// External dynamic source declarations (loaded via `--source`). Pipelines
     /// reference these with `${source.<id>}`; the declarations themselves no
     /// longer live inside pipeline files. Resolved and expanded into the
@@ -52,6 +62,13 @@ pub struct RuntimeEngine {
     allow_remote_include: bool,
     /// Refuse to load a rule set in which any document failed to parse.
     strict_rules: bool,
+    /// What a load does with rules that have runtime placeholders.
+    runtime_placeholders: RuntimePlaceholderPolicy,
+    runtime_placeholder_budget: u64,
+    /// Rules with runtime placeholders in the last successful load.
+    runtime_placeholder_rules: usize,
+    /// Follow links in rule directories that resolve outside the directory.
+    follow_external_links: bool,
     /// Parse errors in the rule set loaded by the last successful
     /// `load_rules()`.
     parse_errors: usize,
@@ -74,6 +91,10 @@ pub struct RuntimeEngine {
     /// `/api/v1/fields/*` endpoints) can snapshot a stable view without
     /// blocking the hot path during a reload.
     rule_field_set: Arc<ArcSwap<RuleFieldSet>>,
+    /// The identity each loaded detection and correlation rule carries on
+    /// its results (its id, or its title when it has none), with the tenants
+    /// it evaluates, refreshed on every `load_rules()`.
+    rule_identities: Arc<RuleIdentities>,
     /// Optional schema-routing spec. When set, `load_rules` builds a
     /// [`SchemaRouter`] (one detection engine per pipeline-set plus a shared
     /// correlation store) instead of a single engine, and rebuilds it on
@@ -110,6 +131,7 @@ enum EngineVariant {
 
 /// Summary statistics about the loaded engine state.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct EngineStats {
     pub detection_rules: usize,
     pub correlation_rules: usize,
@@ -117,6 +139,47 @@ pub struct EngineStats {
     /// Rule documents that failed to parse and were left out of the
     /// loaded rule set.
     pub parse_errors: usize,
+    /// Loaded rules that fill `expand` placeholders from event fields at
+    /// match time.
+    pub runtime_placeholder_rules: usize,
+}
+
+/// What a rule load does with rules that fill `expand` placeholders from
+/// event fields at match time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuntimePlaceholderPolicy {
+    /// Load them silently.
+    Allow,
+    /// Load them and log one warning per rule on every load.
+    #[default]
+    Warn,
+    /// Refuse the load, as for a rule that fails to compile.
+    Reject,
+}
+
+impl std::str::FromStr for RuntimePlaceholderPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            "reject" => Ok(Self::Reject),
+            other => Err(format!(
+                "invalid runtime placeholder policy '{other}' (expected allow, warn, or reject)"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for RuntimePlaceholderPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Reject => "reject",
+        })
+    }
 }
 
 impl RuntimeEngine {
@@ -128,6 +191,7 @@ impl RuntimeEngine {
     ) -> Self {
         RuntimeEngine {
             engine: EngineVariant::DetectionOnly(Box::new(Engine::new())),
+            configured_pipelines: pipelines.clone(),
             pipelines,
             pipeline_paths: Vec::new(),
             rules_path: rules_path.clone(),
@@ -135,9 +199,14 @@ impl RuntimeEngine {
             include_event,
             source_resolver: None,
             source_fetch: SourceFetch::Fresh,
+            resolved_sources: Arc::default(),
             external_sources: Vec::new(),
             allow_remote_include: false,
             strict_rules: false,
+            runtime_placeholders: RuntimePlaceholderPolicy::default(),
+            runtime_placeholder_budget: rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            runtime_placeholder_rules: 0,
+            follow_external_links: false,
             parse_errors: 0,
             bloom_prefilter: false,
             bloom_max_bytes: None,
@@ -145,6 +214,7 @@ impl RuntimeEngine {
             #[cfg(feature = "daachorse-index")]
             cross_rule_ac: false,
             rule_field_set: Arc::new(ArcSwap::from_pointee(RuleFieldSet::default())),
+            rule_identities: Arc::default(),
             routing: None,
             logsource_extractor: None,
             rule_source: RuleSource::Path(rules_path.clone()),
@@ -248,6 +318,37 @@ impl RuntimeEngine {
         }
     }
 
+    /// Fields the cross-rule AC index left without an automaton across the
+    /// active engine variant (more than 100,000 patterns, or a failed build).
+    /// Always zero without the `daachorse-index` Cargo feature.
+    pub fn cross_rule_ac_unindexed_fields(&self) -> usize {
+        #[cfg(feature = "daachorse-index")]
+        {
+            match &self.engine {
+                EngineVariant::DetectionOnly(engine) => engine.cross_rule_ac_unindexed_fields(),
+                EngineVariant::WithCorrelations(engine) => engine.cross_rule_ac_unindexed_fields(),
+                EngineVariant::Routed(router) => router.cross_rule_ac_unindexed_fields(),
+                EngineVariant::Rulesets(engines) => engines.cross_rule_ac_unindexed_fields(),
+            }
+        }
+        #[cfg(not(feature = "daachorse-index"))]
+        {
+            0
+        }
+    }
+
+    /// Total events evaluated without their schema's implied logsource
+    /// because the classification tied between schemas implying different
+    /// logsources (fail-open). Non-zero only for routed variants with an
+    /// extractor configured.
+    pub fn logsource_ambiguous_total(&self) -> u64 {
+        match &self.engine {
+            EngineVariant::Routed(router) => router.logsource_ambiguous_total(),
+            EngineVariant::Rulesets(engines) => engines.logsource_ambiguous_total(),
+            EngineVariant::DetectionOnly(_) | EngineVariant::WithCorrelations(_) => 0,
+        }
+    }
+
     /// Static per-schema logsource pruning summary. Non-empty only for the
     /// routed variant with logsource routing enabled.
     pub fn schema_pruning_summary(&self) -> Vec<SchemaPruning> {
@@ -267,6 +368,13 @@ impl RuntimeEngine {
     /// engine lock.
     pub fn rule_field_set(&self) -> Arc<RuleFieldSet> {
         self.rule_field_set.load_full()
+    }
+
+    /// The identity each loaded detection and correlation rule carries on its
+    /// results (its id, or its title when it has none), with the tenants it
+    /// evaluates.
+    pub fn rule_identities(&self) -> Arc<RuleIdentities> {
+        self.rule_identities.clone()
     }
 
     /// Enable or disable bloom-filter pre-filtering on the inner detection
@@ -332,6 +440,28 @@ impl RuntimeEngine {
         }
     }
 
+    /// Correlation entries evicted because a store hit `max_state_entries`
+    /// since the previous call, summed across engine variants.
+    pub fn take_correlation_cap_evictions(&mut self) -> u64 {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.take_cap_evictions(),
+            EngineVariant::Routed(router) => router.take_cap_evictions(),
+            EngineVariant::Rulesets(engines) => engines.take_cap_evictions(),
+        }
+    }
+
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, summed across engine variants.
+    pub fn take_correlation_window_truncations(&mut self) -> u64 {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.take_window_truncations(),
+            EngineVariant::Routed(router) => router.take_window_truncations(),
+            EngineVariant::Rulesets(engines) => engines.take_window_truncations(),
+        }
+    }
+
     /// Events skipped by `require_tenant` since the previous call, summed across
     /// engine variants.
     pub fn take_untenanted_skipped(&mut self) -> u64 {
@@ -340,6 +470,109 @@ impl RuntimeEngine {
             EngineVariant::WithCorrelations(engine) => engine.take_untenanted_skipped(),
             EngineVariant::Routed(router) => router.take_untenanted_skipped(),
             EngineVariant::Rulesets(engines) => engines.take_untenanted_skipped(),
+        }
+    }
+
+    /// Events skipped for correlation because their timestamp was too far
+    /// ahead of the wall clock since the previous call, summed across engine
+    /// variants.
+    pub fn take_future_skipped(&mut self) -> u64 {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.take_future_skipped(),
+            EngineVariant::Routed(router) => router.take_future_skipped(),
+            EngineVariant::Rulesets(engines) => engines.take_future_skipped(),
+        }
+    }
+
+    /// Whether any loaded correlation uses deferred absence semantics.
+    pub fn has_absence_correlations(&self) -> bool {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => false,
+            EngineVariant::WithCorrelations(engine) => engine.has_absence_correlations(),
+            EngineVariant::Routed(router) => router.has_absence_correlations(),
+            EngineVariant::Rulesets(engines) => engines.has_absence_correlations(),
+        }
+    }
+
+    /// The tenant's event-time clock, or `None` when it has not advanced.
+    pub fn clock(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => None,
+            EngineVariant::WithCorrelations(engine) => engine.clock(tenant),
+            EngineVariant::Routed(router) => router.clock(tenant),
+            EngineVariant::Rulesets(engines) => engines.clock(tenant),
+        }
+    }
+
+    /// Whether the tenant's latest event took the wall-clock timestamp
+    /// fallback, so only real time moves its absence deadlines forward.
+    pub fn follows_wall_clock(&self, tenant: Option<&TenantId>) -> bool {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => false,
+            EngineVariant::WithCorrelations(engine) => engine.follows_wall_clock(tenant),
+            EngineVariant::Routed(router) => router.follows_wall_clock(tenant),
+            EngineVariant::Rulesets(engines) => engines.follows_wall_clock(tenant),
+        }
+    }
+
+    /// Every tenant event-time clock.
+    pub fn clocks(&self) -> Vec<(Option<TenantId>, i64)> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.clocks(),
+            EngineVariant::Routed(router) => router.clocks(),
+            EngineVariant::Rulesets(engines) => engines.clocks(),
+        }
+    }
+
+    /// Tenants with a non-empty absence deadline index.
+    pub fn absence_tenants(&self) -> Vec<Option<TenantId>> {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.absence_tenants(),
+            EngineVariant::Routed(router) => router.absence_tenants(),
+            EngineVariant::Rulesets(engines) => engines.absence_tenants(),
+        }
+    }
+
+    /// Advance a tenant's event-time clock and fire every deadline that passes.
+    pub fn advance_clock(&mut self, tenant: Option<&TenantId>, to_secs: i64) -> ProcessResult {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.advance_clock(tenant, to_secs),
+            EngineVariant::Routed(router) => router.advance_clock(tenant, to_secs),
+            EngineVariant::Rulesets(engines) => engines.advance_clock(tenant, to_secs),
+        }
+    }
+
+    /// Fire every pending absence obligation for every tenant.
+    pub fn finalize(&mut self) -> ProcessResult {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => Vec::new(),
+            EngineVariant::WithCorrelations(engine) => engine.finalize(),
+            EngineVariant::Routed(router) => router.finalize(),
+            EngineVariant::Rulesets(engines) => engines.finalize(),
+        }
+    }
+
+    /// Number of absence groups with a pending deadline.
+    pub fn absence_pending(&self) -> usize {
+        match &self.engine {
+            EngineVariant::DetectionOnly(_) => 0,
+            EngineVariant::WithCorrelations(engine) => engine.absence_pending(),
+            EngineVariant::Routed(router) => router.absence_pending(),
+            EngineVariant::Rulesets(engines) => engines.absence_pending(),
+        }
+    }
+
+    /// Drain the absence outcome counters.
+    pub fn take_absence_counters(&mut self) -> AbsenceCounters {
+        match &mut self.engine {
+            EngineVariant::DetectionOnly(_) => AbsenceCounters::default(),
+            EngineVariant::WithCorrelations(engine) => engine.take_absence_counters(),
+            EngineVariant::Routed(router) => router.take_absence_counters(),
+            EngineVariant::Rulesets(engines) => engines.take_absence_counters(),
         }
     }
 
@@ -389,6 +622,22 @@ impl RuntimeEngine {
         self.source_fetch
     }
 
+    /// The source values the loaded pipelines were expanded with, by source id.
+    pub fn resolved_sources(&self) -> Arc<std::collections::HashMap<String, serde_json::Value>> {
+        self.resolved_sources.clone()
+    }
+
+    /// Set the source values the running rules were built from. A
+    /// [`SourceFetch::CacheFirst`] load keeps these for optional sources that
+    /// have no cached value, so clearing a source's cache does not empty the
+    /// rules that use it. Hot-reload carries them across the engine swap.
+    pub fn set_resolved_sources(
+        &mut self,
+        values: Arc<std::collections::HashMap<String, serde_json::Value>>,
+    ) {
+        self.resolved_sources = values;
+    }
+
     /// Set the external dynamic source declarations (loaded via `--source`).
     /// The next `load_rules()` resolves them and expands `${source.*}`
     /// references in the pipelines; hot-reload carries them forward.
@@ -424,6 +673,70 @@ impl RuntimeEngine {
         self.strict_rules
     }
 
+    /// Set what `load_rules()` does with rules that fill `expand`
+    /// placeholders from event fields at match time: load them silently,
+    /// load them with one warning per rule, or refuse the load. `Warn` by
+    /// default. Applies on the next `load_rules()`; hot-reload carries it
+    /// forward.
+    pub fn set_runtime_placeholder_policy(&mut self, policy: RuntimePlaceholderPolicy) {
+        self.runtime_placeholders = policy;
+    }
+
+    /// The runtime placeholder policy.
+    pub fn runtime_placeholder_policy(&self) -> RuntimePlaceholderPolicy {
+        self.runtime_placeholders
+    }
+
+    /// Set the steps one rule evaluation may spend on runtime placeholder
+    /// and `fieldref` comparisons (see
+    /// `rsigma_eval::Engine::set_runtime_placeholder_budget`). Applies to the
+    /// loaded engine at once and to every later load.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.runtime_placeholder_budget = steps;
+        set_variant_runtime_placeholder_budget(&mut self.engine, steps);
+    }
+
+    /// The steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.runtime_placeholder_budget
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the loaded
+    /// engine. A reload starts a new engine, and with it a new count.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        match &self.engine {
+            EngineVariant::DetectionOnly(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::WithCorrelations(engine) => {
+                engine.runtime_placeholder_budget_exceeded_total()
+            }
+            EngineVariant::Routed(router) => router.runtime_placeholder_budget_exceeded_total(),
+            EngineVariant::Rulesets(engines) => engines.runtime_placeholder_budget_exceeded_total(),
+        }
+    }
+
+    /// The loaded rules that fill `expand` placeholders from event fields at
+    /// match time.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<rsigma_eval::RuntimePlaceholderRule> {
+        variant_runtime_placeholder_rules(&self.engine)
+    }
+
+    /// Follow links in the rules directory (and in ruleset source and
+    /// overlay directories) that resolve outside it, instead of skipping them
+    /// with a warning. Off by default. Cycles are still detected and each
+    /// file still loads once. Applies on the next `load_rules()`; hot-reload
+    /// carries it forward.
+    pub fn set_follow_external_links(&mut self, follow: bool) {
+        self.follow_external_links = follow;
+    }
+
+    /// Whether links outside the rules directory are followed.
+    pub fn follow_external_links(&self) -> bool {
+        self.follow_external_links
+    }
+
     /// Set the pipeline file paths used for hot-reload.
     ///
     /// When paths are set, `load_rules()` re-reads pipeline YAML from disk
@@ -450,27 +763,22 @@ impl RuntimeEngine {
             return Ok(());
         };
 
-        let pipelines = std::mem::take(&mut self.pipelines);
         let external = self.external_sources.clone();
         let fetch = self.source_fetch;
-        let resolved = resolve_pipelines_async(
+        let mut used = SourceValues::new();
+        let pipelines = resolve_pipelines_async(
             resolver,
-            &pipelines,
+            &self.configured_pipelines,
             &external,
             self.allow_remote_include,
             fetch,
+            &self.resolved_sources,
+            &mut used,
         )
-        .await;
-        match resolved {
-            Ok(p) => {
-                self.pipelines = p;
-                Ok(())
-            }
-            Err(e) => {
-                self.pipelines = pipelines;
-                Err(e)
-            }
-        }
+        .await?;
+        self.pipelines = pipelines;
+        self.resolved_sources = Arc::new(used);
+        Ok(())
     }
 
     /// Load (or reload) rules from the configured path.
@@ -499,15 +807,18 @@ impl RuntimeEngine {
         }
 
         if !self.pipeline_paths.is_empty() {
-            self.pipelines = reload_pipelines(&self.pipeline_paths)?;
+            self.configured_pipelines = reload_pipelines(&self.pipeline_paths)?;
         }
 
-        if let Some(resolved) = self.resolve_pipeline_sources(&self.pipelines)? {
-            self.pipelines = resolved;
-        }
+        let mut used = SourceValues::new();
+        self.pipelines =
+            match self.resolve_pipeline_sources(&self.configured_pipelines, &mut used)? {
+                Some(resolved) => resolved,
+                None => self.configured_pipelines.clone(),
+            };
 
         let previous_state = self.export_state();
-        let collection = load_collection(&self.rules_path)?;
+        let collection = load_collection(&self.rules_path, self.follow_external_links)?;
         check_parse_errors(&collection, self.strict_rules)?;
         let parse_errors = collection.error_count();
 
@@ -516,11 +827,21 @@ impl RuntimeEngine {
             &self.pipelines,
             self.routing.clone(),
             previous_state.as_ref(),
+            &mut used,
         )?;
-        let stats = variant_stats(&variant, parse_errors);
+        let placeholder_rules = self.check_runtime_placeholders(&variant, None)?;
+        let mut stats = variant_stats(&variant, parse_errors);
+        stats.runtime_placeholder_rules = placeholder_rules;
+        let mut variant = variant;
+        set_variant_runtime_placeholder_budget(&mut variant, self.runtime_placeholder_budget);
         self.engine = variant;
         self.parse_errors = parse_errors;
+        self.runtime_placeholder_rules = placeholder_rules;
         self.refresh_rule_field_set(&collection);
+        let mut identities = RuleIdentities::default();
+        identities.add(&collection, &[]);
+        self.rule_identities = Arc::new(identities);
+        self.resolved_sources = Arc::new(used);
         tracing::debug!(
             detection_rules = stats.detection_rules,
             correlation_rules = stats.correlation_rules,
@@ -534,18 +855,25 @@ impl RuntimeEngine {
         let previous = self.export_state();
         let mut units = Vec::new();
         let mut parse_errors = 0usize;
+        let mut placeholder_rules = 0usize;
+        let mut identities = RuleIdentities::default();
+        let mut used = SourceValues::new();
 
         for binding in bindings {
-            let resolved =
-                resolve_ruleset(&binding.name, &binding.spec, &ResolveOptions::default())
-                    .map_err(|error| format!("ruleset '{}': {error}", binding.name))?;
+            let options = ResolveOptions {
+                follow_external_links: self.follow_external_links,
+                ..ResolveOptions::default()
+            };
+            let resolved = resolve_ruleset(&binding.name, &binding.spec, &options)
+                .map_err(|error| format!("ruleset '{}': {error}", binding.name))?;
             let collection = resolved.collection;
             check_parse_errors(&collection, self.strict_rules)
                 .map_err(|error| format!("ruleset '{}': {error}", binding.name))?;
             parse_errors += collection.error_count();
+            identities.add(&collection, &binding.tenants);
             let mut pipelines = load_ruleset_pipelines(binding)?;
             if let Some(resolved) = self
-                .resolve_pipeline_sources(&pipelines)
+                .resolve_pipeline_sources(&pipelines, &mut used)
                 .map_err(|error| format!("ruleset '{}': {error}", binding.name))?
             {
                 pipelines = resolved;
@@ -558,7 +886,9 @@ impl RuntimeEngine {
             } else {
                 None
             };
-            let variant = self.build_variant(&collection, &pipelines, routing, previous_state)?;
+            let variant =
+                self.build_variant(&collection, &pipelines, routing, previous_state, &mut used)?;
+            placeholder_rules += self.check_runtime_placeholders(&variant, Some(&binding.name))?;
             let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
             units.push(RulesetUnit {
                 name: Arc::from(binding.name.as_str()),
@@ -569,7 +899,7 @@ impl RuntimeEngine {
             });
         }
 
-        let engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
+        let mut engines = RulesetEngines::new(units, self.ruleset_classifier.clone())
             .map_err(|error| error.to_string())?;
         let field_set = engines.rule_field_set();
         let stats = EngineStats {
@@ -577,11 +907,53 @@ impl RuntimeEngine {
             correlation_rules: engines.correlation_rule_count(),
             state_entries: engines.state_entries(),
             parse_errors,
+            runtime_placeholder_rules: placeholder_rules,
         };
         self.rule_field_set.store(Arc::new(field_set));
+        self.rule_identities = Arc::new(identities);
+        self.resolved_sources = Arc::new(used);
+        engines.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
         self.engine = EngineVariant::Rulesets(Box::new(engines));
         self.parse_errors = parse_errors;
+        self.runtime_placeholder_rules = placeholder_rules;
         Ok(stats)
+    }
+
+    /// Apply the runtime placeholder policy to a freshly built engine and
+    /// return how many of its rules have runtime placeholders.
+    ///
+    /// Detection and correlation engines already refuse such rules while
+    /// compiling under `Reject`; this also covers a schema router.
+    fn check_runtime_placeholders(
+        &self,
+        variant: &EngineVariant,
+        ruleset: Option<&str>,
+    ) -> Result<usize, String> {
+        let rules = variant_runtime_placeholder_rules(variant);
+        match self.runtime_placeholders {
+            RuntimePlaceholderPolicy::Allow => {}
+            RuntimePlaceholderPolicy::Warn => {
+                for rule in &rules {
+                    tracing::warn!(
+                        rule_id = rule.id.as_deref().unwrap_or(""),
+                        rule_title = %rule.title,
+                        ruleset = ruleset.unwrap_or(""),
+                        placeholders = %rsigma_eval::error::format_placeholders(&rule.placeholders),
+                        "Rule fills placeholders from event fields at match time; an event without those fields does not match the item",
+                    );
+                }
+            }
+            RuntimePlaceholderPolicy::Reject => {
+                if let Some(rule) = rules.first() {
+                    let error = format!("Error compiling rules: {}", rule.to_error());
+                    return Err(match ruleset {
+                        Some(name) => format!("ruleset '{name}': {error}"),
+                        None => error,
+                    });
+                }
+            }
+        }
+        Ok(rules.len())
     }
 
     /// Resolve dynamic `${source.*}` sources in `pipelines`.
@@ -593,6 +965,7 @@ impl RuntimeEngine {
     fn resolve_pipeline_sources(
         &self,
         pipelines: &[Pipeline],
+        used: &mut SourceValues,
     ) -> Result<Option<Vec<Pipeline>>, String> {
         let Some(resolver) = self.source_resolver.clone() else {
             return Ok(None);
@@ -608,8 +981,18 @@ impl RuntimeEngine {
         let allow_remote = self.allow_remote_include;
         let external = self.external_sources.clone();
         let fetch = self.source_fetch;
+        let previous = &self.resolved_sources;
         let resolved = block_on_from_sync(&handle, async {
-            resolve_pipelines_async(&resolver, pipelines, &external, allow_remote, fetch).await
+            resolve_pipelines_async(
+                &resolver,
+                pipelines,
+                &external,
+                allow_remote,
+                fetch,
+                previous,
+                used,
+            )
+            .await
         })?;
         resolved
             .map(Some)
@@ -624,6 +1007,7 @@ impl RuntimeEngine {
         pipelines: &[Pipeline],
         routing: Option<RoutingSpec>,
         previous_state: Option<&CorrelationSnapshot>,
+        used: &mut SourceValues,
     ) -> Result<EngineVariant, String> {
         if let Some(mut spec) = routing {
             // Resolve dynamic `${source.*}` sources in the routed pipeline-sets,
@@ -642,11 +1026,20 @@ impl RuntimeEngine {
                     let allow_remote = self.allow_remote_include;
                     let external = self.external_sources.clone();
                     let fetch = self.source_fetch;
+                    let previous = &self.resolved_sources;
                     let mut resolved_sets = Vec::with_capacity(spec.pipeline_sets.len());
                     for set in spec.pipeline_sets {
                         let resolved = block_on_from_sync(&handle, async {
-                            resolve_pipelines_async(&resolver, &set, &external, allow_remote, fetch)
-                                .await
+                            resolve_pipelines_async(
+                                &resolver,
+                                &set,
+                                &external,
+                                allow_remote,
+                                fetch,
+                                previous,
+                                &mut *used,
+                            )
+                            .await
                         })?;
                         match resolved {
                             Ok(p) => resolved_sets.push(p),
@@ -674,6 +1067,12 @@ impl RuntimeEngine {
                 partition_rules,
             )
             .map_err(|e| format!("Error building schema router: {e}"))?;
+            if let Some(budget) = self.bloom_max_bytes {
+                router.set_bloom_max_bytes(budget);
+            }
+            router.set_bloom_prefilter(self.bloom_prefilter);
+            #[cfg(feature = "daachorse-index")]
+            router.set_cross_rule_ac(self.cross_rule_ac);
 
             if let Some(snapshot) = previous_state {
                 router.import_state(snapshot.clone());
@@ -692,6 +1091,9 @@ impl RuntimeEngine {
             #[cfg(feature = "daachorse-index")]
             engine.set_cross_rule_ac(self.cross_rule_ac);
             engine.set_logsource_extractor(self.logsource_extractor.clone());
+            engine.set_reject_runtime_placeholders(
+                self.runtime_placeholders == RuntimePlaceholderPolicy::Reject,
+            );
             for p in pipelines {
                 engine.add_pipeline(p.clone());
             }
@@ -715,6 +1117,9 @@ impl RuntimeEngine {
         #[cfg(feature = "daachorse-index")]
         engine.set_cross_rule_ac(self.cross_rule_ac);
         engine.set_logsource_extractor(self.logsource_extractor.clone());
+        engine.set_reject_runtime_placeholders(
+            self.runtime_placeholders == RuntimePlaceholderPolicy::Reject,
+        );
         for p in pipelines {
             engine.add_pipeline(p.clone());
         }
@@ -803,24 +1208,28 @@ impl RuntimeEngine {
                 correlation_rules: 0,
                 state_entries: 0,
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::WithCorrelations(engine) => EngineStats {
                 detection_rules: engine.detection_rule_count(),
                 correlation_rules: engine.correlation_rule_count(),
                 state_entries: engine.state_count(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::Routed(router) => EngineStats {
                 detection_rules: router.detection_rule_count(),
                 correlation_rules: router.correlation_rule_count(),
                 state_entries: router.state_count(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
             EngineVariant::Rulesets(engines) => EngineStats {
                 detection_rules: engines.detection_rule_count(),
                 correlation_rules: engines.correlation_rule_count(),
                 state_entries: engines.state_entries(),
                 parse_errors: self.parse_errors,
+                runtime_placeholder_rules: self.runtime_placeholder_rules,
             },
         }
     }
@@ -839,14 +1248,36 @@ impl RuntimeEngine {
         }
     }
 
+    /// Like [`rule_metadata`](Self::rule_metadata), resolving only against the
+    /// rulesets that evaluate events of `tenant`. Without rulesets there are no
+    /// tenant bindings, so this is the same as `rule_metadata`.
+    pub fn rule_metadata_for_tenant(
+        &self,
+        key: &str,
+        tenant: Option<&rsigma_eval::TenantId>,
+    ) -> RuleMetadataLookup {
+        match &self.engine {
+            EngineVariant::Rulesets(engines) => engines.rule_metadata_for_tenant(key, tenant),
+            _ => self.rule_metadata(key),
+        }
+    }
+
     /// Return the path from which rules are loaded.
     pub fn rules_path(&self) -> &Path {
         &self.rules_path
     }
 
-    /// Return the configured processing pipelines.
+    /// Return the processing pipelines the loaded rules were built with, with
+    /// their `${source.*}` references expanded.
     pub fn pipelines(&self) -> &[Pipeline] {
         &self.pipelines
+    }
+
+    /// Return the processing pipelines as configured, with their
+    /// `${source.*}` references. Hot-reload builds the replacement engine
+    /// from these, so a rebuild expands them with the current source values.
+    pub fn configured_pipelines(&self) -> &[Pipeline] {
+        &self.configured_pipelines
     }
 
     /// Return the correlation configuration.
@@ -966,6 +1397,15 @@ fn into_unit(variant: EngineVariant) -> UnitEngine {
     }
 }
 
+fn set_variant_runtime_placeholder_budget(variant: &mut EngineVariant, steps: u64) {
+    match variant {
+        EngineVariant::DetectionOnly(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::WithCorrelations(engine) => engine.set_runtime_placeholder_budget(steps),
+        EngineVariant::Routed(router) => router.set_runtime_placeholder_budget(steps),
+        EngineVariant::Rulesets(engines) => engines.set_runtime_placeholder_budget(steps),
+    }
+}
+
 fn variant_stats(variant: &EngineVariant, parse_errors: usize) -> EngineStats {
     match variant {
         EngineVariant::DetectionOnly(engine) => EngineStats {
@@ -973,31 +1413,53 @@ fn variant_stats(variant: &EngineVariant, parse_errors: usize) -> EngineStats {
             correlation_rules: 0,
             state_entries: 0,
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::WithCorrelations(engine) => EngineStats {
             detection_rules: engine.detection_rule_count(),
             correlation_rules: engine.correlation_rule_count(),
             state_entries: engine.state_count(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::Routed(router) => EngineStats {
             detection_rules: router.detection_rule_count(),
             correlation_rules: router.correlation_rule_count(),
             state_entries: router.state_count(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
         EngineVariant::Rulesets(engines) => EngineStats {
             detection_rules: engines.detection_rule_count(),
             correlation_rules: engines.correlation_rule_count(),
             state_entries: engines.state_entries(),
             parse_errors,
+            runtime_placeholder_rules: 0,
         },
     }
 }
 
-fn load_collection(path: &Path) -> Result<SigmaCollection, String> {
+fn variant_runtime_placeholder_rules(
+    variant: &EngineVariant,
+) -> Vec<rsigma_eval::RuntimePlaceholderRule> {
+    match variant {
+        EngineVariant::DetectionOnly(engine) => engine.rules_with_runtime_placeholders(),
+        EngineVariant::WithCorrelations(engine) => engine.rules_with_runtime_placeholders(),
+        EngineVariant::Routed(router) => router.rules_with_runtime_placeholders(),
+        EngineVariant::Rulesets(engines) => rsigma_eval::RuntimePlaceholderRule::merge(
+            engines
+                .units()
+                .iter()
+                .map(|unit| unit.engine.rules_with_runtime_placeholders()),
+        ),
+    }
+}
+
+fn load_collection(path: &Path, follow_external_links: bool) -> Result<SigmaCollection, String> {
     let collection = if path.is_dir() {
-        rsigma_parser::parse_sigma_directory(path)
+        let options =
+            rsigma_parser::walk::WalkOptions::new().follow_external_links(follow_external_links);
+        rsigma_parser::parse_sigma_directory_with(path, &options)
             .map_err(|e| format!("Error loading rules from {}: {e}", path.display()))?
     } else {
         rsigma_parser::parse_sigma_file(path)
@@ -1048,6 +1510,66 @@ fn check_parse_errors(collection: &SigmaCollection, strict: bool) -> Result<(), 
     Ok(())
 }
 
+/// The loaded rules, by the identity each carries on its results (its id,
+/// or its title when it has none), with the tenants whose events each one
+/// evaluates.
+#[derive(Debug, Clone, Default)]
+pub struct RuleIdentities {
+    rules: std::collections::HashMap<String, RuleTenants>,
+}
+
+/// The tenants a rule evaluates: every tenant when any ruleset holding it is
+/// unbound, otherwise the union of its rulesets' `tenants`.
+#[derive(Debug, Clone)]
+enum RuleTenants {
+    Every,
+    Only(std::collections::HashSet<TenantId>),
+}
+
+impl RuleIdentities {
+    /// Add every rule in `collection`, evaluated for `tenants` (empty means
+    /// every tenant).
+    fn add(&mut self, collection: &SigmaCollection, tenants: &[TenantId]) {
+        let ids = collection
+            .rules
+            .iter()
+            .map(|rule| rule.id.as_ref().unwrap_or(&rule.title))
+            .chain(
+                collection
+                    .correlations
+                    .iter()
+                    .map(|rule| rule.id.as_ref().unwrap_or(&rule.title)),
+            );
+        for id in ids {
+            let entry = self.rules.entry(id.clone());
+            if tenants.is_empty() {
+                *entry.or_insert(RuleTenants::Every) = RuleTenants::Every;
+                continue;
+            }
+            match entry.or_insert_with(|| RuleTenants::Only(Default::default())) {
+                RuleTenants::Every => {}
+                RuleTenants::Only(set) => set.extend(tenants.iter().cloned()),
+            }
+        }
+    }
+
+    /// Whether some loaded rule carries `rule_id`.
+    pub fn contains(&self, rule_id: &str) -> bool {
+        self.rules.contains_key(rule_id)
+    }
+
+    /// Whether a rule carrying `rule_id` evaluates `tenant`'s events. With
+    /// no tenant (tenancy off, or a caller that sees every tenant), any
+    /// loaded rule counts.
+    pub fn evaluates(&self, tenant: Option<&TenantId>, rule_id: &str) -> bool {
+        match (self.rules.get(rule_id), tenant) {
+            (None, _) => false,
+            (Some(_), None) | (Some(RuleTenants::Every), _) => true,
+            (Some(RuleTenants::Only(tenants)), Some(tenant)) => tenants.contains(tenant),
+        }
+    }
+}
+
 /// Re-read and parse all pipeline files from disk, sorted by priority.
 ///
 /// Pipeline files that still declare an inline `sources:` block are rejected
@@ -1071,12 +1593,18 @@ fn reload_pipelines(paths: &[PathBuf]) -> Result<Vec<Pipeline>, String> {
 /// pipelines only carry `${source.*}` references. The external sources are
 /// resolved once into a shared data map, then every dynamic pipeline has its
 /// references and `include` directives expanded against it.
+///
+/// A cache-first fetch keeps `previous[id]` for an optional source with no
+/// cached value. The values used are added to `used`.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_pipelines_async(
     resolver: &Arc<dyn SourceResolver>,
     pipelines: &[Pipeline],
     external: &[DynamicSource],
     allow_remote_include: bool,
     fetch: SourceFetch,
+    previous: &SourceValues,
+    used: &mut SourceValues,
 ) -> Result<Vec<Pipeline>, String> {
     if !pipelines.iter().any(|p| p.is_dynamic()) {
         return Ok(pipelines.to_vec());
@@ -1085,7 +1613,8 @@ async fn resolve_pipelines_async(
     let resolved = match fetch {
         SourceFetch::Fresh => sources::resolve_all(resolver.as_ref(), external).await,
         SourceFetch::CacheFirst => {
-            sources::resolve_all_cache_first(resolver.as_ref(), external).await
+            sources::resolve_all_cache_first_with_previous(resolver.as_ref(), external, previous)
+                .await
         }
     };
     let resolved_data = resolved.map_err(|e| format!("Failed to resolve dynamic sources: {e}"))?;
@@ -1093,7 +1622,8 @@ async fn resolve_pipelines_async(
     let mut resolved_pipelines = Vec::with_capacity(pipelines.len());
     for pipeline in pipelines {
         if pipeline.is_dynamic() {
-            let mut expanded = TemplateExpander::expand(pipeline, &resolved_data);
+            let mut expanded =
+                TemplateExpander::expand_with_sources(pipeline, &resolved_data, external);
             sources::include::expand_includes(
                 &mut expanded,
                 &resolved_data,
@@ -1105,8 +1635,12 @@ async fn resolve_pipelines_async(
             resolved_pipelines.push(pipeline.clone());
         }
     }
+    used.extend(resolved_data);
     Ok(resolved_pipelines)
 }
+
+/// Resolved source values by source id.
+type SourceValues = std::collections::HashMap<String, serde_json::Value>;
 
 /// Wait for `fut` from synchronous code running inside a Tokio runtime.
 ///
@@ -1231,6 +1765,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }];
 
         let mut engine = RuntimeEngine::new(
@@ -1282,6 +1817,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]);
 
         let err = engine
@@ -1340,6 +1876,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }
     }
 
@@ -1381,6 +1918,73 @@ transformations:
         assert_eq!(results[0].len(), 2);
         assert_eq!(results[0][0].header.ruleset.as_deref(), Some("a"));
         assert_eq!(results[0][1].header.ruleset.as_deref(), Some("b"));
+    }
+
+    const PLACEHOLDER_RULE: &str = "title: Known Hosts\nid: 9d4c1c2e-0000-4000-8000-000000000001\nlogsource:\n  product: test\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known_hosts%'\n  condition: selection and not filter\n";
+
+    #[test]
+    fn runtime_placeholder_policy_parses_and_defaults_to_warn() {
+        assert_eq!(
+            RuntimePlaceholderPolicy::default(),
+            RuntimePlaceholderPolicy::Warn
+        );
+        for policy in [
+            RuntimePlaceholderPolicy::Allow,
+            RuntimePlaceholderPolicy::Warn,
+            RuntimePlaceholderPolicy::Reject,
+        ] {
+            assert_eq!(policy.to_string().parse(), Ok(policy));
+        }
+        assert!("strict".parse::<RuntimePlaceholderPolicy>().is_err());
+    }
+
+    #[test]
+    fn runtime_placeholder_rules_are_counted_and_reject_refuses_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("rule.yml"), RULE_YAML).unwrap();
+        let mut engine = RuntimeEngine::new(
+            rules.clone(),
+            Vec::new(),
+            CorrelationConfig::default(),
+            false,
+        );
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Reject);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 0);
+
+        std::fs::write(rules.join("placeholder.yml"), PLACEHOLDER_RULE).unwrap();
+        let err = engine.load_rules().unwrap_err();
+        assert!(
+            err.contains("rule 'Known Hosts' fills %known_hosts%"),
+            "got: {err}"
+        );
+        // The refused reload keeps the old rules.
+        assert_eq!(engine.stats().detection_rules, 1);
+
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Warn);
+        let stats = engine.load_rules().unwrap();
+        assert_eq!(stats.detection_rules, 2);
+        assert_eq!(stats.runtime_placeholder_rules, 1);
+        assert_eq!(engine.stats().runtime_placeholder_rules, 1);
+        let listed = engine.rules_with_runtime_placeholders();
+        assert_eq!(listed[0].placeholders, ["known_hosts"]);
+
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Allow);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 1);
+    }
+
+    #[test]
+    fn rulesets_apply_the_runtime_placeholder_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("a");
+        std::fs::create_dir_all(root.join("rules")).unwrap();
+        std::fs::write(root.join("rules/rule.yml"), PLACEHOLDER_RULE).unwrap();
+        let mut engine = single_ruleset_engine(&root);
+        assert_eq!(engine.load_rules().unwrap().runtime_placeholder_rules, 1);
+        engine.set_runtime_placeholder_policy(RuntimePlaceholderPolicy::Reject);
+        let err = engine.load_rules().unwrap_err();
+        assert!(err.contains("%known_hosts%"), "got: {err}");
     }
 
     #[test]
@@ -1466,6 +2070,7 @@ transformations:
             on_error: ErrorPolicy::Fail,
             required: true,
             default: None,
+            wildcards: false,
         }]
     }
 

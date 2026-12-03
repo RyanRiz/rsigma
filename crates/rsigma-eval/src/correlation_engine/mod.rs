@@ -17,27 +17,34 @@ mod introspect;
 mod tests;
 mod types;
 
-pub use introspect::{CorrelationInfo, CorrelationStateSnapshot, GroupKeyPart, GroupStateInfo};
+pub use introspect::{
+    AbsenceGroupInfo, CorrelationInfo, CorrelationStateSnapshot, GroupKeyPart, GroupStateInfo,
+};
 pub use types::*;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
 
-use rsigma_parser::{CorrelationRule, CorrelationType, SigmaCollection, SigmaRule, WindowMode};
+use rsigma_parser::{
+    AbsenceKind, CorrelationRule, CorrelationType, SigmaCollection, SigmaRule, WindowMode,
+};
 
 use crate::correlation::{
-    CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, GroupKey, RefEntry, Retained,
-    WindowDecision, WindowState, apply_window_open, compile_correlation,
+    CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, GroupKey, Obligation, RefEntry,
+    Retained, WindowDecision, WindowState, apply_window_open, bucket_start, compile_correlation,
+    obligation_for, satisfying_set_ordered, satisfying_set_unordered, sliding_cutoff,
 };
 use crate::engine::{Engine, IdentifiedEvaluation};
 use crate::error::{EvalError, Result};
 use crate::event::{Event, EventValue};
 use crate::logsource::{ExtractLogSource, LogSourceExtractor};
 use crate::pipeline::{Pipeline, apply_pipelines, apply_pipelines_to_correlation};
-use crate::result::{CorrelationBody, EvaluationResult, EventSource, ResultBody, RuleHeader};
+use crate::result::{
+    AbsenceDetail, CorrelationBody, EvaluationResult, EventSource, ResultBody, RuleHeader,
+};
 use crate::rule_metadata::{RuleBundleMetadata, RuleMetadataLookup};
 use crate::tenant::TenantId;
 use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
@@ -49,7 +56,7 @@ type RuleIdentity = (Option<String>, Option<String>);
 // =============================================================================
 
 /// Current snapshot schema version. Bump when the serialized format changes.
-pub(crate) const SNAPSHOT_VERSION: u32 = 2;
+pub(crate) const SNAPSHOT_VERSION: u32 = 3;
 
 /// Parent hops evaluated after a first-level correlation fire in one event.
 /// The first-level result is produced by `feed_detections`; each loop
@@ -58,10 +65,52 @@ pub(crate) const SNAPSHOT_VERSION: u32 = 2;
 /// with a `WARN`.
 const MAX_CHAIN_DEPTH: usize = 10;
 
-/// Timespan above which a correlation without a per-group entry cap is
-/// warned about at load: a busy group's window retains `timespan` x event
-/// rate entries, which `max_state_entries` does not see.
-const LONG_WINDOW_WARN_SECS: u64 = 3600;
+/// Pending obligations one absence group may hold when neither the
+/// correlation nor [`CorrelationConfig::max_group_entries`] sets a cap.
+const DEFAULT_ABSENCE_GROUP_ENTRIES: usize = 1_000;
+
+/// Event-time seconds between two warnings about absence cap refusals and
+/// evictions.
+const ABSENCE_CAP_WARN_SECS: i64 = 60;
+
+/// Window entries dropped by the per-group entry cap, counted for metrics
+/// and logged at most once per [`ABSENCE_CAP_WARN_SECS`] of event time.
+#[derive(Debug, Default)]
+struct WindowTruncations {
+    /// Dropped since the last `take_window_truncations`.
+    total: u64,
+    /// Dropped since the last warning.
+    pending: u64,
+    warned_at: Option<i64>,
+}
+
+impl WindowTruncations {
+    /// Count `dropped` in-window entries of `corr` and warn when due.
+    fn record(&mut self, corr: &CompiledCorrelation, cap: usize, dropped: usize, now: i64) {
+        if dropped == 0 {
+            return;
+        }
+        self.total += dropped as u64;
+        self.pending += dropped as u64;
+        if self
+            .warned_at
+            .is_some_and(|last| (last..last.saturating_add(ABSENCE_CAP_WARN_SECS)).contains(&now))
+        {
+            return;
+        }
+        self.warned_at = Some(now);
+        log::warn!(
+            "Correlation '{}' reached its per-group entry cap of {cap}: {} in-window \
+             entr(ies) dropped since the last warning, so its aggregate may be short; \
+             raise rsigma.max_group_entries or max_group_entries",
+            corr.id
+                .as_deref()
+                .or(corr.name.as_deref())
+                .unwrap_or(&corr.title),
+            std::mem::take(&mut self.pending),
+        );
+    }
+}
 
 /// Event retention a correlation needs for itself and for the chain above it.
 #[derive(Debug, Clone, Default)]
@@ -87,6 +136,30 @@ struct ReportedEvents {
     events: Option<Vec<serde_json::Value>>,
     event_refs: Option<Vec<EventRef>>,
     event_sources: Option<Vec<EventSource>>,
+}
+
+/// The retained-entry range a firing correlation reports.
+#[derive(Debug, Clone, Copy)]
+enum ReportRange {
+    /// The group's whole window, as the event and chain paths report.
+    Window,
+    /// Only entries whose timestamps fall in `[lo, hi]`.
+    Between(i64, i64),
+}
+
+/// What one correlation emission reports, independent of how it fired.
+struct Emission {
+    agg_value: f64,
+    alert_ts: i64,
+    report: ReportRange,
+    absence: Option<AbsenceDetail>,
+}
+
+/// A result built by [`CorrelationEngine::emit_fired`].
+struct Fired {
+    result: EvaluationResult,
+    corr_idx: usize,
+    retained: Option<Retained>,
 }
 
 /// Stateful correlation engine.
@@ -128,12 +201,28 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     pipelines: Vec<Pipeline>,
     /// Events skipped by `require_tenant` because they carried no tenant.
     untenanted_skipped: u64,
+    /// Events skipped because their timestamp was too far in the future.
+    future_skipped: u64,
+    /// Whether the first future-timestamp skip has been logged.
+    future_skip_logged: bool,
+    /// Latest wall-clock reading in epoch seconds. Read again only when an
+    /// event timestamp passes it, so in-order streams and replays of past
+    /// data rarely touch the clock.
+    wall_clock: i64,
+    /// Newest event timestamp correlation has accepted. Expiry uses it as a
+    /// floor for "now", so a late event cannot make other groups' state look
+    /// newer than it is.
+    high_water: i64,
     /// Live state keys per tenant, kept in step with `state` while a
     /// per-tenant cap is set, so quota checks and eviction touch only that
     /// tenant's entries. Empty when there is no per-tenant cap.
     tenant_keys: HashMap<Option<TenantId>, HashSet<StateKey>>,
     /// Entries evicted because a tenant hit its quota.
     tenant_quota_evictions: u64,
+    /// Entries evicted because the store hit `max_state_entries`.
+    cap_evictions: u64,
+    /// In-window entries dropped by the per-group entry cap.
+    window_truncations: WindowTruncations,
     /// Sequence number the next processed event gets. Retained buffer entries
     /// carry it so a parent correlation can skip an event it already merged.
     next_event_seq: u64,
@@ -142,6 +231,31 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
     retention: Vec<Retention>,
     /// Whether `retention` needs recomputing before the next event.
     retention_dirty: bool,
+    /// Absence outcome counters, drained by `take_absence_counters`.
+    absence_counters: AbsenceCounters,
+    /// Event time of the last absence cap warning, and the refusals and
+    /// evictions since then.
+    absence_cap_warned_at: Option<i64>,
+    absence_cap_warn_pending: u64,
+    /// Whether at least one loaded correlation uses deferred absence semantics.
+    absence_compiled: bool,
+    /// Per-tenant event-time clock: the maximum event time seen. Only tracked
+    /// while an absence correlation is compiled.
+    clocks: HashMap<Option<TenantId>, i64>,
+    /// Tenants whose latest event had no timestamp and took the wall-clock
+    /// fallback, which does not move the event-time clock.
+    wall_clock_tenants: std::collections::HashSet<Option<TenantId>>,
+    /// Per-tenant earliest absence deadline per group, keyed by
+    /// `(fire_at, group, correlation index)`. An entry exists exactly when its
+    /// group has a pending obligation or an armed deadman, so the number of
+    /// entries is the number of pending groups `max_absence_entries` bounds.
+    deadlines: HashMap<Option<TenantId>, BTreeSet<(i64, GroupKey, usize)>>,
+    /// Each pending group's `fire_at` in `deadlines`, so its entry is found
+    /// without a scan.
+    deadline_of: HashMap<StateKey, i64>,
+    /// Newest tenant clock at the last `last_alert` reclaim from the deadline
+    /// path, which scans every entry and so runs at most once per second.
+    last_alert_reclaimed_at: Option<i64>,
 }
 
 impl CorrelationEngine {
@@ -173,11 +287,26 @@ impl<L> CorrelationEngine<L> {
             config,
             pipelines: Vec::new(),
             untenanted_skipped: 0,
+            future_skipped: 0,
+            future_skip_logged: false,
+            wall_clock: i64::MIN,
+            high_water: i64::MIN,
             tenant_keys: HashMap::new(),
             tenant_quota_evictions: 0,
+            cap_evictions: 0,
+            window_truncations: WindowTruncations::default(),
             next_event_seq: 1,
             retention: Vec::new(),
             retention_dirty: true,
+            absence_counters: AbsenceCounters::default(),
+            absence_cap_warned_at: None,
+            absence_cap_warn_pending: 0,
+            absence_compiled: false,
+            clocks: HashMap::new(),
+            wall_clock_tenants: std::collections::HashSet::new(),
+            deadlines: HashMap::new(),
+            deadline_of: HashMap::new(),
+            last_alert_reclaimed_at: None,
         }
     }
 
@@ -200,6 +329,18 @@ impl<L> CorrelationEngine<L> {
         self.engine.set_match_detail(level);
     }
 
+    /// Forward to [`crate::Engine::set_reject_runtime_placeholders`]: refuse
+    /// detection rules and filters that fill `expand` placeholders from event
+    /// fields at match time.
+    pub fn set_reject_runtime_placeholders(&mut self, reject: bool) {
+        self.engine.set_reject_runtime_placeholders(reject);
+    }
+
+    /// Returns whether rules with runtime placeholders are refused.
+    pub fn reject_runtime_placeholders(&self) -> bool {
+        self.engine.reject_runtime_placeholders()
+    }
+
     /// Forward to [`crate::Engine::set_bloom_prefilter`] on the inner
     /// detection engine. Off by default; the optimization helps only on
     /// substring-heavy rule sets paired with mostly-non-matching events.
@@ -212,6 +353,29 @@ impl<L> CorrelationEngine<L> {
     /// `process_event` evaluates through this engine.
     pub fn set_logsource_extractor(&mut self, extractor: Option<L>) {
         self.engine.set_logsource_extractor(extractor);
+    }
+
+    /// Forward to [`crate::Engine::set_runtime_placeholder_budget`].
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        self.engine.set_runtime_placeholder_budget(steps);
+    }
+
+    /// The steps one rule evaluation may spend on runtime placeholder and
+    /// `fieldref` comparisons.
+    pub fn runtime_placeholder_budget(&self) -> u64 {
+        self.engine.runtime_placeholder_budget()
+    }
+
+    /// Runtime placeholder matches that ran out of budget on the inner
+    /// engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.engine.runtime_placeholder_budget_exceeded_total()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget on the
+    /// inner engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        self.engine.runtime_placeholder_budget_exceeded_rules()
     }
 
     /// Total rule candidates pruned by logsource on the inner engine.
@@ -236,6 +400,14 @@ impl<L> CorrelationEngine<L> {
     #[cfg(feature = "daachorse-index")]
     pub fn set_cross_rule_ac(&mut self, enabled: bool) {
         self.engine.set_cross_rule_ac(enabled);
+    }
+
+    /// Forward to [`crate::Engine::cross_rule_ac_unindexed_fields`] on the
+    /// inner detection engine. Available behind the `daachorse-index` Cargo
+    /// feature.
+    #[cfg(feature = "daachorse-index")]
+    pub fn cross_rule_ac_unindexed_fields(&self) -> usize {
+        self.engine.cross_rule_ac_unindexed_fields()
     }
 
     /// Set the global correlation event mode.
@@ -277,6 +449,7 @@ impl<L> CorrelationEngine<L> {
             ));
             // Use compile_rule + add_compiled_rule to bypass inner engine's pipelines
             let compiled = crate::compiler::compile_rule(&transformed)?;
+            self.engine.check_runtime_placeholders(&compiled)?;
             self.engine.add_compiled_rule(compiled);
         }
         Ok(())
@@ -342,15 +515,6 @@ impl<L> CorrelationEngine<L> {
         self.apply_custom_attributes(&effective.custom_attributes);
 
         let compiled = compile_correlation(effective)?;
-        if self.has_unbounded_long_window(&compiled) {
-            log::warn!(
-                "Correlation '{}' has a {}s timespan and no per-group entry cap; \
-                 a busy group retains timespan x event rate entries. \
-                 Set max_group_entries (--max-group-entries) or the rsigma.max_group_entries attribute to bound it.",
-                compiled.id.as_deref().unwrap_or(&compiled.title),
-                compiled.timespan_secs
-            );
-        }
         let idx = self.correlations.len();
 
         // Index by each referenced rule ID/name
@@ -372,19 +536,12 @@ impl<L> CorrelationEngine<L> {
             }
         }
 
+        if compiled.absence.is_some() {
+            self.absence_compiled = true;
+        }
         self.correlations.push(compiled);
         self.retention_dirty = true;
         Ok(())
-    }
-
-    /// Whether `corr` keeps a window longer than [`LONG_WINDOW_WARN_SECS`]
-    /// with no per-group entry cap from the rule or the engine config.
-    fn has_unbounded_long_window(&self, corr: &CompiledCorrelation) -> bool {
-        corr.timespan_secs > LONG_WINDOW_WARN_SECS
-            && corr
-                .max_group_entries
-                .or(self.config.max_group_entries)
-                .is_none()
     }
 
     /// Add all rules and correlations from a parsed collection.
@@ -396,38 +553,106 @@ impl<L> CorrelationEngine<L> {
     /// the whole collection. Without this batching, large rule sets
     /// (multi-thousand rules) hit an O(N²) rebuild cost on load.
     pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
+        // Filters are compiled once and shared by their rules, rewritten by
+        // the pipelines as in `Engine::add_collection`.
+        let mut filters = self.engine.filter_set(collection);
         let mut compiled_batch = Vec::with_capacity(collection.rules.len());
-        if self.pipelines.is_empty() {
-            for rule in &collection.rules {
-                self.apply_custom_attributes(&rule.custom_attributes);
-                self.rule_ids
-                    .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
-                compiled_batch.push(crate::compiler::compile_rule(rule)?);
-            }
-        } else {
-            for rule in &collection.rules {
-                let mut transformed = rule.clone();
-                apply_pipelines(&self.pipelines, &mut transformed)?;
-                self.apply_custom_attributes(&transformed.custom_attributes);
-                self.rule_ids.push((
-                    transformed.id.clone(),
-                    transformed.name.clone(),
-                    transformed.title.clone(),
-                ));
-                // Bypass the inner engine's pipelines (would double-transform)
-                compiled_batch.push(crate::compiler::compile_rule(&transformed)?);
-            }
+        for source in &collection.rules {
+            let transformed;
+            let rule = if self.pipelines.is_empty() {
+                source
+            } else {
+                let mut owned = source.clone();
+                apply_pipelines(&self.pipelines, &mut owned)?;
+                transformed = owned;
+                &transformed
+            };
+            self.apply_custom_attributes(&rule.custom_attributes);
+            self.rule_ids
+                .push((rule.id.clone(), rule.name.clone(), rule.title.clone()));
+            // Bypass the inner engine's pipelines (would double-transform)
+            let mut compiled = crate::compiler::compile_rule(rule)?;
+            compiled.filters = filters.for_rule(source, &self.pipelines)?;
+            self.engine.check_loaded_rule(&compiled)?;
+            compiled_batch.push(compiled);
         }
+        filters.warn_unapplied();
         self.engine.extend_compiled_rules(compiled_batch);
-        // Apply filter rules to the inner engine's detection rules
-        for filter in &collection.filters {
-            self.engine.apply_filter(filter)?;
-        }
         for corr in &collection.correlations {
             self.add_correlation(corr)?;
         }
         self.validate_rule_refs()?;
         self.detect_correlation_cycles()?;
+        self.validate_chained_fields()?;
+        Ok(())
+    }
+
+    /// Reject a correlation over another correlation that needs a field the
+    /// child's firings do not carry. A child firing carries only its group-by
+    /// fields, so every parent group-by field (resolved through the parent's
+    /// aliases for the child) and, for a value-aggregating parent, every
+    /// condition field must be among them. Without this the parent would never
+    /// group or never aggregate a value, and so never fire.
+    fn validate_chained_fields(&self) -> Result<()> {
+        let detection_refs: std::collections::HashSet<&str> = self
+            .rule_ids
+            .iter()
+            .flat_map(|(id, name, _)| id.iter().chain(name.iter()).map(String::as_str))
+            .collect();
+        let mut children: HashMap<&str, usize> = HashMap::new();
+        for (idx, corr) in self.correlations.iter().enumerate() {
+            for key in corr.id.iter().chain(corr.name.iter()) {
+                children.insert(key.as_str(), idx);
+            }
+        }
+        let label = |corr: &CompiledCorrelation| {
+            corr.id
+                .as_deref()
+                .or(corr.name.as_deref())
+                .unwrap_or(&corr.title)
+                .to_string()
+        };
+
+        for parent in &self.correlations {
+            for rule_ref in &parent.rule_refs {
+                if detection_refs.contains(rule_ref.as_str()) {
+                    continue;
+                }
+                let Some(&child_idx) = children.get(rule_ref.as_str()) else {
+                    continue;
+                };
+                let child = &self.correlations[child_idx];
+                let carried: Vec<&str> = child.group_by.iter().map(|f| f.name()).collect();
+                let require = |field: &str| -> Result<()> {
+                    if carried.contains(&field) {
+                        return Ok(());
+                    }
+                    Err(EvalError::CorrelationError(format!(
+                        "correlation '{}' needs field '{field}' from correlation '{}', whose results \
+                         carry only its group-by fields ({}); add '{field}' to the group-by of '{}'",
+                        label(parent),
+                        label(child),
+                        carried.join(", "),
+                        label(child),
+                    )))
+                };
+                for field in &parent.group_by {
+                    require(field.resolve(&[rule_ref.as_str()]))?;
+                }
+                if matches!(
+                    parent.correlation_type,
+                    CorrelationType::ValueCount
+                        | CorrelationType::ValueSum
+                        | CorrelationType::ValueAvg
+                        | CorrelationType::ValuePercentile
+                        | CorrelationType::ValueMedian
+                ) {
+                    for field in parent.condition.field.iter().flatten() {
+                        require(field)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -492,62 +717,23 @@ impl<L> CorrelationEngine<L> {
             }
         }
 
-        // DFS cycle detection with three states: white (unvisited), gray (in stack), black (done)
-        let mut state = vec![0u8; self.correlations.len()]; // 0=white, 1=gray, 2=black
-        let mut path: Vec<usize> = Vec::new();
-
-        for start in 0..self.correlations.len() {
-            if state[start] == 0
-                && let Some(cycle) = Self::dfs_find_cycle(start, &adj, &mut state, &mut path)
-            {
-                let names: Vec<String> = cycle
-                    .iter()
-                    .map(|&i| {
-                        self.correlations[i]
-                            .id
-                            .as_deref()
-                            .or(self.correlations[i].name.as_deref())
-                            .unwrap_or(&self.correlations[i].title)
-                            .to_string()
-                    })
-                    .collect();
-                return Err(crate::error::EvalError::CorrelationCycle(
-                    names.join(" -> "),
-                ));
-            }
+        if let Some(cycle) = find_cycle(&adj) {
+            let names: Vec<String> = cycle
+                .iter()
+                .map(|&i| {
+                    self.correlations[i]
+                        .id
+                        .as_deref()
+                        .or(self.correlations[i].name.as_deref())
+                        .unwrap_or(&self.correlations[i].title)
+                        .to_string()
+                })
+                .collect();
+            return Err(crate::error::EvalError::CorrelationCycle(
+                names.join(" -> "),
+            ));
         }
         Ok(())
-    }
-
-    /// DFS helper that returns the cycle path if a back-edge is found.
-    fn dfs_find_cycle(
-        node: usize,
-        adj: &[Vec<usize>],
-        state: &mut [u8],
-        path: &mut Vec<usize>,
-    ) -> Option<Vec<usize>> {
-        state[node] = 1; // gray
-        path.push(node);
-
-        for &next in &adj[node] {
-            if state[next] == 1 {
-                // Back-edge found — extract cycle from path
-                if let Some(pos) = path.iter().position(|&n| n == next) {
-                    let mut cycle = path[pos..].to_vec();
-                    cycle.push(next); // close the cycle
-                    return Some(cycle);
-                }
-            }
-            if state[next] == 0
-                && let Some(cycle) = Self::dfs_find_cycle(next, adj, state, path)
-            {
-                return Some(cycle);
-            }
-        }
-
-        path.pop();
-        state[node] = 2; // black
-        None
     }
 
     /// Process an event, extracting the timestamp from configured event fields.
@@ -630,23 +816,31 @@ impl<L> CorrelationEngine<L> {
         identities: Vec<RuleIdentity>,
         tenant: Option<&TenantId>,
     ) -> ProcessResult {
-        let ts = match self.extract_event_timestamp(event) {
-            Some(ts) => ts,
+        let (ts, advances_clock) = match self.extract_event_timestamp(event) {
+            Some(ts) => (ts, true),
             None => match self.config.timestamp_fallback {
-                TimestampFallback::WallClock => Utc::now().timestamp(),
+                TimestampFallback::WallClock => (Utc::now().timestamp(), false),
                 TimestampFallback::Skip => {
                     // Still surface detections, but skip correlation state.
                     return self.filter_detections(all_detections, identities);
                 }
             },
         };
-        self.process_with_detection_identities(event, all_detections, identities, ts, tenant)
+        self.process_with_detection_identities(
+            event,
+            all_detections,
+            identities,
+            ts,
+            tenant,
+            advances_clock,
+        )
     }
 
     /// Process an event with an explicit Unix epoch timestamp (seconds).
     ///
     /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
-    /// when adding timespan durations internally.
+    /// when adding timespan durations internally, then bounded by the wall
+    /// clock as described on [`CorrelationConfig::max_future_skew`].
     pub fn process_event_at<E: Event>(&mut self, event: &E, timestamp_secs: i64) -> ProcessResult
     where
         L: ExtractLogSource<E>,
@@ -672,6 +866,7 @@ impl<L> CorrelationEngine<L> {
             identities,
             timestamp_secs,
             tenant,
+            true,
         )
     }
 
@@ -714,9 +909,11 @@ impl<L> CorrelationEngine<L> {
             identities,
             timestamp_secs,
             tenant,
+            true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_with_detection_identities(
         &mut self,
         event: &impl Event,
@@ -724,6 +921,7 @@ impl<L> CorrelationEngine<L> {
         identities: Vec<RuleIdentity>,
         timestamp_secs: i64,
         tenant: Option<&TenantId>,
+        advances_clock: bool,
     ) -> ProcessResult {
         let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
 
@@ -734,13 +932,45 @@ impl<L> CorrelationEngine<L> {
             return self.filter_detections(all_detections, identities);
         }
 
-        // Memory management — evict before adding new state to enforce limit
-        if self.state.len() >= self.config.max_state_entries {
+        let Some(timestamp_secs) = self.bound_by_wall_clock(timestamp_secs, &identities) else {
+            return self.filter_detections(all_detections, identities);
+        };
+        self.high_water = self.high_water.max(timestamp_secs);
+
+        // Memory management: evict before adding new state to enforce the
+        // limit. Pending absence groups are bounded by `max_absence_entries`
+        // and never evicted, so they do not count toward it.
+        if self.state.len().saturating_sub(self.absence_pending()) >= self.config.max_state_entries
+        {
             self.evict_all(timestamp_secs);
         }
 
         if self.retention_dirty {
             self.refresh_retention();
+        }
+
+        let absence = self.has_absence_correlations();
+
+        // Step 1: advance the tenant's event-time clock and fire deadlines that
+        // passed before this event.
+        let mut pre = Vec::new();
+        if absence && !advances_clock {
+            if !self.wall_clock_tenants.contains(&tenant.cloned()) {
+                self.wall_clock_tenants.insert(tenant.cloned());
+            }
+        } else if absence {
+            if !self.wall_clock_tenants.is_empty() {
+                self.wall_clock_tenants.remove(&tenant.cloned());
+            }
+            let tenant_key = tenant.cloned();
+            if self
+                .clocks
+                .get(&tenant_key)
+                .is_none_or(|&clock| timestamp_secs > clock)
+            {
+                self.clocks.insert(tenant_key, timestamp_secs);
+                pre = self.fire_due(tenant, timestamp_secs);
+            }
         }
 
         let event_seq = self.next_event_seq;
@@ -776,21 +1006,39 @@ impl<L> CorrelationEngine<L> {
         correlations.extend(chained);
         fired_indices.extend(chained_indices);
 
+        // Step 3: fire deadlines that became due while applying this event,
+        // such as an obligation opened by a late positive hit that is already
+        // overdue. Due is relative to the tenant clock, which a late event does
+        // not move.
+        let mut post = Vec::new();
+        if absence {
+            let clock = self.clock(tenant).unwrap_or(timestamp_secs);
+            post = self.fire_due(tenant, clock);
+        }
+
         // Filter detections and correlations by the generate flag of the
         // correlations that reference them.
         let mut out = self.filter_detections(all_detections, identities);
+        out.extend(self.visible_correlations(pre));
         out.extend(
-            correlations
-                .into_iter()
-                .zip(fired_indices)
-                .filter(|(_, idx)| {
-                    let corr = &self.correlations[*idx];
-                    let identities = corr.id.as_deref().into_iter().chain(corr.name.as_deref());
-                    !self.is_correlation_only(identities)
-                })
-                .map(|(result, _)| result),
+            self.visible_correlations(correlations.into_iter().zip(fired_indices).collect()),
         );
+        out.extend(self.visible_correlations(post));
         out
+    }
+
+    /// Keep only correlation results whose rule is not correlation-only under
+    /// the current `emit_detections` configuration.
+    fn visible_correlations(&self, fired: Vec<(EvaluationResult, usize)>) -> Vec<EvaluationResult> {
+        fired
+            .into_iter()
+            .filter(|(_, idx)| {
+                let corr = &self.correlations[*idx];
+                let identities = corr.id.as_deref().into_iter().chain(corr.name.as_deref());
+                !self.is_correlation_only(identities)
+            })
+            .map(|(result, _)| result)
+            .collect()
     }
 
     /// Number of events skipped by `require_tenant` because they carried no
@@ -803,6 +1051,59 @@ impl<L> CorrelationEngine<L> {
     /// counter.
     pub fn take_untenanted_skipped(&mut self) -> u64 {
         std::mem::take(&mut self.untenanted_skipped)
+    }
+
+    /// Number of events skipped for correlation because their timestamp was
+    /// more than [`CorrelationConfig::max_future_skew`] ahead of the wall
+    /// clock.
+    pub fn future_skipped(&self) -> u64 {
+        self.future_skipped
+    }
+
+    /// Events skipped for a future timestamp since the previous call,
+    /// draining the counter.
+    pub fn take_future_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.future_skipped)
+    }
+
+    /// Bound an event timestamp by the wall clock: `None` when it is more than
+    /// `max_future_skew` ahead, the wall clock when it is ahead by less, and
+    /// `ts` otherwise. A skip is counted only when the event would have fed a
+    /// correlation.
+    fn bound_by_wall_clock(&mut self, ts: i64, identities: &[RuleIdentity]) -> Option<i64> {
+        if ts <= self.wall_clock {
+            return Some(ts);
+        }
+        self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
+        if ts <= self.wall_clock {
+            return Some(ts);
+        }
+        let lead = ts - self.wall_clock;
+        if lead <= skew_secs(self.config.max_future_skew) {
+            return Some(self.wall_clock);
+        }
+        if self.feeds_correlation(identities) {
+            self.future_skipped += 1;
+            if !self.future_skip_logged {
+                self.future_skip_logged = true;
+                log::warn!(
+                    "Skipping an event for correlation: its timestamp {ts} is {lead}s ahead of \
+                     the wall clock, past max_future_skew ({}s). Later skips are only counted.",
+                    self.config.max_future_skew
+                );
+            }
+        }
+        None
+    }
+
+    /// Whether any of the detections names a rule a correlation references.
+    fn feeds_correlation(&self, identities: &[RuleIdentity]) -> bool {
+        identities.iter().any(|(id, name)| {
+            [id, name]
+                .into_iter()
+                .flatten()
+                .any(|key| self.rule_index.contains_key(key))
+        })
     }
 
     /// Set the per-tenant state cap. `None` leaves only the global cap.
@@ -823,6 +1124,20 @@ impl<L> CorrelationEngine<L> {
     /// draining the counter.
     pub fn take_tenant_quota_evictions(&mut self) -> u64 {
         std::mem::take(&mut self.tenant_quota_evictions)
+    }
+
+    /// Entries evicted because the store hit
+    /// [`CorrelationConfig::max_state_entries`] since the previous call,
+    /// draining the counter.
+    pub fn take_cap_evictions(&mut self) -> u64 {
+        std::mem::take(&mut self.cap_evictions)
+    }
+
+    /// In-window entries dropped by a per-group entry cap
+    /// ([`CorrelationConfig::max_group_entries`] or `rsigma.max_group_entries`)
+    /// since the previous call, draining the counter.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        std::mem::take(&mut self.window_truncations.total)
     }
 
     /// Run stateless detection only (no correlation), delegating to the inner engine.
@@ -901,10 +1216,10 @@ impl<L> CorrelationEngine<L> {
         {
             let tenant = crate::tenant::tenant_at(tenants, index);
             let (detections, identities) = split_identified(identified);
-            let ts = match ts_opt {
-                Some(ts) => ts,
+            let (ts, advances_clock) = match ts_opt {
+                Some(ts) => (ts, true),
                 None => match self.config.timestamp_fallback {
-                    TimestampFallback::WallClock => Utc::now().timestamp(),
+                    TimestampFallback::WallClock => (Utc::now().timestamp(), false),
                     TimestampFallback::Skip => {
                         // Still return detection results, but skip correlation
                         results.push(self.filter_detections(detections, identities));
@@ -912,9 +1227,14 @@ impl<L> CorrelationEngine<L> {
                     }
                 },
             };
-            results.push(
-                self.process_with_detection_identities(event, detections, identities, ts, tenant),
-            );
+            results.push(self.process_with_detection_identities(
+                event,
+                detections,
+                identities,
+                ts,
+                tenant,
+                advances_clock,
+            ));
         }
         results
     }
@@ -1059,11 +1379,6 @@ impl<L> CorrelationEngine<L> {
             timespan,
             window_mode,
             gap_secs,
-            level,
-            suppress_secs,
-            action,
-            event_mode,
-            max_events,
             retention_mode,
             retention_cap,
             max_group_entries,
@@ -1076,18 +1391,12 @@ impl<L> CorrelationEngine<L> {
             let timespan = corr.timespan_secs;
             let window_mode = corr.window_mode;
             let gap_secs = corr.gap_secs;
-            let level = corr.level;
-            let suppress_secs = corr.suppress_secs.or(self.config.suppress);
-            let action = corr.action.unwrap_or(self.config.action_on_match);
-            let event_mode = corr
-                .event_mode
-                .unwrap_or(self.config.correlation_event_mode);
-            let max_events = corr
-                .max_events
-                .unwrap_or(self.config.max_correlation_events);
             let retention_mode = self.retention[corr_idx].mode;
             let retention_cap = self.retention[corr_idx].cap;
-            let max_group_entries = corr.max_group_entries.or(self.config.max_group_entries);
+            let max_group_entries = corr
+                .max_group_entries
+                .or(self.config.max_group_entries)
+                .unwrap_or_else(|| default_group_cap(corr));
 
             // Determine the rule_ref strings for alias resolution and temporal tracking.
             let mut ref_strs: Vec<&str> = Vec::new();
@@ -1117,11 +1426,6 @@ impl<L> CorrelationEngine<L> {
                 timespan,
                 window_mode,
                 gap_secs,
-                level,
-                suppress_secs,
-                action,
-                event_mode,
-                max_events,
                 retention_mode,
                 retention_cap,
                 max_group_entries,
@@ -1130,6 +1434,26 @@ impl<L> CorrelationEngine<L> {
                 group_key,
             )
         };
+
+        // An absence correlation tracks positive hits, negated hits, and
+        // deadlines instead of a threshold window, so it takes its own path.
+        if self.correlations[corr_idx].absence.is_some() {
+            let event_json = (self.retention[corr_idx].mode != CorrelationEventMode::None)
+                .then(|| event.to_json());
+            return self.apply_absence_hit(
+                corr_idx,
+                ts,
+                tenant,
+                &group_key,
+                &rule_ref,
+                source_rule,
+                event_seq,
+                event_json,
+                None,
+                None,
+                out,
+            );
+        }
 
         // Get or create window state
         let state_key = StateKey {
@@ -1140,9 +1464,12 @@ impl<L> CorrelationEngine<L> {
         let is_new = !self.state.contains_key(&state_key);
         if is_new
             && let Some(cap) = self.config.max_state_entries_per_tenant
-            && self.tenant_len(&state_key.tenant) >= cap
+            && self
+                .tenant_len(&state_key.tenant)
+                .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
+                >= cap
         {
-            self.evict_tenant(tenant, ts);
+            self.evict_tenant(tenant, ts, false);
         }
         if is_new {
             self.note_tenant_insert(&state_key);
@@ -1157,11 +1484,11 @@ impl<L> CorrelationEngine<L> {
         let corr = &self.correlations[corr_idx];
 
         // Apply the window's pre-insert maintenance (sliding evict, tumbling
-        // bucket reset/late-event discard, or session gap/cap reset). On
-        // `Reset` the event buffers below are cleared in sync; on `Discard`
-        // (a late arrival in an earlier tumbling bucket) the event is dropped
-        // without touching the state or buffers.
-        let cutoff = ts - timespan as i64;
+        // bucket reset, or session gap/cap reset). On `Reset` the event
+        // buffers below are cleared in sync; on `Discard` (an event older than
+        // the window it would join) the event is dropped without touching the
+        // state or buffers.
+        let cutoff = sliding_cutoff(state, ts, timespan);
         let decision = apply_window_open(state, ts, timespan, window_mode, gap_secs);
         if decision == WindowDecision::Discard {
             return None;
@@ -1177,7 +1504,7 @@ impl<L> CorrelationEngine<L> {
                 if let Some(ref fields) = corr.condition.field
                     && let Some(key) = composite_value_count_key(event, fields)
                 {
-                    state.push_value_count(ts, key);
+                    state.push_value_count(ts, &key);
                 }
             }
             CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
@@ -1200,9 +1527,9 @@ impl<L> CorrelationEngine<L> {
         // Enforce the per-group entry cap. Session windows keep their oldest
         // entry as the span anchor so truncation cannot silently extend the
         // `timespan` cap.
-        if let Some(cap) = max_group_entries {
-            state.truncate_oldest(cap, window_mode == WindowMode::Session);
-        }
+        let dropped = state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
+        self.window_truncations
+            .record(corr, max_group_entries, dropped, ts);
 
         // Push event into the buffer its retention requires, which can be
         // stronger than this correlation's own mode when a parent retains
@@ -1246,69 +1573,811 @@ impl<L> CorrelationEngine<L> {
             &corr.rule_refs,
             corr.extended_expr.as_ref(),
         );
+        // Suppression runs on the group's newest event time, so a late event
+        // neither shortens the window it opens nor reopens one early.
+        let reference = state.latest_timestamp().map_or(ts, |latest| latest.max(ts));
 
         if let Some(agg_value) = fired {
-            let alert_key = state_key.clone();
-
-            // Suppression check: skip if we've already alerted within the suppress window
-            let suppressed = if let Some(suppress) = suppress_secs {
-                if let Some(&last_ts) = self.last_alert.get(&alert_key) {
-                    (ts - last_ts) < suppress as i64
-                } else {
-                    false
-                }
-            } else {
-                false
+            let emission = Emission {
+                agg_value,
+                alert_ts: reference,
+                report: ReportRange::Window,
+                absence: None,
             };
-
-            if !suppressed {
-                let reported = self.reported_events(&alert_key, event_mode, max_events);
-                let retained = self.capture_retained(&alert_key);
-
-                // Only clone title/id/tags when we actually produce output
-                let corr = &self.correlations[corr_idx];
-                let result = EvaluationResult {
-                    header: RuleHeader {
-                        rule_title: corr.title.clone(),
-                        rule_id: corr.id.clone(),
-                        tenant_id: tenant.cloned(),
-                        level,
-                        tags: corr.tags.clone(),
-                        custom_attributes: corr.custom_attributes.clone(),
-                        enrichments: None,
-                        ruleset: None,
-                    },
-                    body: ResultBody::Correlation(CorrelationBody {
-                        correlation_type: corr_type,
-                        group_key: group_key.to_pairs(&corr.group_by),
-                        aggregated_value: agg_value,
-                        timespan_secs: timespan,
-                        events: reported.events,
-                        event_refs: reported.event_refs,
-                        event_sources: reported.event_sources,
-                    }),
-                };
-                out.push(result);
-
-                // Record alert time for suppression
-                self.last_alert.insert(alert_key.clone(), ts);
-
-                // Action on match
-                if action == CorrelationAction::Reset {
-                    if let Some(state) = self.state.get_mut(&alert_key) {
-                        state.clear();
-                    }
-                    if let Some(buf) = self.event_buffers.get_mut(&alert_key) {
-                        buf.clear();
-                    }
-                    if let Some(buf) = self.event_ref_buffers.get_mut(&alert_key) {
-                        buf.clear();
-                    }
-                }
-                return retained;
+            if let Some(fired) = self.emit_fired(&state_key, emission) {
+                out.push(fired.result);
+                return fired.retained;
             }
         }
         None
+    }
+
+    /// Build one correlation result, record its alert, and apply the action on
+    /// match. Returns `None` when suppression drops it.
+    ///
+    /// This is the single emission path shared by the event, chain, and
+    /// deadline paths, so suppression, retention capture, and reset behave the
+    /// same however a correlation fires.
+    fn emit_fired(&mut self, key: &StateKey, emission: Emission) -> Option<Fired> {
+        let corr_idx = key.corr_idx;
+        let corr = &self.correlations[corr_idx];
+        let suppress_secs = corr.suppress_secs.or(self.config.suppress);
+        let action = corr.action.unwrap_or(self.config.action_on_match);
+        let event_mode = corr
+            .event_mode
+            .unwrap_or(self.config.correlation_event_mode);
+        let max_events = corr
+            .max_events
+            .unwrap_or(self.config.max_correlation_events);
+        let timespan = corr.timespan_secs;
+        let corr_type = corr.correlation_type;
+
+        let suppressed = suppress_secs.is_some_and(|suppress| {
+            self.last_alert
+                .get(key)
+                .is_some_and(|&last| suppression_active(last, emission.alert_ts, suppress))
+        });
+        if suppressed {
+            return None;
+        }
+
+        let reported = match emission.report {
+            ReportRange::Window => self.reported_events(key, event_mode, max_events),
+            ReportRange::Between(lo, hi) => {
+                self.reported_events_between(key, event_mode, max_events, lo, hi)
+            }
+        };
+        let retained = self.capture_retained(key);
+
+        // Only clone title/id/tags when we actually produce output.
+        let corr = &self.correlations[corr_idx];
+        let result = EvaluationResult {
+            header: RuleHeader {
+                rule_title: corr.title.clone(),
+                rule_id: corr.id.clone(),
+                tenant_id: key.tenant.clone(),
+                level: corr.level,
+                tags: corr.tags.clone(),
+                custom_attributes: corr.custom_attributes.clone(),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: corr_type,
+                group_key: key.group_key.to_pairs(&corr.group_by),
+                aggregated_value: emission.agg_value,
+                timespan_secs: timespan,
+                events: reported.events,
+                event_refs: reported.event_refs,
+                event_sources: reported.event_sources,
+                absence: emission.absence,
+            }),
+            enrichment_status: Default::default(),
+        };
+
+        self.last_alert.insert(key.clone(), emission.alert_ts);
+
+        // Action on match
+        if action == CorrelationAction::Reset {
+            if let Some(state) = self.state.get_mut(key) {
+                state.clear();
+            }
+            self.index_clear(key);
+            if let Some(buf) = self.event_buffers.get_mut(key) {
+                buf.clear();
+            }
+            if let Some(buf) = self.event_ref_buffers.get_mut(key) {
+                buf.clear();
+            }
+        }
+
+        Some(Fired {
+            result,
+            corr_idx,
+            retained,
+        })
+    }
+
+    /// Apply one hit to an absence correlation.
+    ///
+    /// Positive hits open obligations, negated hits cancel them or arm a
+    /// deadman, and every cap refusal is counted. Firing happens from the
+    /// tenant clock path.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_absence_hit(
+        &mut self,
+        corr_idx: usize,
+        ts: i64,
+        tenant: Option<&TenantId>,
+        group_key: &GroupKey,
+        rule_ref: &str,
+        source_rule: Option<Arc<str>>,
+        event_seq: u64,
+        event_json: Option<serde_json::Value>,
+        retained: Option<&Retained>,
+        via: Option<&Arc<str>>,
+        _out: &mut Vec<EvaluationResult>,
+    ) -> Option<Retained> {
+        let absence = self.correlations[corr_idx].absence.clone()?;
+        let timespan = self.correlations[corr_idx].timespan_secs;
+        let window_mode = self.correlations[corr_idx].window_mode;
+        let gap_secs = self.correlations[corr_idx].gap_secs;
+        let correlation_type = self.correlations[corr_idx].correlation_type;
+        let retention_mode = self.retention[corr_idx].mode;
+        let retention_cap = self.retention[corr_idx].cap;
+        let max_group_entries = self.correlations[corr_idx]
+            .max_group_entries
+            .or(self.config.max_group_entries)
+            .unwrap_or(DEFAULT_ABSENCE_GROUP_ENTRIES);
+        let is_negated = absence.negated.iter().any(|rule| rule == rule_ref);
+        let is_positive = absence.positive_refs.iter().any(|rule| rule == rule_ref);
+        if !is_negated && !is_positive {
+            return None;
+        }
+
+        let state_key = StateKey {
+            tenant: tenant.cloned(),
+            corr_idx,
+            group_key: group_key.clone(),
+        };
+        let is_new = !self.state.contains_key(&state_key);
+        if is_new
+            && let Some(cap) = self.config.max_state_entries_per_tenant
+            && self.tenant_len(&state_key.tenant) >= cap
+        {
+            // A tenant's absence groups count against its quota. Only its
+            // other windows can make room, so skip the sweep when it has none.
+            if self.tenant_len(&state_key.tenant) > self.tenant_absence_pending(&state_key.tenant) {
+                self.evict_tenant(tenant, ts, true);
+            }
+            if self.tenant_len(&state_key.tenant) >= cap {
+                self.absence_counters.refused_tenant_quota += 1;
+                self.warn_absence_cap(ts);
+                return None;
+            }
+        }
+        if is_new {
+            self.note_tenant_insert(&state_key);
+        }
+        self.state
+            .entry(state_key.clone())
+            .or_insert_with(WindowState::new_absence);
+
+        let was_pending = self
+            .state
+            .get(&state_key)
+            .is_some_and(WindowState::absence_pending);
+
+        if is_negated {
+            if absence.kind == AbsenceKind::Deadman {
+                // Until the tenant clock exists, a heartbeat is compared with
+                // the event's own timestamp, so it is never late.
+                let late = ts
+                    .saturating_add(timespan as i64)
+                    .saturating_add(absence.grace_secs as i64)
+                    < self.clocks.get(&tenant.cloned()).copied().unwrap_or(ts);
+                if late {
+                    self.absence_counters.late_negatives += 1;
+                } else if !was_pending
+                    && !self.reclaim_absence_slot(
+                        ts.saturating_add(timespan as i64)
+                            .saturating_add(absence.grace_secs as i64),
+                        ts,
+                    )
+                {
+                    self.absence_counters.refused_global_cap += 1;
+                    self.warn_absence_cap(ts);
+                    if is_new {
+                        self.state.remove(&state_key);
+                        self.note_tenant_removal(&state_key);
+                    }
+                    return None;
+                } else {
+                    let last = match self.state.get(&state_key) {
+                        Some(WindowState::Absence {
+                            deadman: Some(deadman),
+                            ..
+                        }) => deadman.last_heartbeat.max(ts),
+                        _ => ts,
+                    };
+                    let deadline = last.saturating_add(timespan as i64);
+                    if let Some(state) = self.state.get_mut(&state_key) {
+                        state.arm_deadman(last, deadline);
+                    }
+                    self.buffer_absence_hit(
+                        &state_key,
+                        ts,
+                        ts.saturating_sub(timespan as i64)
+                            .saturating_sub(absence.grace_secs as i64),
+                        false,
+                        event_seq,
+                        event_json.as_ref(),
+                        source_rule,
+                        retained,
+                        via,
+                        retention_mode,
+                        retention_cap,
+                    );
+                    self.refresh_absence_index(&state_key);
+                }
+            } else {
+                let cancelled = match self.state.get_mut(&state_key) {
+                    Some(state) => {
+                        state.set_last_negative(rule_ref, ts);
+                        state.cancel_obligations_at(ts)
+                    }
+                    None => 0,
+                };
+                self.absence_counters.cancelled += cancelled as u64;
+                let late = match self.state.get(&state_key) {
+                    Some(state) => state
+                        .last_fired()
+                        .is_some_and(|(lo, hi)| ts >= lo && ts <= hi),
+                    None => false,
+                };
+                if late {
+                    self.absence_counters.late_negatives += 1;
+                }
+            }
+            self.refresh_absence_index(&state_key);
+            return None;
+        }
+
+        // Positive hit: open a deadline obligation when the positive condition
+        // is satisfied over the group's retained hits.
+        let decision = match self.state.get_mut(&state_key) {
+            Some(state) => apply_window_open(state, ts, timespan, window_mode, gap_secs),
+            None => WindowDecision::Extend,
+        };
+        if decision == WindowDecision::Discard {
+            return None;
+        }
+        let reset = decision == WindowDecision::Reset;
+        if let Some(state) = self.state.get_mut(&state_key) {
+            state.push_positive_hit(ts, rule_ref);
+            let dropped = state.truncate_oldest(max_group_entries, false);
+            self.window_truncations.record(
+                &self.correlations[corr_idx],
+                max_group_entries,
+                dropped,
+                ts,
+            );
+        }
+
+        let cutoff = ts
+            .saturating_sub(timespan as i64)
+            .saturating_sub(absence.grace_secs as i64);
+        self.buffer_absence_hit(
+            &state_key,
+            ts,
+            cutoff,
+            reset,
+            event_seq,
+            event_json.as_ref(),
+            source_rule,
+            retained,
+            via,
+            retention_mode,
+            retention_cap,
+        );
+
+        let satisfying = match self.state.get(&state_key) {
+            Some(WindowState::Absence { positive_hits, .. }) => {
+                if correlation_type == CorrelationType::TemporalOrdered {
+                    satisfying_set_ordered(&absence.positive_refs, positive_hits)
+                } else {
+                    absence.positive.as_ref().and_then(|positive| {
+                        satisfying_set_unordered(positive, positive_hits, rule_ref)
+                    })
+                }
+            }
+            _ => None,
+        };
+        let (s_min, s_max, positives) = satisfying?;
+
+        let tumbling = window_mode == WindowMode::Tumbling;
+        let bucket = if tumbling {
+            bucket_start(ts, timespan as i64)
+        } else {
+            0
+        };
+        let obligation = obligation_for(
+            correlation_type == CorrelationType::TemporalOrdered,
+            tumbling,
+            timespan,
+            bucket,
+            s_min,
+            s_max,
+            positives,
+        );
+
+        let pre_empted = match self.state.get(&state_key) {
+            Some(WindowState::Absence { last_negative, .. }) => last_negative
+                .values()
+                .any(|&hit| hit >= obligation.cancel_lo && hit <= obligation.deadline),
+            _ => false,
+        };
+        if pre_empted {
+            return None;
+        }
+
+        let pending = match self.state.get(&state_key) {
+            Some(WindowState::Absence { obligations, .. }) => obligations.len(),
+            _ => 0,
+        };
+        // Obligations of one group open in deadline order, so refusing the
+        // newcomer is what drops the obligation that would fire last.
+        if pending >= max_group_entries {
+            self.absence_counters.refused_group_cap += 1;
+            self.warn_absence_cap(ts);
+            return None;
+        }
+        if !was_pending
+            && !self.reclaim_absence_slot(
+                obligation
+                    .deadline
+                    .saturating_add(absence.grace_secs as i64),
+                ts,
+            )
+        {
+            self.absence_counters.refused_global_cap += 1;
+            self.warn_absence_cap(ts);
+            return None;
+        }
+        if let Some(state) = self.state.get_mut(&state_key) {
+            state.push_obligation(obligation);
+        }
+        self.refresh_absence_index(&state_key);
+        None
+    }
+
+    /// Buffer a positive absence hit or a deadman heartbeat, evicting or
+    /// clearing in step with the window state. Negated hits in the obligation
+    /// form are not buffered.
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_absence_hit(
+        &mut self,
+        key: &StateKey,
+        ts: i64,
+        cutoff: i64,
+        reset: bool,
+        event_seq: u64,
+        event_json: Option<&serde_json::Value>,
+        source_rule: Option<Arc<str>>,
+        retained: Option<&Retained>,
+        via: Option<&Arc<str>>,
+        retention_mode: CorrelationEventMode,
+        retention_cap: usize,
+    ) {
+        // A bucket reset keeps what an earlier bucket's pending obligation
+        // still reports when it fires.
+        let pending_start = match self.state.get(key) {
+            Some(WindowState::Absence { obligations, .. }) => {
+                obligations.iter().map(|o| o.s_min).min()
+            }
+            _ => None,
+        };
+        let (reset, cutoff) = match pending_start {
+            Some(start) if reset => (false, start),
+            _ => (reset, cutoff),
+        };
+        match retention_mode {
+            CorrelationEventMode::Full => {
+                let buf = self
+                    .event_buffers
+                    .entry(key.clone())
+                    .or_insert_with(|| EventBuffer::new(retention_cap));
+                if reset {
+                    buf.clear();
+                } else {
+                    buf.evict(cutoff);
+                }
+                if let Some(json) = event_json {
+                    buf.push_seq(event_seq, ts, json, source_rule);
+                }
+            }
+            CorrelationEventMode::Refs => {
+                let buf = self
+                    .event_ref_buffers
+                    .entry(key.clone())
+                    .or_insert_with(|| EventRefBuffer::new(retention_cap));
+                if reset {
+                    buf.clear();
+                } else {
+                    buf.evict(cutoff);
+                }
+                if let Some(json) = event_json {
+                    buf.push_seq(event_seq, ts, json, source_rule);
+                }
+            }
+            CorrelationEventMode::None => {}
+        }
+        if let Some(entries) = retained {
+            self.merge_retained(key, entries, via);
+            if reset {
+                if let Some(buf) = self.event_buffers.get_mut(key) {
+                    buf.clear();
+                }
+                if let Some(buf) = self.event_ref_buffers.get_mut(key) {
+                    buf.clear();
+                }
+            } else if let Some(buf) = self.event_buffers.get_mut(key) {
+                buf.evict(cutoff);
+            } else if let Some(buf) = self.event_ref_buffers.get_mut(key) {
+                buf.evict(cutoff);
+            }
+        }
+    }
+
+    /// The grace a correlation adds to its deadlines.
+    fn absence_grace(&self, corr_idx: usize) -> u64 {
+        self.correlations
+            .get(corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref())
+            .map_or(0, |absence| absence.grace_secs)
+    }
+
+    /// The earliest `fire_at` of a group's pending obligation or armed
+    /// deadman, or `None` when it has neither.
+    fn earliest_absence_fire(&self, key: &StateKey) -> Option<i64> {
+        let grace = self.absence_grace(key.corr_idx) as i64;
+        self.state
+            .get(key)?
+            .next_fire_at()
+            .map(|deadline| deadline.saturating_add(grace))
+    }
+
+    /// Point the tenant deadline index at `fire_at` for this group, replacing
+    /// any earlier entry.
+    fn index_set(&mut self, key: &StateKey, fire_at: i64) {
+        let set = self.deadlines.entry(key.tenant.clone()).or_default();
+        if let Some(old) = self.deadline_of.insert(key.clone(), fire_at) {
+            if old == fire_at {
+                return;
+            }
+            set.remove(&(old, key.group_key.clone(), key.corr_idx));
+        }
+        set.insert((fire_at, key.group_key.clone(), key.corr_idx));
+    }
+
+    /// Drop this group's deadline-index entry.
+    fn index_clear(&mut self, key: &StateKey) {
+        if let Some(old) = self.deadline_of.remove(key)
+            && let Some(set) = self.deadlines.get_mut(&key.tenant)
+        {
+            set.remove(&(old, key.group_key.clone(), key.corr_idx));
+            if set.is_empty() {
+                self.deadlines.remove(&key.tenant);
+            }
+        }
+    }
+
+    /// Absence groups of `tenant` with a pending obligation or an armed
+    /// deadman.
+    fn tenant_absence_pending(&self, tenant: &Option<TenantId>) -> usize {
+        self.deadlines.get(tenant).map_or(0, BTreeSet::len)
+    }
+
+    /// Make room under `max_absence_entries` for a group that would first fire
+    /// at `fire_at`. The pending group that fires last is dropped, but only
+    /// when it fires strictly later than the newcomer, so a flood of new
+    /// obligations cannot push out one that is about to fire. Returns whether
+    /// there is room.
+    fn reclaim_absence_slot(&mut self, fire_at: i64, now: i64) -> bool {
+        if self.absence_pending() < self.config.max_absence_entries {
+            return true;
+        }
+        let victim = self
+            .deadlines
+            .iter()
+            .filter_map(|(tenant, set)| {
+                set.iter()
+                    .next_back()
+                    .map(|(at, group, corr_idx)| (*at, tenant, group, *corr_idx))
+            })
+            .max_by_key(|(at, ..)| *at)
+            .filter(|(at, ..)| *at > fire_at)
+            .map(|(_, tenant, group, corr_idx)| StateKey {
+                tenant: tenant.clone(),
+                corr_idx,
+                group_key: group.clone(),
+            });
+        let Some(victim) = victim else {
+            return false;
+        };
+        self.drop_absence_group(&victim);
+        self.absence_counters.evicted_global_cap += 1;
+        self.warn_absence_cap(now);
+        self.absence_pending() < self.config.max_absence_entries
+    }
+
+    /// Log a warning about absence cap refusals and evictions at most once
+    /// per [`ABSENCE_CAP_WARN_SECS`] of event time, carrying the count since
+    /// the previous warning.
+    fn warn_absence_cap(&mut self, now: i64) {
+        self.absence_cap_warn_pending += 1;
+        if self
+            .absence_cap_warned_at
+            .is_some_and(|last| (last..last.saturating_add(ABSENCE_CAP_WARN_SECS)).contains(&now))
+        {
+            return;
+        }
+        self.absence_cap_warned_at = Some(now);
+        log::warn!(
+            "Absence correlation caps reached: {} absence hit(s) refused or pending \
+             obligation(s) evicted; raise max_absence_entries, the per-tenant \
+             correlation quota, or rsigma.max_group_entries",
+            std::mem::take(&mut self.absence_cap_warn_pending),
+        );
+    }
+
+    /// Rebuild this group's deadline-index entry from its current state.
+    fn refresh_absence_index(&mut self, key: &StateKey) {
+        match self.earliest_absence_fire(key) {
+            Some(fire_at) => self.index_set(key, fire_at),
+            None => self.index_clear(key),
+        }
+    }
+
+    /// Drop an absence group after its deadman fired. When the correlation
+    /// suppresses, its `last_alert` entry stays so suppression survives until
+    /// the next heartbeat re-arms it.
+    fn drop_absence_group(&mut self, key: &StateKey) {
+        self.state.remove(key);
+        self.note_tenant_removal(key);
+        self.event_buffers.remove(key);
+        self.event_ref_buffers.remove(key);
+        self.index_clear(key);
+        let suppress = self
+            .correlations
+            .get(key.corr_idx)
+            .and_then(|correlation| correlation.suppress_secs)
+            .or(self.config.suppress);
+        if suppress.is_none() {
+            self.last_alert.remove(key);
+        }
+    }
+
+    /// Fire one due obligation and chain its result into parent correlations.
+    fn fire_obligation(
+        &mut self,
+        key: &StateKey,
+        obligation: &Obligation,
+        out: &mut Vec<(EvaluationResult, usize)>,
+    ) {
+        self.absence_counters.fired += 1;
+
+        let absence = self
+            .correlations
+            .get(key.corr_idx)
+            .and_then(|correlation| correlation.absence.as_ref());
+        let missing = absence
+            .map(|absence| absence.negated.clone())
+            .unwrap_or_default();
+        let ordered = self
+            .correlations
+            .get(key.corr_idx)
+            .is_some_and(|c| c.correlation_type == CorrelationType::TemporalOrdered);
+        let tumbling = self
+            .correlations
+            .get(key.corr_idx)
+            .is_some_and(|c| c.window_mode == WindowMode::Tumbling);
+        let window_start = if tumbling {
+            obligation.key
+        } else if ordered {
+            obligation.s_min
+        } else {
+            obligation.cancel_lo
+        };
+        let detail = AbsenceDetail {
+            missing,
+            window_start,
+            deadline: obligation.deadline,
+        };
+        let emission = Emission {
+            agg_value: obligation.positives as f64,
+            alert_ts: obligation.deadline,
+            report: ReportRange::Between(obligation.s_min, obligation.s_max),
+            absence: Some(detail),
+        };
+
+        let fired = self.emit_fired(key, emission);
+        if let Some(state) = self.state.get_mut(key)
+            && let WindowState::Absence {
+                obligations,
+                last_fired,
+                ..
+            } = state
+        {
+            obligations.retain(|pending| pending.key != obligation.key);
+            *last_fired = Some((obligation.cancel_lo, obligation.deadline));
+        }
+        if let Some(fired) = fired {
+            let mut chained = Vec::new();
+            let mut chained_indices = Vec::new();
+            self.chain_correlations(
+                std::slice::from_ref(&fired.result),
+                &[fired.corr_idx],
+                vec![fired.retained],
+                obligation.deadline,
+                &mut chained,
+                &mut chained_indices,
+            );
+            out.push((fired.result, fired.corr_idx));
+            out.extend(chained.into_iter().zip(chained_indices));
+        }
+    }
+
+    /// Fire every due obligation and deadman of `tenant` whose `fire_at` is
+    /// strictly before `before`, in deadline order.
+    fn fire_due(
+        &mut self,
+        tenant: Option<&TenantId>,
+        before: i64,
+    ) -> Vec<(EvaluationResult, usize)> {
+        if self.retention_dirty {
+            self.refresh_retention();
+        }
+        let tenant_key = tenant.cloned();
+        let mut out = Vec::new();
+        // The group's entry stays in the index while it fires, so a result
+        // chained into an absence parent sees the true pending count. Firing
+        // removes every due obligation or drops the group, so the refresh at
+        // the end of each pass moves the entry past `fire_at` or clears it.
+        while let Some((fire_at, group, corr_idx)) = self
+            .deadlines
+            .get(&tenant_key)
+            .and_then(|set| set.iter().next().cloned())
+        {
+            if fire_at >= before {
+                break;
+            }
+            let key = StateKey {
+                tenant: tenant_key.clone(),
+                corr_idx,
+                group_key: group,
+            };
+
+            let grace = self.absence_grace(corr_idx);
+            let mut due_obligations: Vec<Obligation> = match self.state.get(&key) {
+                Some(WindowState::Absence { obligations, .. }) => obligations
+                    .iter()
+                    .filter(|obligation| obligation.deadline.saturating_add(grace as i64) < before)
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            };
+            due_obligations.sort_by_key(|obligation| obligation.deadline);
+
+            let deadman_due = match self.state.get(&key) {
+                Some(WindowState::Absence {
+                    deadman: Some(deadman),
+                    ..
+                }) => deadman.deadline.saturating_add(grace as i64) < before,
+                _ => false,
+            };
+
+            if due_obligations.is_empty() && !deadman_due {
+                self.refresh_absence_index(&key);
+                continue;
+            }
+
+            for obligation in due_obligations {
+                let still_pending = match self.state.get(&key) {
+                    Some(WindowState::Absence { obligations, .. }) => obligations
+                        .iter()
+                        .any(|pending| pending.key == obligation.key),
+                    _ => false,
+                };
+                if still_pending {
+                    self.fire_obligation(&key, &obligation, &mut out);
+                }
+            }
+
+            if deadman_due {
+                let deadman = match self.state.get(&key) {
+                    Some(WindowState::Absence {
+                        deadman: Some(deadman),
+                        ..
+                    }) => Some(deadman.clone()),
+                    _ => None,
+                };
+                if let Some(deadman) = deadman {
+                    self.absence_counters.fired += 1;
+                    let missing = self
+                        .correlations
+                        .get(corr_idx)
+                        .and_then(|correlation| correlation.absence.as_ref())
+                        .map(|absence| absence.negated.clone())
+                        .unwrap_or_default();
+                    let emission = Emission {
+                        agg_value: 0.0,
+                        alert_ts: deadman.deadline,
+                        report: ReportRange::Between(
+                            deadman.last_heartbeat,
+                            deadman.last_heartbeat,
+                        ),
+                        absence: Some(AbsenceDetail {
+                            missing,
+                            window_start: deadman.last_heartbeat,
+                            deadline: deadman.deadline,
+                        }),
+                    };
+                    let fired = self.emit_fired(&key, emission);
+                    if let Some(fired) = fired {
+                        let mut chained = Vec::new();
+                        let mut chained_indices = Vec::new();
+                        self.chain_correlations(
+                            std::slice::from_ref(&fired.result),
+                            &[fired.corr_idx],
+                            vec![fired.retained],
+                            deadman.deadline,
+                            &mut chained,
+                            &mut chained_indices,
+                        );
+                        out.push((fired.result, fired.corr_idx));
+                        out.extend(chained.into_iter().zip(chained_indices));
+                    }
+                    self.drop_absence_group(&key);
+                }
+            }
+            self.refresh_absence_index(&key);
+        }
+        if self.last_alert_reclaimed_at.is_none_or(|at| before > at) {
+            self.last_alert_reclaimed_at = Some(before);
+            self.reclaim_last_alert(self.high_water);
+        }
+        out
+    }
+
+    /// Verify that the tenant deadline index matches the live absence state.
+    #[cfg(test)]
+    fn assert_absence_index_consistent(&self) {
+        for (tenant, set) in &self.deadlines {
+            for (fire_at, group, corr_idx) in set {
+                let key = StateKey {
+                    tenant: tenant.clone(),
+                    corr_idx: *corr_idx,
+                    group_key: group.clone(),
+                };
+                let state = self.state.get(&key).expect("index entry has state");
+                assert!(state.absence_pending());
+                assert_eq!(
+                    self.earliest_absence_fire(&key),
+                    Some(*fire_at),
+                    "index fire_at must be the group's earliest"
+                );
+                assert_eq!(
+                    self.deadline_of.get(&key),
+                    Some(fire_at),
+                    "deadline_of must point at the group's index entry"
+                );
+            }
+        }
+        let indexed: usize = self.deadlines.values().map(BTreeSet::len).sum();
+        assert_eq!(
+            self.deadline_of.len(),
+            indexed,
+            "deadline_of and the index must hold the same groups"
+        );
+        assert_eq!(
+            self.deadline_of.len(),
+            self.state.values().filter(|s| s.absence_pending()).count(),
+            "every pending group is indexed once"
+        );
+        for (key, state) in &self.state {
+            if state.absence_pending() {
+                let set = self
+                    .deadlines
+                    .get(&key.tenant)
+                    .expect("pending group has a tenant index");
+                assert!(
+                    set.iter()
+                        .any(|(_, group, corr)| group == &key.group_key && *corr == key.corr_idx),
+                    "pending group must have an index entry"
+                );
+            }
+        }
     }
 
     /// Events or references a correlation reports for one group: the newest
@@ -1338,6 +2407,47 @@ impl<L> CorrelationEngine<L> {
                     buf.newest_refs(cap)
                 } else if let Some(buf) = self.event_buffers.get(key) {
                     buf.newest_refs(cap)
+                } else {
+                    Default::default()
+                };
+                ReportedEvents {
+                    events: None,
+                    event_refs: Some(refs),
+                    event_sources: Some(sources),
+                }
+            }
+            CorrelationEventMode::None => ReportedEvents::default(),
+        }
+    }
+
+    /// Like [`reported_events`](Self::reported_events) but keeps only the
+    /// newest `cap` entries whose timestamps fall in `[lo, hi]`.
+    fn reported_events_between(
+        &self,
+        key: &StateKey,
+        mode: CorrelationEventMode,
+        cap: usize,
+        lo: i64,
+        hi: i64,
+    ) -> ReportedEvents {
+        match mode {
+            CorrelationEventMode::Full => {
+                let (events, sources) = self
+                    .event_buffers
+                    .get(key)
+                    .map(|buf| buf.newest_events_between(cap, lo, hi))
+                    .unwrap_or_default();
+                ReportedEvents {
+                    events: Some(events),
+                    event_refs: None,
+                    event_sources: Some(sources),
+                }
+            }
+            CorrelationEventMode::Refs => {
+                let (refs, sources) = if let Some(buf) = self.event_ref_buffers.get(key) {
+                    buf.newest_refs_between(cap, lo, hi)
+                } else if let Some(buf) = self.event_buffers.get(key) {
+                    buf.newest_refs_between(cap, lo, hi)
                 } else {
                     Default::default()
                 };
@@ -1596,17 +2706,16 @@ impl<L> CorrelationEngine<L> {
                     timespan,
                     window_mode,
                     gap_secs,
-                    level,
-                    suppress_secs,
-                    action,
-                    event_mode,
-                    max_events,
                     max_group_entries,
                     group_key,
+                    contribution,
                 ) = {
                     let corr = &self.correlations[corr_idx];
-                    let Some(group_key) = GroupKey::from_pairs(&group_key_pairs, &corr.group_by)
-                    else {
+                    let Some(group_key) = GroupKey::from_child_pairs(
+                        &group_key_pairs,
+                        &corr.group_by,
+                        &[fired_ref.as_str()],
+                    ) else {
                         continue;
                     };
                     (
@@ -1614,17 +2723,37 @@ impl<L> CorrelationEngine<L> {
                         corr.timespan_secs,
                         corr.window_mode,
                         corr.gap_secs,
-                        corr.level,
-                        corr.suppress_secs.or(self.config.suppress),
-                        corr.action.unwrap_or(self.config.action_on_match),
-                        corr.event_mode
-                            .unwrap_or(self.config.correlation_event_mode),
-                        corr.max_events
-                            .unwrap_or(self.config.max_correlation_events),
-                        corr.max_group_entries.or(self.config.max_group_entries),
+                        corr.max_group_entries
+                            .or(self.config.max_group_entries)
+                            .unwrap_or_else(|| default_group_cap(corr)),
                         group_key,
+                        chained_contribution(corr, &group_key_pairs),
                     )
                 };
+                if self.correlations[corr_idx].absence.is_some() {
+                    let (entries, via) = match slot {
+                        Some(slot) => {
+                            let (entries, via) = &retained[slot];
+                            (Some(entries), via.as_ref())
+                        }
+                        None => (None, None),
+                    };
+                    self.apply_absence_hit(
+                        corr_idx,
+                        ts,
+                        tenant.as_ref(),
+                        &group_key,
+                        &fired_ref,
+                        None,
+                        0,
+                        None,
+                        entries,
+                        via,
+                        out,
+                    );
+                    continue;
+                }
+
                 let state_key = StateKey {
                     tenant: tenant.clone(),
                     corr_idx,
@@ -1633,9 +2762,12 @@ impl<L> CorrelationEngine<L> {
                 let is_new = !self.state.contains_key(&state_key);
                 if is_new
                     && let Some(cap) = self.config.max_state_entries_per_tenant
-                    && self.tenant_len(&state_key.tenant) >= cap
+                    && self
+                        .tenant_len(&state_key.tenant)
+                        .saturating_sub(self.tenant_absence_pending(&state_key.tenant))
+                        >= cap
                 {
-                    self.evict_tenant(tenant.as_ref(), ts);
+                    self.evict_tenant(tenant.as_ref(), ts, false);
                 }
                 if is_new {
                     self.note_tenant_insert(&state_key);
@@ -1645,9 +2777,10 @@ impl<L> CorrelationEngine<L> {
                     .entry(state_key.clone())
                     .or_insert_with(|| WindowState::new_for(corr_type));
 
-                // Late arrivals in an earlier tumbling bucket are discarded.
-                // A tumbling or session reset clears the parent's buffers in
-                // sync with its window state, as on the direct path.
+                // Arrivals older than the window they would join are
+                // discarded. A tumbling or session reset clears the parent's
+                // buffers in sync with its window state, as on the direct path.
+                let cutoff = sliding_cutoff(state, ts, timespan);
                 let decision = apply_window_open(state, ts, timespan, window_mode, gap_secs);
                 if decision == WindowDecision::Discard {
                     continue;
@@ -1661,40 +2794,39 @@ impl<L> CorrelationEngine<L> {
                     }
                 }
 
-                match corr_type {
-                    CorrelationType::EventCount => {
-                        state.push_event_count(ts);
-                    }
-                    CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
+                match (corr_type, contribution) {
+                    (CorrelationType::Temporal | CorrelationType::TemporalOrdered, _) => {
                         state.push_temporal(ts, &fired_ref);
                     }
-                    _ => {
-                        state.push_event_count(ts);
-                    }
+                    (_, Contribution::Value(value)) => state.push_value_count(ts, &value),
+                    (_, Contribution::Numeric(n)) => state.push_numeric(ts, n),
+                    (_, Contribution::Count) => state.push_event_count(ts),
+                    (_, Contribution::Missing) => {}
                 }
 
                 // Same per-group cap as the direct path; session windows
                 // keep the span anchor.
-                if let Some(cap) = max_group_entries {
-                    state.truncate_oldest(cap, window_mode == WindowMode::Session);
-                }
+                let dropped =
+                    state.truncate_oldest(max_group_entries, window_mode == WindowMode::Session);
 
                 // `self.state` and `self.correlations` are disjoint fields, so
                 // the mutable state borrow and this read coexist.
                 let corr = &self.correlations[corr_idx];
+                self.window_truncations
+                    .record(corr, max_group_entries, dropped, ts);
                 let fired = state.check_condition(
                     &corr.condition,
                     corr_type,
                     &corr.rule_refs,
                     corr.extended_expr.as_ref(),
                 );
+                let reference = state.latest_timestamp().map_or(ts, |latest| latest.max(ts));
 
                 if let Some(slot) = slot {
                     let (entries, via) = &retained[slot];
                     self.merge_retained(&state_key, entries, via.as_ref());
                 }
                 if window_mode == WindowMode::Sliding {
-                    let cutoff = ts - timespan as i64;
                     if let Some(buf) = self.event_buffers.get_mut(&state_key) {
                         buf.evict(cutoff);
                     }
@@ -1704,63 +2836,23 @@ impl<L> CorrelationEngine<L> {
                 }
 
                 if let Some(agg_value) = fired {
-                    let alert_key = state_key;
-                    let suppressed = if let Some(suppress) = suppress_secs {
-                        self.last_alert
-                            .get(&alert_key)
-                            .is_some_and(|&last_ts| (ts - last_ts) < suppress as i64)
-                    } else {
-                        false
+                    let emission = Emission {
+                        agg_value,
+                        alert_ts: reference,
+                        report: ReportRange::Window,
+                        absence: None,
                     };
-                    if suppressed {
+                    let fired_group_key = group_key.to_pairs(&self.correlations[corr_idx].group_by);
+                    let Some(fired) = self.emit_fired(&state_key, emission) else {
                         continue;
-                    }
-
-                    let reported = self.reported_events(&alert_key, event_mode, max_events);
-                    let next_slot = self.capture_retained(&alert_key).map(|entries| {
+                    };
+                    let next_slot = fired.retained.map(|entries| {
                         next_retained.push((entries, self.retention[corr_idx].stable_id.clone()));
                         next_retained.len() - 1
                     });
-
-                    let corr = &self.correlations[corr_idx];
-                    let fired_group_key = group_key.to_pairs(&corr.group_by);
-                    let result = EvaluationResult {
-                        header: RuleHeader {
-                            rule_title: corr.title.clone(),
-                            rule_id: corr.id.clone(),
-                            tenant_id: tenant.clone(),
-                            level,
-                            tags: corr.tags.clone(),
-                            custom_attributes: corr.custom_attributes.clone(),
-                            enrichments: None,
-                            ruleset: None,
-                        },
-                        body: ResultBody::Correlation(CorrelationBody {
-                            correlation_type: corr_type,
-                            group_key: fired_group_key.clone(),
-                            aggregated_value: agg_value,
-                            timespan_secs: timespan,
-                            events: reported.events,
-                            event_refs: reported.event_refs,
-                            event_sources: reported.event_sources,
-                        }),
-                    };
-                    next_pending.push((corr_idx, fired_group_key, tenant.clone(), next_slot));
-                    out.push(result);
-                    out_indices.push(corr_idx);
-                    self.last_alert.insert(alert_key.clone(), ts);
-
-                    if action == CorrelationAction::Reset {
-                        if let Some(state) = self.state.get_mut(&alert_key) {
-                            state.clear();
-                        }
-                        if let Some(buf) = self.event_buffers.get_mut(&alert_key) {
-                            buf.clear();
-                        }
-                        if let Some(buf) = self.event_ref_buffers.get_mut(&alert_key) {
-                            buf.clear();
-                        }
-                    }
+                    next_pending.push((fired.corr_idx, fired_group_key, tenant.clone(), next_slot));
+                    out.push(fired.result);
+                    out_indices.push(fired.corr_idx);
                 }
             }
 
@@ -1806,6 +2898,9 @@ impl<L> CorrelationEngine<L> {
     // =========================================================================
 
     /// Manually evict all expired state entries.
+    ///
+    /// `now_secs` is floored at the newest event time correlation has
+    /// accepted, so an earlier value never keeps expired state alive.
     pub fn evict_expired(&mut self, now_secs: i64) {
         self.evict_all(now_secs);
     }
@@ -1837,6 +2932,7 @@ impl<L> CorrelationEngine<L> {
 
     /// Remove one state entry and every sidecar keyed by it.
     fn remove_state_entry(&mut self, key: &StateKey) -> bool {
+        self.index_clear(key);
         let existed = self.state.remove(key).is_some();
         if existed {
             self.note_tenant_removal(key);
@@ -1849,7 +2945,16 @@ impl<L> CorrelationEngine<L> {
 
     /// Evict one tenant's expired entries, then its stalest entries down to 90%
     /// of the configured per-tenant cap. Returns how many entries were removed.
-    fn evict_tenant(&mut self, tenant: Option<&TenantId>, now_secs: i64) -> usize {
+    ///
+    /// Pending absence groups are never evicted. With `counts_pending` they
+    /// still count toward the cap, to make room for a new absence group;
+    /// without it only the tenant's other entries count.
+    fn evict_tenant(
+        &mut self,
+        tenant: Option<&TenantId>,
+        now_secs: i64,
+        counts_pending: bool,
+    ) -> usize {
         let Some(cap) = self.config.max_state_entries_per_tenant else {
             return 0;
         };
@@ -1872,7 +2977,7 @@ impl<L> CorrelationEngine<L> {
                 let timespan = correlation.timespan_secs as i64;
                 match correlation.window_mode {
                     WindowMode::Sliding => {
-                        state.evict(now_secs - timespan);
+                        state.evict(now_secs - timespan, timespan as u64);
                     }
                     mode @ (WindowMode::Tumbling | WindowMode::Session) => {
                         let staleness = if mode == WindowMode::Session {
@@ -1884,7 +2989,7 @@ impl<L> CorrelationEngine<L> {
                             .latest_timestamp()
                             .is_some_and(|last| now_secs - last > staleness)
                         {
-                            state.clear();
+                            state.clear_window();
                         }
                     }
                 }
@@ -1894,13 +2999,17 @@ impl<L> CorrelationEngine<L> {
                 self.note_tenant_removal(key);
                 self.event_buffers.remove(key);
                 self.event_ref_buffers.remove(key);
+                self.index_clear(key);
                 evicted += 1;
             }
         }
 
         // Stalest phase: at the cap, drop the tenant's stalest windows down to
         // 90% of it, and at least one.
-        let count = self.tenant_len(&tenant_key);
+        let mut count = self.tenant_len(&tenant_key);
+        if !counts_pending {
+            count = count.saturating_sub(self.tenant_absence_pending(&tenant_key));
+        }
         if count >= cap {
             let target = cap * 9 / 10;
             let excess = count.saturating_sub(target);
@@ -1910,9 +3019,11 @@ impl<L> CorrelationEngine<L> {
                 .into_iter()
                 .flatten()
                 .filter_map(|key| {
-                    self.state
-                        .get(key)
-                        .map(|state| (key, state.latest_timestamp().unwrap_or(i64::MIN)))
+                    let state = self.state.get(key)?;
+                    if state.absence_pending() {
+                        return None;
+                    }
+                    Some((key, state.latest_timestamp().unwrap_or(i64::MIN)))
                 })
                 .collect();
             if excess < by_staleness.len() {
@@ -1935,7 +3046,12 @@ impl<L> CorrelationEngine<L> {
     }
 
     /// Evict expired entries and remove empty states.
+    ///
+    /// `now_secs` is floored at the newest accepted event time, so a late
+    /// event that triggers eviction neither keeps stale state alive nor makes
+    /// recent alerts look like they lie in the future.
     fn evict_all(&mut self, now_secs: i64) {
+        let now_secs = now_secs.max(self.high_water);
         // Phase 1: Time-based eviction — remove entries outside their correlation
         // window. Eviction is window-mode aware:
         //
@@ -1946,18 +3062,26 @@ impl<L> CorrelationEngine<L> {
         //   whole group once it is stale (no event within its bucket span /
         //   session gap), which is exactly the point at which the next arrival
         //   would reset it anyway.
-        let specs: Vec<(u64, WindowMode, Option<u64>)> = self
+        let specs: Vec<(u64, WindowMode, Option<u64>, u64)> = self
             .correlations
             .iter()
-            .map(|c| (c.timespan_secs, c.window_mode, c.gap_secs))
+            .enumerate()
+            .map(|(idx, c)| {
+                (
+                    c.timespan_secs,
+                    c.window_mode,
+                    c.gap_secs,
+                    self.absence_grace(idx),
+                )
+            })
             .collect();
 
         let mut removed_keys = Vec::new();
         self.state.retain(|key, state| {
-            if let Some(&(timespan, mode, gap)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, gap, _)) = specs.get(key.corr_idx) {
                 match mode {
                     WindowMode::Sliding => {
-                        state.evict(now_secs - timespan as i64);
+                        state.evict(now_secs - timespan as i64, timespan);
                     }
                     WindowMode::Tumbling | WindowMode::Session => {
                         let staleness = if mode == WindowMode::Session {
@@ -1969,7 +3093,7 @@ impl<L> CorrelationEngine<L> {
                             .latest_timestamp()
                             .is_some_and(|last| now_secs - last > staleness)
                         {
-                            state.clear();
+                            state.clear_window();
                         }
                     }
                 }
@@ -1983,6 +3107,7 @@ impl<L> CorrelationEngine<L> {
         });
         for key in removed_keys {
             self.note_tenant_removal(&key);
+            self.index_clear(&key);
         }
 
         // Evict event buffers in sync with window state: sliding buffers trim by
@@ -1990,9 +3115,9 @@ impl<L> CorrelationEngine<L> {
         // window state (dropped above when the group went stale).
         let state = &self.state;
         self.event_buffers.retain(|key, buf| {
-            if let Some(&(timespan, mode, _)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, _, grace)) = specs.get(key.corr_idx) {
                 match mode {
-                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64),
+                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64 - grace as i64),
                     WindowMode::Tumbling | WindowMode::Session => {
                         if !state.contains_key(key) {
                             return false;
@@ -2003,9 +3128,9 @@ impl<L> CorrelationEngine<L> {
             !buf.is_empty()
         });
         self.event_ref_buffers.retain(|key, buf| {
-            if let Some(&(timespan, mode, _)) = specs.get(key.corr_idx) {
+            if let Some(&(timespan, mode, _, grace)) = specs.get(key.corr_idx) {
                 match mode {
-                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64),
+                    WindowMode::Sliding => buf.evict(now_secs - timespan as i64 - grace as i64),
                     WindowMode::Tumbling | WindowMode::Session => {
                         if !state.contains_key(key) {
                             return false;
@@ -2019,16 +3144,18 @@ impl<L> CorrelationEngine<L> {
         // Phase 2: Hard cap — if still over limit after time-based eviction (e.g.
         // high-cardinality traffic with long windows), drop the stalest entries
         // until we're at 90% capacity to avoid evicting on every single event.
-        if self.state.len() >= self.config.max_state_entries {
+        // Pending absence groups have their own cap and are not counted.
+        let windows = self.state.len().saturating_sub(self.absence_pending());
+        if windows >= self.config.max_state_entries {
             let target = self.config.max_state_entries * 9 / 10;
-            let excess = self.state.len() - target;
+            let excess = windows - target;
 
             log::warn!(
                 "Correlation state hard cap reached ({} entries, max {}); \
                  evicting {} stalest entries to {} (90% capacity). \
                  This indicates high-cardinality traffic; consider raising \
                  max_state_entries or shortening correlation windows.",
-                self.state.len(),
+                windows,
                 self.config.max_state_entries,
                 excess,
                 target,
@@ -2039,6 +3166,7 @@ impl<L> CorrelationEngine<L> {
             let mut by_staleness: Vec<_> = self
                 .state
                 .iter()
+                .filter(|(_, state)| !state.absence_pending())
                 .map(|(k, v)| (k, v.latest_timestamp().unwrap_or(i64::MIN)))
                 .collect();
             if excess < by_staleness.len() {
@@ -2051,13 +3179,24 @@ impl<L> CorrelationEngine<L> {
                 .collect();
 
             // Drop the stalest entries (and their associated event buffers)
+            self.cap_evictions += stalest.len() as u64;
             for key in stalest {
                 self.remove_state_entry(&key);
             }
         }
 
-        // Phase 3: Evict stale last_alert entries — remove if the suppress window
-        // has passed or if the corresponding window state no longer exists.
+        // Phase 3: Evict last_alert entries whose suppress window has passed.
+        self.reclaim_last_alert(now_secs);
+    }
+
+    /// Drop `last_alert` entries whose suppress window has passed.
+    ///
+    /// Each entry is measured against its own tenant's clock, so a tenant
+    /// running ahead neither ends another tenant's suppression early nor makes
+    /// its alerts look like they lie in the future. `now_secs` stands in for a
+    /// tenant without a clock. An alert after the reference counts as expired,
+    /// as in the suppression check, so it cannot outlive its window.
+    fn reclaim_last_alert(&mut self, now_secs: i64) {
         self.last_alert.retain(|key, &mut alert_ts| {
             let suppress = if key.corr_idx < self.correlations.len() {
                 self.correlations[key.corr_idx]
@@ -2067,7 +3206,8 @@ impl<L> CorrelationEngine<L> {
             } else {
                 0
             };
-            (now_secs - alert_ts) < suppress as i64
+            let reference = self.clocks.get(&key.tenant).copied().unwrap_or(now_secs);
+            suppression_active(alert_ts, reference, suppress)
         });
     }
 
@@ -2084,6 +3224,134 @@ impl<L> CorrelationEngine<L> {
     /// Number of correlation rules loaded.
     pub fn correlation_rule_count(&self) -> usize {
         self.correlations.len()
+    }
+
+    /// Whether at least one correlation uses deferred absence semantics.
+    pub fn has_absence_correlations(&self) -> bool {
+        self.absence_compiled
+    }
+
+    /// Number of absence groups with a pending obligation or an armed deadman.
+    pub fn absence_pending(&self) -> usize {
+        self.deadline_of.len()
+    }
+
+    /// The tenant's event-time clock, or `None` when it has not advanced.
+    pub fn clock(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        self.clocks.get(&tenant.cloned()).copied()
+    }
+
+    /// Whether the tenant's latest event took the wall-clock timestamp
+    /// fallback, so only real time moves its absence deadlines forward.
+    pub fn follows_wall_clock(&self, tenant: Option<&TenantId>) -> bool {
+        self.wall_clock_tenants.contains(&tenant.cloned())
+    }
+
+    /// Every tenant clock, untenanted last.
+    pub fn clocks(&self) -> Vec<(Option<TenantId>, i64)> {
+        let mut clocks: Vec<(Option<TenantId>, i64)> = self
+            .clocks
+            .iter()
+            .map(|(tenant, clock)| (tenant.clone(), *clock))
+            .collect();
+        clocks.sort_by(|a, b| a.0.cmp(&b.0));
+        clocks
+    }
+
+    /// Tenants with a non-empty absence deadline index.
+    pub fn absence_tenants(&self) -> Vec<Option<TenantId>> {
+        let mut tenants: Vec<Option<TenantId>> = self
+            .deadlines
+            .iter()
+            .filter(|(_, set)| !set.is_empty())
+            .map(|(tenant, _)| tenant.clone())
+            .collect();
+        tenants.sort();
+        tenants
+    }
+
+    /// Advance a tenant's event-time clock to `to_secs` and fire every deadline
+    /// that passes. Monotonic: a value that does not move the clock forward is
+    /// a no-op returning nothing, and so is any call while no absence
+    /// correlation is loaded.
+    pub fn advance_clock(
+        &mut self,
+        tenant: Option<&TenantId>,
+        to_secs: i64,
+    ) -> Vec<EvaluationResult> {
+        if !self.absence_compiled {
+            return Vec::new();
+        }
+        let tenant_key = tenant.cloned();
+        if self
+            .clocks
+            .get(&tenant_key)
+            .is_some_and(|&clock| to_secs <= clock)
+        {
+            return Vec::new();
+        }
+        self.clocks.insert(tenant_key, to_secs);
+        let fired = self.fire_due(tenant, to_secs);
+        self.visible_correlations(fired)
+    }
+
+    /// Fire every pending obligation for every tenant, regardless of the clock.
+    /// Armed deadmen are left in place: they fire only when the clock passes
+    /// their deadline during the input.
+    pub fn finalize(&mut self) -> Vec<EvaluationResult> {
+        if self.retention_dirty {
+            self.refresh_retention();
+        }
+        let mut due: Vec<(i64, StateKey, Obligation)> = Vec::new();
+        for (key, state) in &self.state {
+            if let WindowState::Absence { obligations, .. } = state {
+                let grace = self.absence_grace(key.corr_idx);
+                for obligation in obligations {
+                    due.push((
+                        obligation.deadline.saturating_add(grace as i64),
+                        key.clone(),
+                        obligation.clone(),
+                    ));
+                }
+            }
+        }
+        due.sort_by_key(|(fire_at, _, _)| *fire_at);
+
+        let mut fired = Vec::new();
+        for (_, key, obligation) in due {
+            let still_pending = match self.state.get(&key) {
+                Some(WindowState::Absence { obligations, .. }) => obligations
+                    .iter()
+                    .any(|pending| pending.key == obligation.key),
+                _ => false,
+            };
+            if still_pending {
+                self.fire_obligation(&key, &obligation, &mut fired);
+            }
+        }
+
+        let pending: Vec<StateKey> = self
+            .state
+            .iter()
+            .filter(|(_, state)| state.absence_pending())
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.deadlines.clear();
+        self.deadline_of.clear();
+        for key in pending {
+            self.refresh_absence_index(&key);
+        }
+        self.visible_correlations(fired)
+    }
+
+    /// Drain the absence outcome counters.
+    pub fn take_absence_counters(&mut self) -> AbsenceCounters {
+        std::mem::take(&mut self.absence_counters)
+    }
+
+    /// Set the cap on absence groups with pending deadlines.
+    pub fn set_max_absence_entries(&mut self, max: usize) {
+        self.config.max_absence_entries = max;
     }
 
     /// Number of active event buffers (for monitoring).
@@ -2107,6 +3375,12 @@ impl<L> CorrelationEngine<L> {
     /// Access the inner stateless engine.
     pub fn engine(&self) -> &Engine<L> {
         &self.engine
+    }
+
+    /// Forward to [`crate::Engine::rules_with_runtime_placeholders`] on the
+    /// inner detection engine.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        self.engine.rules_with_runtime_placeholders()
     }
 
     /// Resolve a rule key (an id, or a title for a rule without one) to the
@@ -2176,8 +3450,24 @@ impl<L> CorrelationEngine<L> {
                 .push((key.group_key.clone(), buf.clone()));
         }
 
+        for (tenant, clock) in &self.clocks {
+            by_tenant
+                .entry(tenant.clone())
+                .or_insert_with(|| TenantStateSnapshot::empty(tenant.clone()))
+                .clock = Some(*clock);
+        }
+
+        // Version 3 carries absence state and clocks; a deployment without
+        // absence rules keeps writing version 2 so older binaries can read it.
+        let has_absence = self
+            .state
+            .values()
+            .any(|state| matches!(state, WindowState::Absence { .. }))
+            || !self.clocks.is_empty();
+        let version = if has_absence { SNAPSHOT_VERSION } else { 2 };
+
         CorrelationSnapshot {
-            version: SNAPSHOT_VERSION,
+            version,
             windows: HashMap::new(),
             last_alert: HashMap::new(),
             event_buffers: HashMap::new(),
@@ -2204,7 +3494,7 @@ impl<L> CorrelationEngine<L> {
     /// Like [`import_state`](Self::import_state), returning the counts of
     /// restored and discarded entries.
     ///
-    /// Accepts versions 1 and 2. Attribution follows
+    /// Accepts versions 1, 2, and 3. Attribution follows
     /// [`CorrelationConfig::require_tenant`]: with it set, untenanted entries
     /// are discarded; without it, tenanted entries are discarded. Returns
     /// `None` for an unknown version or a multi-ruleset snapshot that does not
@@ -2213,7 +3503,7 @@ impl<L> CorrelationEngine<L> {
         &mut self,
         mut snapshot: CorrelationSnapshot,
     ) -> Option<ImportStats> {
-        if !matches!(snapshot.version, 1 | 2) {
+        if !matches!(snapshot.version, 1..=3) {
             return None;
         }
         if !snapshot.rulesets.is_empty() {
@@ -2226,6 +3516,10 @@ impl<L> CorrelationEngine<L> {
         let id_to_idx = self.build_id_to_index_map();
         let require_tenant = self.config.require_tenant;
         let mut stats = ImportStats::default();
+        // Restored timestamps get the same wall-clock bound as live events.
+        self.wall_clock = self.wall_clock.max(Utc::now().timestamp());
+        let clamp_to = self.wall_clock;
+        let drop_after = clamp_to.saturating_add(skew_secs(self.config.max_future_skew));
 
         let mut tenant_states = std::mem::take(&mut snapshot.tenants);
         // The version 1 top-level maps are the untenanted bucket.
@@ -2235,11 +3529,16 @@ impl<L> CorrelationEngine<L> {
             last_alert: snapshot.last_alert,
             event_buffers: snapshot.event_buffers,
             event_ref_buffers: snapshot.event_ref_buffers,
+            clock: None,
         });
+
+        let mut dropped_groups: HashSet<(String, GroupKey)> = HashSet::new();
+        let mut dropped_kind = 0usize;
 
         for tenant_state in tenant_states {
             let entries = tenant_state.window_entries();
             let tenant = tenant_state.tenant;
+            let clock = tenant_state.clock;
             let keep = if require_tenant {
                 tenant.is_some()
             } else {
@@ -2254,9 +3553,41 @@ impl<L> CorrelationEngine<L> {
                 continue;
             }
 
+            if let Some(clock) = clock
+                && self.absence_compiled
+            {
+                // A live clock never passes the wall clock, so a restored one
+                // from a host whose clock ran ahead gets the same bound.
+                let clock = clock.min(clamp_to);
+                let entry = self.clocks.entry(tenant.clone()).or_insert(clock);
+                *entry = (*entry).max(clock);
+            }
+
             for (corr_id, groups) in tenant_state.windows {
                 if let Some(&idx) = id_to_idx.get(&corr_id) {
-                    for (gk, ws) in groups {
+                    let corr_is_absence = self
+                        .correlations
+                        .get(idx)
+                        .is_some_and(|correlation| correlation.absence.is_some());
+                    for (gk, mut ws) in groups {
+                        // A rule that switched between absence and non-absence
+                        // state cannot restore the other kind's window.
+                        let window_is_absence = matches!(ws, WindowState::Absence { .. });
+                        if window_is_absence != corr_is_absence {
+                            dropped_kind += 1;
+                            dropped_groups.insert((corr_id.clone(), gk));
+                            continue;
+                        }
+                        let had_entries = !ws.is_empty();
+                        ws.bound_restored(clamp_to, drop_after);
+                        match ws.latest_timestamp() {
+                            Some(latest) => self.high_water = self.high_water.max(latest),
+                            None if had_entries && !ws.absence_pending() => {
+                                stats.discarded_future += 1;
+                                continue;
+                            }
+                            None => {}
+                        }
                         let key = StateKey {
                             tenant: tenant.clone(),
                             corr_idx: idx,
@@ -2273,13 +3604,16 @@ impl<L> CorrelationEngine<L> {
             for (corr_id, groups) in tenant_state.last_alert {
                 if let Some(&idx) = id_to_idx.get(&corr_id) {
                     for (gk, ts) in groups {
+                        if ts > drop_after {
+                            continue;
+                        }
                         self.last_alert.insert(
                             StateKey {
                                 tenant: tenant.clone(),
                                 corr_idx: idx,
                                 group_key: gk,
                             },
-                            ts,
+                            ts.min(clamp_to),
                         );
                     }
                 }
@@ -2287,7 +3621,14 @@ impl<L> CorrelationEngine<L> {
 
             for (corr_id, groups) in tenant_state.event_buffers {
                 if let Some(&idx) = id_to_idx.get(&corr_id) {
-                    for (gk, buf) in groups {
+                    for (gk, mut buf) in groups {
+                        if dropped_groups.contains(&(corr_id.clone(), gk.clone())) {
+                            continue;
+                        }
+                        buf.bound_restored(clamp_to, drop_after);
+                        if buf.is_empty() {
+                            continue;
+                        }
                         self.event_buffers.insert(
                             StateKey {
                                 tenant: tenant.clone(),
@@ -2302,7 +3643,14 @@ impl<L> CorrelationEngine<L> {
 
             for (corr_id, groups) in tenant_state.event_ref_buffers {
                 if let Some(&idx) = id_to_idx.get(&corr_id) {
-                    for (gk, buf) in groups {
+                    for (gk, mut buf) in groups {
+                        if dropped_groups.contains(&(corr_id.clone(), gk.clone())) {
+                            continue;
+                        }
+                        buf.bound_restored(clamp_to, drop_after);
+                        if buf.is_empty() {
+                            continue;
+                        }
                         self.event_ref_buffers.insert(
                             StateKey {
                                 tenant: tenant.clone(),
@@ -2316,7 +3664,25 @@ impl<L> CorrelationEngine<L> {
             }
         }
 
+        if dropped_kind > 0 {
+            log::info!(
+                "Dropped {dropped_kind} imported correlation group(s) whose rule now compiles to \
+                 the other state kind (absence vs. threshold)"
+            );
+        }
+
         self.resequence_imported_buffers();
+        let pending: Vec<StateKey> = self
+            .state
+            .iter()
+            .filter(|(_, state)| state.absence_pending())
+            .map(|(key, _)| key.clone())
+            .collect();
+        self.deadlines.clear();
+        self.deadline_of.clear();
+        for key in pending {
+            self.refresh_absence_index(&key);
+        }
 
         Some(stats)
     }
@@ -2370,6 +3736,83 @@ impl Default for CorrelationEngine {
 }
 
 /// Retention strength ordering: `full` over `refs` over `none`.
+/// Find a cycle in the graph given by `adj` with a depth-first search that
+/// keeps its path on the heap, so a reference chain of any length cannot
+/// overflow the stack. Returns the nodes of the first cycle found, starting
+/// and ending at the node the back edge points to.
+fn find_cycle(adj: &[Vec<usize>]) -> Option<Vec<usize>> {
+    const WHITE: u8 = 0;
+    const GRAY: u8 = 1;
+    const BLACK: u8 = 2;
+
+    let mut state = vec![WHITE; adj.len()];
+    // The current DFS path: each node with the index of its next edge.
+    let mut path: Vec<(usize, usize)> = Vec::new();
+    for start in 0..adj.len() {
+        if state[start] != WHITE {
+            continue;
+        }
+        state[start] = GRAY;
+        path.push((start, 0));
+        while let Some(top) = path.last_mut() {
+            let (node, edge) = *top;
+            let Some(&next) = adj[node].get(edge) else {
+                state[node] = BLACK;
+                path.pop();
+                continue;
+            };
+            top.1 += 1;
+            match state[next] {
+                WHITE => {
+                    state[next] = GRAY;
+                    path.push((next, 0));
+                }
+                GRAY => {
+                    let pos = path
+                        .iter()
+                        .position(|&(n, _)| n == next)
+                        .expect("gray nodes are on the path");
+                    let mut cycle: Vec<usize> = path[pos..].iter().map(|&(n, _)| n).collect();
+                    cycle.push(next);
+                    return Some(cycle);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// `max_future_skew` as a signed duration.
+fn skew_secs(skew: u64) -> i64 {
+    i64::try_from(skew).unwrap_or(i64::MAX)
+}
+
+/// Whether an alert at `reference` falls inside the suppression window opened
+/// by the previous alert at `last_alert`. A reference before the previous
+/// alert counts as expired: the window was cleared since, and treating it as
+/// open would suppress the group until its events catch up.
+fn suppression_active(last_alert: i64, reference: i64, suppress_secs: u64) -> bool {
+    let elapsed = reference.saturating_sub(last_alert);
+    elapsed >= 0 && elapsed < skew_secs(suppress_secs)
+}
+
+/// Entry cap for a correlation that sets none: [`DEFAULT_MAX_GROUP_ENTRIES`],
+/// raised for count types so the cap never saturates below a value the
+/// condition compares against. A count that stops at the cap could then never
+/// meet a `gte` above it, and would always pass an `lt` above it.
+fn default_group_cap(corr: &CompiledCorrelation) -> usize {
+    match corr.correlation_type {
+        CorrelationType::EventCount | CorrelationType::ValueCount => corr
+            .condition
+            .predicates
+            .iter()
+            .map(|&(_, threshold)| (threshold.max(0.0).ceil() as usize).saturating_add(1))
+            .fold(DEFAULT_MAX_GROUP_ENTRIES, usize::max),
+        _ => DEFAULT_MAX_GROUP_ENTRIES,
+    }
+}
+
 fn stronger_mode(a: CorrelationEventMode, b: CorrelationEventMode) -> CorrelationEventMode {
     match (a, b) {
         (CorrelationEventMode::Full, _) | (_, CorrelationEventMode::Full) => {
@@ -2442,8 +3885,12 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
 /// Build a composite distinct-key for `value_count` over one or more fields.
 ///
 /// Each field's value is rendered with [`value_to_string_for_count`] and the
-/// rendered parts are joined with `\u{1f}` (the ASCII Unit Separator), which
-/// is unlikely to occur in normal log data. If any field is missing or has a
+/// rendered parts are joined with `\u{1f}` (the ASCII Unit Separator). When a
+/// part itself contains `\u{1f}`, joining could shift text from one field into
+/// the next, so the key is instead `n + 1` separators followed by each part as
+/// `<byte length>:<part>`. A joined key holds exactly `n - 1` separators and a
+/// length-prefixed key at least `n + 2`, so the two forms never meet, and
+/// joined keys in persisted state stay valid. If any field is missing or has a
 /// type that does not produce a stable string representation, the event is
 /// excluded from the distinct count (return `None`), matching the historical
 /// single-field behavior.
@@ -2460,7 +3907,70 @@ fn composite_value_count_key(event: &impl Event, fields: &[String]) -> Option<St
         let rendered = value_to_string_for_count(&val)?;
         parts.push(rendered);
     }
-    Some(parts.join("\u{1f}"))
+    Some(join_value_count_parts(parts))
+}
+
+/// What a child correlation's firing adds to a parent's window.
+enum Contribution {
+    /// One firing, for `event_count` and temporal parents.
+    Count,
+    /// The distinct-count key of the parent's condition fields.
+    Value(String),
+    /// The numeric value of the parent's condition field.
+    Numeric(f64),
+    /// The child's group key lacks a field the parent aggregates, or its value
+    /// is not numeric.
+    Missing,
+}
+
+/// Take a value-aggregating parent's condition field values from a child
+/// firing's group-key pairs, the same way the direct path takes them from an
+/// event.
+fn chained_contribution(parent: &CompiledCorrelation, pairs: &[(String, String)]) -> Contribution {
+    let value_of = |field: &String| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == field)
+            .map(|(_, value)| value.clone())
+    };
+    let fields = parent.condition.field.as_deref().unwrap_or_default();
+    let found = match parent.correlation_type {
+        CorrelationType::EventCount
+        | CorrelationType::Temporal
+        | CorrelationType::TemporalOrdered => return Contribution::Count,
+        CorrelationType::ValueCount => match fields {
+            [field] => value_of(field).map(Contribution::Value),
+            _ => fields
+                .iter()
+                .map(value_of)
+                .collect::<Option<Vec<_>>>()
+                .map(|parts| Contribution::Value(join_value_count_parts(parts))),
+        },
+        CorrelationType::ValueSum
+        | CorrelationType::ValueAvg
+        | CorrelationType::ValuePercentile
+        | CorrelationType::ValueMedian => fields
+            .first()
+            .and_then(value_of)
+            .and_then(|value| value_to_f64_ev(&EventValue::Str(Cow::Owned(value))))
+            .map(Contribution::Numeric),
+    };
+    found.unwrap_or(Contribution::Missing)
+}
+
+/// Join rendered `value_count` parts into one distinct key; see
+/// [`composite_value_count_key`].
+fn join_value_count_parts(parts: Vec<String>) -> String {
+    if parts.iter().any(|part| part.contains('\u{1f}')) {
+        let mut key = "\u{1f}".repeat(parts.len() + 1);
+        for part in &parts {
+            key.push_str(&part.len().to_string());
+            key.push(':');
+            key.push_str(part);
+        }
+        return key;
+    }
+    parts.join("\u{1f}")
 }
 
 /// Convert an [`EventValue`] to f64 for numeric aggregation.

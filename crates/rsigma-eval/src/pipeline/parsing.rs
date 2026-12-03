@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use regex::Regex;
-use rsigma_parser::{SigmaString, SigmaValue};
+use rsigma_parser::{Modifier, SigmaString, SigmaValue};
 
 use crate::error::{EvalError, Result};
 
@@ -18,8 +18,8 @@ use super::sources::{
     STIX_OBSERVABLE_KEYS, SourceRef, SourceType, StixOptions, TaxiiAuthConfig, is_valid_source_id,
     scan_source_templates,
 };
-use super::transformations::Transformation;
-use super::{Pipeline, TransformationItem};
+use super::transformations::{Transformation, parse_condition_field, parse_number};
+use super::{ApplyModifiers, Pipeline, TransformationItem};
 
 // =============================================================================
 // YAML parsing
@@ -32,11 +32,53 @@ pub fn parse_pipeline(yaml: &str) -> Result<Pipeline> {
     parse_pipeline_value(&value)
 }
 
+/// Largest pipeline file [`parse_pipeline_file`] reads.
+pub const MAX_PIPELINE_FILE_BYTES: u64 = 1 << 20;
+
 /// Parse a pipeline from a YAML file.
+///
+/// The path must name a regular file (following symlinks) of at most
+/// [`MAX_PIPELINE_FILE_BYTES`]: a FIFO, a device such as `/dev/zero`, or a
+/// directory is refused without being read, so a pipeline path cannot make
+/// the caller block or read without end.
 pub fn parse_pipeline_file(path: &Path) -> Result<Pipeline> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| EvalError::Pipeline(format!("cannot read file: {e}")))?;
+    let content = read_pipeline_file(path)?;
     parse_pipeline(&content)
+}
+
+fn read_pipeline_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let cannot_read = |e: std::io::Error| EvalError::Pipeline(format!("cannot read file: {e}"));
+    let regular = |metadata: &std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err(EvalError::Pipeline("not a regular file".to_string()));
+        }
+        if metadata.len() > MAX_PIPELINE_FILE_BYTES {
+            return Err(EvalError::Pipeline(
+                "pipeline file larger than 1 MiB".to_string(),
+            ));
+        }
+        Ok(())
+    };
+    regular(&std::fs::metadata(path).map_err(cannot_read)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(cannot_read)?;
+    regular(&file.metadata().map_err(cannot_read)?)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PIPELINE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot_read)?;
+    if bytes.len() as u64 > MAX_PIPELINE_FILE_BYTES {
+        return Err(EvalError::Pipeline(
+            "pipeline file larger than 1 MiB".to_string(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        EvalError::Pipeline("cannot read file: stream did not contain valid UTF-8".to_string())
+    })
 }
 
 /// Parse a pipeline from a `yaml_serde::Value`.
@@ -57,6 +99,20 @@ fn parse_pipeline_value(value: &yaml_serde::Value) -> Result<Pipeline> {
         .unwrap_or(0) as i32;
 
     let vars = parse_vars(obj.get(ykey("vars")));
+
+    let apply_modifiers = match obj.get(ykey("apply_modifiers")) {
+        None => ApplyModifiers::default(),
+        Some(value) => match yaml_scalar_to_string(value).as_deref() {
+            Some("last") => ApplyModifiers::Last,
+            Some("first") => ApplyModifiers::First,
+            other => {
+                return Err(EvalError::Pipeline(format!(
+                    "unknown apply_modifiers '{}' (supported: first, last)",
+                    other.unwrap_or("<non-scalar>")
+                )));
+            }
+        },
+    };
 
     let transformations = if let Some(items) = obj.get(ykey("transformations")) {
         parse_transformation_items(items)?
@@ -92,6 +148,7 @@ fn parse_pipeline_value(value: &yaml_serde::Value) -> Result<Pipeline> {
         name,
         priority,
         vars,
+        apply_modifiers,
         transformations,
         finalizers,
         source_refs,
@@ -544,12 +601,24 @@ fn parse_transformation(obj: &yaml_serde::Mapping) -> Result<Transformation> {
         }
 
         "convert_type" => {
-            let target_type = obj
-                .get(ykey("target_type"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("str")
-                .to_string();
-            Ok(Transformation::ConvertType { target_type })
+            let target_type = match obj.get(ykey("target_type")) {
+                None => "str",
+                Some(value) => match value.as_str() {
+                    Some(
+                        t @ ("str" | "string" | "num" | "int" | "integer" | "float" | "bool"
+                        | "boolean"),
+                    ) => t,
+                    _ => {
+                        return Err(EvalError::Pipeline(format!(
+                            "invalid convert_type 'target_type' {value:?}; expected 'str', \
+                             'num', 'int', 'float', or 'bool'"
+                        )));
+                    }
+                },
+            };
+            Ok(Transformation::ConvertType {
+                target_type: target_type.to_string(),
+            })
         }
 
         "regex" => {
@@ -1132,6 +1201,7 @@ fn parse_value_mapping(
     if let Some(yaml_serde::Value::Mapping(m)) = value {
         for (k, v) in m {
             if let Some(key) = k.as_str() {
+                let raw = parse_condition_field(key)?.has_modifier(Modifier::Re);
                 let values = match v {
                     // An empty sequence would drop the condition and widen the
                     // rule, so it is rejected rather than skipped.
@@ -1143,10 +1213,10 @@ fn parse_value_mapping(
                     // YAML sequence → Vec<SigmaValue> (OR semantics, like pySigma)
                     yaml_serde::Value::Sequence(seq) => seq
                         .iter()
-                        .map(|item| scalar_condition_value(key, item))
+                        .map(|item| scalar_condition_value(key, item, raw))
                         .collect::<Result<Vec<_>>>()?,
                     // Scalar → single-element Vec
-                    other => vec![scalar_condition_value(key, other)?],
+                    other => vec![scalar_condition_value(key, other, raw)?],
                 };
                 map.insert(key.to_string(), values);
             }
@@ -1159,8 +1229,10 @@ fn parse_value_mapping(
 ///
 /// `SigmaValue::from_yaml` renders an unsupported node as its debug
 /// representation, which would load as a literal string that can never match.
-fn scalar_condition_value(field: &str, value: &yaml_serde::Value) -> Result<SigmaValue> {
+/// With `raw` (the `re` modifier) a string keeps `*` and `?` literal.
+fn scalar_condition_value(field: &str, value: &yaml_serde::Value, raw: bool) -> Result<SigmaValue> {
     match value {
+        yaml_serde::Value::String(s) if raw => Ok(SigmaValue::from_raw_string(s)),
         yaml_serde::Value::String(_)
         | yaml_serde::Value::Number(_)
         | yaml_serde::Value::Bool(_)
@@ -1203,20 +1275,11 @@ fn force_set_value_type(
     };
     match force_type.as_str() {
         Some("str") => Ok(SigmaValue::String(SigmaString::new(&text))),
-        Some("num") => {
-            let trimmed = text.trim();
-            if let Ok(int) = trimmed.parse::<i64>() {
-                Ok(SigmaValue::Integer(int))
-            } else if let Ok(float) = trimmed.parse::<f64>()
-                && float.is_finite()
-            {
-                Ok(SigmaValue::Float(float))
-            } else {
-                Err(EvalError::Pipeline(format!(
-                    "set_value value '{text}' can't be converted to a number"
-                )))
-            }
-        }
+        Some("num") => parse_number(&text).ok_or_else(|| {
+            EvalError::Pipeline(format!(
+                "set_value value '{text}' can't be converted to a number"
+            ))
+        }),
         _ => Err(EvalError::Pipeline(format!(
             "invalid set_value 'force_type' {force_type:?}; expected 'str' or 'num'"
         ))),
@@ -1502,11 +1565,13 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
             };
             let auth = parse_taxii_auth(&id, obj.get(ykey("auth")))?;
             let stix = parse_stix_options(&id, obj.get(ykey("stix")))?;
+            let poll_timeout = parse_poll_timeout(&id, obj.get(ykey("poll_timeout")))?;
             SourceType::Taxii {
                 url,
                 collection: collection.to_string(),
                 auth,
                 page_size,
+                poll_timeout,
                 stix,
             }
         }
@@ -1539,8 +1604,14 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         })?,
     };
     let default = obj.get(ykey("default")).cloned();
+    let wildcards = match obj.get(ykey("wildcards")) {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| {
+            EvalError::Pipeline(format!("source '{id}': wildcards must be true or false"))
+        })?,
+    };
 
-    Ok(DynamicSource {
+    let source = DynamicSource {
         id,
         source_type,
         refresh,
@@ -1548,7 +1619,15 @@ pub fn parse_dynamic_source(value: &yaml_serde::Value) -> Result<DynamicSource> 
         on_error,
         required,
         default,
-    })
+        wildcards,
+    };
+    if source.wildcards && source.escapes_values() {
+        return Err(EvalError::Pipeline(format!(
+            "source '{}': wildcards does not apply to STIX and TAXII sources, which escape their own values",
+            source.id
+        )));
+    }
+    Ok(source)
 }
 
 /// Parse a standalone sources YAML file (top-level `sources:` block).
@@ -1585,25 +1664,32 @@ pub fn parse_sources_file(path: &Path) -> Result<Vec<DynamicSource>> {
 
 /// Load all `*.yml` and `*.yaml` files from a directory as source files,
 /// sorted alphabetically. Each file must contain a top-level `sources:` block.
+///
+/// Subdirectories are not read. A file that is a link resolving outside
+/// `dir` is an error; see [`parse_sources_dir_with`].
 pub fn parse_sources_dir(dir: &Path) -> Result<Vec<DynamicSource>> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| EvalError::Pipeline(format!("cannot read sources directory: {e}")))?
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            let path = entry.path();
-            matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("yml" | "yaml")
-            )
-        })
-        .collect();
-    entries.sort_by_key(|e| e.path());
+    parse_sources_dir_with(dir, false)
+}
+
+/// [`parse_sources_dir`], following links that resolve outside `dir` when
+/// `follow_external_links` is set. A real file reached through several links
+/// loads once.
+pub fn parse_sources_dir_with(
+    dir: &Path,
+    follow_external_links: bool,
+) -> Result<Vec<DynamicSource>> {
+    let options = rsigma_parser::walk::WalkOptions::new()
+        .max_depth(0)
+        .follow_external_links(follow_external_links);
+    let walk = rsigma_parser::walk::walk_files(dir, &options)
+        .map_err(|e| EvalError::Pipeline(format!("cannot read sources directory: {e}")))?;
+    if let Some(skipped) = walk.skipped.first() {
+        return Err(EvalError::Pipeline(format!("sources directory: {skipped}")));
+    }
 
     let mut all_sources = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        let sources = parse_sources_file(&path)?;
-        all_sources.extend(sources);
+    for file in walk.files {
+        all_sources.extend(parse_sources_file(&file.real_path)?);
     }
     Ok(all_sources)
 }
@@ -1667,7 +1753,7 @@ fn parse_extract_expr(
 }
 
 /// Keys every dynamic source type accepts.
-const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default"];
+const SOURCE_COMMON_KEYS: &[&str] = &["id", "type", "on_error", "required", "default", "wildcards"];
 
 /// Type-specific keys each dynamic source type accepts, or `None` for an
 /// unknown type.
@@ -1706,6 +1792,7 @@ fn source_type_keys(type_name: &str) -> Option<&'static [&'static str]> {
             "collection",
             "auth",
             "page_size",
+            "poll_timeout",
             "stix",
         ],
         _ => return None,
@@ -2021,6 +2108,20 @@ fn parse_error_policy(id: &str, value: Option<&yaml_serde::Value>) -> Result<Err
             )));
         }
     })
+}
+
+fn parse_poll_timeout(id: &str, value: Option<&yaml_serde::Value>) -> Result<Duration> {
+    const SUPPORTED: &str = "a positive duration such as 5m";
+    match optional_str(id, "poll_timeout", value, SUPPORTED)? {
+        None => Ok(super::sources::DEFAULT_TAXII_POLL_TIMEOUT),
+        Some(s) => parse_duration_str(s)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                EvalError::Pipeline(format!(
+                    "source '{id}': invalid poll_timeout '{s}' (supported: {SUPPORTED})"
+                ))
+            }),
+    }
 }
 
 fn parse_timeout(id: &str, value: Option<&yaml_serde::Value>) -> Result<Option<Duration>> {

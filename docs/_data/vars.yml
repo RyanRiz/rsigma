@@ -10,18 +10,18 @@ rsigma:
   # sync with the enum in crates/rsigma-parser/src/lint and the per-severity
   # breakdown table in docs/reference/lint-rules.md.
   lint:
-    rules: 91 # built-in checks emitted in production
-    autofix: 14 # built-in checks with a safe --fix
+    rules: 102 # built-in checks emitted in production
+    autofix: 15 # built-in checks with a safe --fix
     reserved: 1 # enum values declared but not emitted (empty_filter_rules)
-    total: 92 # rules + reserved
+    total: 103 # rules + reserved
   # Prometheus metric catalogue sizes for `engine daemon` under `--all-features`.
   # Referenced as {{ rsigma.metrics.names }} etc. Keep in sync with
   # crates/rsigma-cli/src/daemon/metrics.rs and docs/content/reference/metrics.md.
   metrics:
-    names: 118 # total metric names in the definition catalogue
-    always: 110 # registered without feature gates (names - otlp - tls - stix)
-    otlp: 3 # daemon-otlp
-    tls: 2 # daemon-tls
+    names: 155 # total metric names in the definition catalogue
+    always: 142 # registered without feature gates (names - otlp - tls - stix)
+    otlp: 4 # daemon-otlp
+    tls: 3 # daemon-tls
     stix: 3 # stix-source
   crates:
     - { name: rsigma-parser, role: "Parse Sigma YAML into a strongly-typed AST" }

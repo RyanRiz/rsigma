@@ -38,6 +38,16 @@ pub enum UnitEngine {
 }
 
 impl UnitEngine {
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in this unit.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self {
+            UnitEngine::Detection(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Correlation(engine) => engine.rules_with_runtime_placeholders(),
+            UnitEngine::Routed(router) => router.rules_with_runtime_placeholders(),
+        }
+    }
+
     /// Set global `include_event` on the engine. Takes effect for the next
     /// event evaluated.
     pub fn set_include_event(&mut self, include: bool) {
@@ -45,6 +55,25 @@ impl UnitEngine {
             UnitEngine::Detection(engine) => engine.set_include_event(include),
             UnitEngine::Correlation(engine) => engine.set_include_event(include),
             UnitEngine::Routed(router) => router.set_include_event(include),
+        }
+    }
+
+    /// Set the runtime placeholder budget of the unit's engines.
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        match self {
+            UnitEngine::Detection(engine) => engine.set_runtime_placeholder_budget(steps),
+            UnitEngine::Correlation(engine) => engine.set_runtime_placeholder_budget(steps),
+            UnitEngine::Routed(router) => router.set_runtime_placeholder_budget(steps),
+        }
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget in the
+    /// unit's engines.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        match self {
+            UnitEngine::Detection(engine) => engine.runtime_placeholder_budget_exceeded_rules(),
+            UnitEngine::Correlation(engine) => engine.runtime_placeholder_budget_exceeded_rules(),
+            UnitEngine::Routed(router) => router.runtime_placeholder_budget_exceeded_rules(),
         }
     }
 }
@@ -62,6 +91,21 @@ pub struct RulesetUnit {
     pub engine: UnitEngine,
     /// Post-pipeline field set for this unit's collection.
     pub field_set: RuleFieldSet,
+}
+
+/// Whether a ruleset bound to `bound` evaluates events of `tenant`: an
+/// unbound ruleset takes every event, and a bound one only events of a tenant
+/// it names, so an untenanted event reaches only unbound rulesets.
+pub fn ruleset_admits_tenant(bound: &[TenantId], tenant: Option<&TenantId>) -> bool {
+    bound.is_empty() || tenant.is_some_and(|tenant| bound.contains(tenant))
+}
+
+/// Whether a ruleset bound to `bound` is visible to a reader scoped to
+/// `reader`: a reader scoped to no tenant (an `all_tenants` caller, or a
+/// daemon without tenancy) sees every ruleset, and a scoped reader sees the
+/// unbound rulesets and those bound to its tenant.
+pub fn ruleset_visible_to(bound: &[TenantId], reader: Option<&TenantId>) -> bool {
+    reader.is_none() || ruleset_admits_tenant(bound, reader)
 }
 
 /// One ruleset's loaded rule counts and schema bindings, for status and stats.
@@ -188,7 +232,10 @@ impl RulesetEngines {
                 .collect();
             for unit in &units {
                 for schema in &unit.when_schemas {
-                    if !known.iter().any(|known| known == schema) {
+                    if !known
+                        .iter()
+                        .any(|known| classifier.satisfies(known, schema))
+                    {
                         return Err(RulesetEnginesError::UnknownSchema {
                             name: unit.name.to_string(),
                             schema: schema.clone(),
@@ -222,6 +269,28 @@ impl RulesetEngines {
         for unit in &mut self.units {
             unit.engine.set_include_event(include);
         }
+    }
+
+    /// Set the runtime placeholder budget of every unit (see
+    /// [`crate::Engine::set_runtime_placeholder_budget`]).
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        for unit in &mut self.units {
+            unit.engine.set_runtime_placeholder_budget(steps);
+        }
+    }
+
+    /// Runtime placeholder matches that ran out of budget across units.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Detection(engine) => engine.runtime_placeholder_budget_exceeded_total(),
+                UnitEngine::Correlation(engine) => {
+                    engine.runtime_placeholder_budget_exceeded_total()
+                }
+                UnitEngine::Routed(router) => router.runtime_placeholder_budget_exceeded_total(),
+            })
+            .sum()
     }
 
     /// Loaded rule counts and schema bindings for every unit.
@@ -331,6 +400,33 @@ impl RulesetEngines {
             .sum()
     }
 
+    /// Fields the cross-rule AC index left without an automaton, summed over
+    /// every unit's engines. Available behind the `daachorse-index` Cargo
+    /// feature.
+    #[cfg(feature = "daachorse-index")]
+    pub fn cross_rule_ac_unindexed_fields(&self) -> usize {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Detection(engine) => engine.cross_rule_ac_unindexed_fields(),
+                UnitEngine::Correlation(engine) => engine.cross_rule_ac_unindexed_fields(),
+                UnitEngine::Routed(router) => router.cross_rule_ac_unindexed_fields(),
+            })
+            .sum()
+    }
+
+    /// Total events evaluated without their schema's implied logsource
+    /// because the classification was ambiguous, across routed units.
+    pub fn logsource_ambiguous_total(&self) -> u64 {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Routed(router) => router.logsource_ambiguous_total(),
+                UnitEngine::Detection(_) | UnitEngine::Correlation(_) => 0,
+            })
+            .sum()
+    }
+
     /// Whether any unit carries correlation state.
     pub fn has_correlations(&self) -> bool {
         self.units.iter().any(|unit| match &unit.engine {
@@ -352,8 +448,27 @@ impl RulesetEngines {
     /// Resolve a rule key across every unit. Differently overlaid copies of the
     /// same rule report [`RuleMetadataLookup::Ambiguous`].
     pub fn rule_metadata(&self, key: &str) -> RuleMetadataLookup {
+        self.collect_metadata(key, |_| true)
+    }
+
+    /// Resolve a rule key across the units that evaluate events of `tenant`
+    /// (see [`ruleset_admits_tenant`]), so documentation for one tenant's
+    /// incident never comes from a ruleset bound only to other tenants.
+    pub fn rule_metadata_for_tenant(
+        &self,
+        key: &str,
+        tenant: Option<&TenantId>,
+    ) -> RuleMetadataLookup {
+        self.collect_metadata(key, |unit| ruleset_admits_tenant(&unit.tenants, tenant))
+    }
+
+    fn collect_metadata(
+        &self,
+        key: &str,
+        include: impl Fn(&RulesetUnit) -> bool,
+    ) -> RuleMetadataLookup {
         let mut variants = Vec::new();
-        for unit in &self.units {
+        for unit in self.units.iter().filter(|unit| include(unit)) {
             match &unit.engine {
                 UnitEngine::Detection(engine) => engine.collect_rule_metadata(key, &mut variants),
                 UnitEngine::Correlation(engine) => engine.collect_rule_metadata(key, &mut variants),
@@ -552,6 +667,32 @@ impl RulesetEngines {
             .sum()
     }
 
+    /// Entries evicted because a correlation store hit `max_state_entries`
+    /// since the previous call, summed across units.
+    pub fn take_cap_evictions(&mut self) -> u64 {
+        self.units
+            .iter_mut()
+            .map(|unit| match &mut unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.take_cap_evictions(),
+                UnitEngine::Routed(router) => router.take_cap_evictions(),
+            })
+            .sum()
+    }
+
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, summed across units.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        self.units
+            .iter_mut()
+            .map(|unit| match &mut unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.take_window_truncations(),
+                UnitEngine::Routed(router) => router.take_window_truncations(),
+            })
+            .sum()
+    }
+
     /// Events skipped by `require_tenant` since the previous call, summed across
     /// units.
     pub fn take_untenanted_skipped(&mut self) -> u64 {
@@ -565,9 +706,155 @@ impl RulesetEngines {
             .sum()
     }
 
+    /// Events skipped for a future timestamp since the previous call, summed
+    /// across units.
+    pub fn take_future_skipped(&mut self) -> u64 {
+        self.units
+            .iter_mut()
+            .map(|unit| match &mut unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.take_future_skipped(),
+                UnitEngine::Routed(router) => router.take_future_skipped(),
+            })
+            .sum()
+    }
+
+    /// Whether any unit has an absence correlation.
+    pub fn has_absence_correlations(&self) -> bool {
+        self.units.iter().any(|unit| match &unit.engine {
+            UnitEngine::Detection(_) => false,
+            UnitEngine::Correlation(engine) => engine.has_absence_correlations(),
+            UnitEngine::Routed(router) => router.has_absence_correlations(),
+        })
+    }
+
+    /// Tenants with a non-empty absence deadline index, across every unit.
+    pub fn absence_tenants(&self) -> Vec<Option<TenantId>> {
+        let mut tenants = Vec::new();
+        for unit in &self.units {
+            let unit_tenants = match &unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.absence_tenants(),
+                UnitEngine::Routed(router) => router.absence_tenants(),
+            };
+            for tenant in unit_tenants {
+                if !tenants.contains(&tenant) {
+                    tenants.push(tenant);
+                }
+            }
+        }
+        tenants
+    }
+
+    /// The tenant's event-time clock: the maximum across units.
+    pub fn clock(&self, tenant: Option<&TenantId>) -> Option<i64> {
+        self.units
+            .iter()
+            .filter_map(|unit| match &unit.engine {
+                UnitEngine::Detection(_) => None,
+                UnitEngine::Correlation(engine) => engine.clock(tenant),
+                UnitEngine::Routed(router) => router.clock(tenant),
+            })
+            .max()
+    }
+
+    /// Whether the tenant's latest event took the wall-clock timestamp
+    /// fallback in any unit.
+    pub fn follows_wall_clock(&self, tenant: Option<&TenantId>) -> bool {
+        self.units.iter().any(|unit| match &unit.engine {
+            UnitEngine::Detection(_) => false,
+            UnitEngine::Correlation(engine) => engine.follows_wall_clock(tenant),
+            UnitEngine::Routed(router) => router.follows_wall_clock(tenant),
+        })
+    }
+
+    /// Every tenant event-time clock, merged with the maximum per tenant across
+    /// units.
+    pub fn clocks(&self) -> Vec<(Option<TenantId>, i64)> {
+        let mut clocks: std::collections::BTreeMap<Option<TenantId>, i64> =
+            std::collections::BTreeMap::new();
+        for unit in &self.units {
+            let unit_clocks = match &unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.clocks(),
+                UnitEngine::Routed(router) => router.clocks(),
+            };
+            for (tenant, clock) in unit_clocks {
+                let entry = clocks.entry(tenant).or_insert(clock);
+                *entry = (*entry).max(clock);
+            }
+        }
+        clocks.into_iter().collect()
+    }
+
+    /// Advance a tenant's event-time clock in every unit and fire the deadlines
+    /// that pass, stamping each result with its unit name.
+    pub fn advance_clock(&mut self, tenant: Option<&TenantId>, to_secs: i64) -> ProcessResult {
+        let mut results = Vec::new();
+        for unit in &mut self.units {
+            let mut batch = match &mut unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.advance_clock(tenant, to_secs),
+                UnitEngine::Routed(router) => router.advance_clock(tenant, to_secs),
+            };
+            stamp_results(&unit.name, &mut batch);
+            results.extend(batch);
+        }
+        results
+    }
+
+    /// Fire every pending absence obligation in every unit, stamping each
+    /// result with its unit name.
+    pub fn finalize(&mut self) -> ProcessResult {
+        let mut results = Vec::new();
+        for unit in &mut self.units {
+            let mut batch = match &mut unit.engine {
+                UnitEngine::Detection(_) => Vec::new(),
+                UnitEngine::Correlation(engine) => engine.finalize(),
+                UnitEngine::Routed(router) => router.finalize(),
+            };
+            stamp_results(&unit.name, &mut batch);
+            results.extend(batch);
+        }
+        results
+    }
+
+    /// Number of absence groups with a pending deadline, summed across units.
+    pub fn absence_pending(&self) -> usize {
+        self.units
+            .iter()
+            .map(|unit| match &unit.engine {
+                UnitEngine::Detection(_) => 0,
+                UnitEngine::Correlation(engine) => engine.absence_pending(),
+                UnitEngine::Routed(router) => router.absence_pending(),
+            })
+            .sum()
+    }
+
+    /// Drain the absence outcome counters, summed across units.
+    pub fn take_absence_counters(&mut self) -> crate::AbsenceCounters {
+        let mut total = crate::AbsenceCounters::default();
+        for unit in &mut self.units {
+            let counters = match &mut unit.engine {
+                UnitEngine::Detection(_) => crate::AbsenceCounters::default(),
+                UnitEngine::Correlation(engine) => engine.take_absence_counters(),
+                UnitEngine::Routed(router) => router.take_absence_counters(),
+            };
+            total.fired += counters.fired;
+            total.cancelled += counters.cancelled;
+            total.refused_global_cap += counters.refused_global_cap;
+            total.refused_tenant_quota += counters.refused_tenant_quota;
+            total.refused_group_cap += counters.refused_group_cap;
+            total.evicted_global_cap += counters.evicted_global_cap;
+            total.late_negatives += counters.late_negatives;
+        }
+        total
+    }
+
     /// Export per-ruleset correlation state in one snapshot.
     pub fn export_state(&self) -> CorrelationSnapshot {
         let mut rulesets = BTreeMap::new();
+        let mut version = 2;
         for unit in &self.units {
             let snapshot = match &unit.engine {
                 UnitEngine::Detection(_) => None,
@@ -575,11 +862,12 @@ impl RulesetEngines {
                 UnitEngine::Routed(router) => router.export_state(),
             };
             if let Some(snapshot) = snapshot {
+                version = version.max(snapshot.version);
                 rulesets.insert(unit.name.to_string(), snapshot);
             }
         }
         CorrelationSnapshot {
-            version: crate::correlation_engine::SNAPSHOT_VERSION,
+            version,
             windows: HashMap::new(),
             last_alert: HashMap::new(),
             event_buffers: HashMap::new(),
@@ -605,7 +893,7 @@ impl RulesetEngines {
         &mut self,
         snapshot: &CorrelationSnapshot,
     ) -> Option<crate::ImportStats> {
-        if !matches!(snapshot.version, 1 | 2) {
+        if !matches!(snapshot.version, 1..=3) {
             return None;
         }
         if snapshot.rulesets.is_empty() {
@@ -655,8 +943,10 @@ impl RulesetEngines {
         self.introspect_filtered_for_tenant(id, group, None)
     }
 
-    /// Like [`introspect_filtered`](Self::introspect_filtered), keeping only
-    /// groups owned by `tenant` when it is set.
+    /// Like [`introspect_filtered`](Self::introspect_filtered), scoped to a
+    /// reader of `tenant` when it is set: only the rulesets visible to that
+    /// reader (see [`ruleset_visible_to`]) contribute definitions, and only
+    /// groups owned by `tenant` are kept.
     pub fn introspect_filtered_for_tenant(
         &self,
         id: Option<&str>,
@@ -664,7 +954,11 @@ impl RulesetEngines {
         tenant: Option<&TenantId>,
     ) -> BTreeMap<String, CorrelationIntrospection> {
         let mut out = BTreeMap::new();
-        for unit in &self.units {
+        for unit in self
+            .units
+            .iter()
+            .filter(|unit| ruleset_visible_to(&unit.tenants, tenant))
+        {
             let snapshot = match &unit.engine {
                 UnitEngine::Detection(_) => None,
                 UnitEngine::Correlation(engine) => {
@@ -703,11 +997,12 @@ impl RulesetEngines {
 
     fn acceptance<E: Event>(&self, event: &E, tenant: Option<&TenantId>) -> Vec<bool> {
         let any_when = self.units.iter().any(|unit| !unit.when_schemas.is_empty());
-        let schema = if any_when {
-            self.classifier
-                .as_ref()
-                .and_then(|classifier| classifier.classify(event))
-                .map(|matched| matched.name)
+        let classified = if any_when {
+            self.classifier.as_ref().and_then(|classifier| {
+                classifier
+                    .classify(event)
+                    .map(|matched| (classifier, matched.name))
+            })
         } else {
             None
         };
@@ -715,12 +1010,12 @@ impl RulesetEngines {
             .iter()
             .map(|unit| {
                 let schema_ok = unit.when_schemas.is_empty()
-                    || schema
-                        .as_ref()
-                        .is_some_and(|schema| unit.when_schemas.iter().any(|name| name == schema));
-                let tenant_ok = unit.tenants.is_empty()
-                    || tenant.is_some_and(|tenant| unit.tenants.iter().any(|t| t == tenant));
-                schema_ok && tenant_ok
+                    || classified.as_ref().is_some_and(|(classifier, schema)| {
+                        unit.when_schemas
+                            .iter()
+                            .any(|name| classifier.satisfies(schema, name))
+                    });
+                schema_ok && ruleset_admits_tenant(&unit.tenants, tenant)
             })
             .collect()
     }
@@ -952,6 +1247,96 @@ correlation:
         assert_eq!(taken[1].1, 1);
         assert_eq!(engines.take_skipped()[1].1, 0);
         assert_eq!(engines.skipped_totals()[1].1, 1);
+    }
+
+    #[test]
+    fn when_admits_schemas_that_alias_to_the_binding() {
+        let engines = || {
+            RulesetEngines::new(
+                vec![
+                    bound_unit("ecs", &["ecs"]),
+                    bound_unit("ecs_windows_only", &["ecs_windows"]),
+                ],
+                Some(Arc::new(SchemaClassifier::builtin())),
+            )
+            .unwrap()
+        };
+        let windows = serde_json::json!({
+            "ecs.version": "8.11.0",
+            "host.os.type": "windows",
+            "Image": "whoami",
+        });
+        let winlog = serde_json::json!({
+            "ecs": {"version": "8.11.0"},
+            "winlog": {"channel": "Security"},
+            "Image": "whoami",
+        });
+        let linux = serde_json::json!({
+            "ecs.version": "8.11.0",
+            "host.os.type": "linux",
+            "Image": "whoami",
+        });
+        let plain_ecs = serde_json::json!({"ecs.version": "8.11.0", "Image": "whoami"});
+        let rulesets = |results: &ProcessResult| -> Vec<String> {
+            results
+                .iter()
+                .map(|r| r.header.ruleset.as_deref().unwrap_or_default().to_string())
+                .collect()
+        };
+
+        let cases = [
+            (&windows, vec!["ecs", "ecs_windows_only"]),
+            (&winlog, vec!["ecs", "ecs_windows_only"]),
+            (&linux, vec!["ecs"]),
+            (&plain_ecs, vec!["ecs"]),
+        ];
+        let mut single = engines();
+        let mut batch = engines();
+        let detect = engines();
+        for (value, expected) in &cases {
+            let event = JsonEvent::borrow(value);
+            assert_eq!(
+                rulesets(&single.process_event(&event)),
+                *expected,
+                "{value}"
+            );
+            assert_eq!(
+                rulesets(&batch.process_batch(&[&event])[0]),
+                *expected,
+                "{value}"
+            );
+            assert_eq!(
+                rulesets(&detect.detect_batch(&[&event]).unwrap()[0]),
+                *expected,
+                "{value}"
+            );
+        }
+        for engines in [&single, &batch, &detect] {
+            let skipped = engines.skipped_totals();
+            assert_eq!(skipped[0].1, 0, "the ecs binding skips no ECS event");
+            assert_eq!(skipped[1].1, 2, "only the plain and Linux events skip");
+        }
+    }
+
+    #[test]
+    fn when_resolves_user_aliases_from_the_classifier() {
+        let classifier = SchemaClassifier::new(vec![SchemaSignature {
+            name: "vendor_edr".to_string(),
+            predicates: vec![SchemaPredicate::FieldPresent("schema_marker".to_string())],
+            specificity: 10,
+        }])
+        .with_aliases(&std::collections::HashMap::from([(
+            "vendor_edr".to_string(),
+            "ecs".to_string(),
+        )]));
+        let mut engines = RulesetEngines::new(
+            vec![bound_unit("ecs", &["ecs"])],
+            Some(Arc::new(classifier)),
+        )
+        .unwrap();
+        let value = serde_json::json!({"schema_marker": true, "Image": "whoami"});
+        assert_eq!(engines.process_event(&JsonEvent::borrow(&value)).len(), 1);
+        assert_eq!(engines.skipped_totals()[0].1, 0);
     }
 
     /// Counts classifier probes of `schema_marker`; detection never reads it.
@@ -1377,6 +1762,55 @@ detection:
     }
 
     #[test]
+    fn tenant_admission_and_visibility() {
+        let a = TenantId::new("a").unwrap();
+        let b = TenantId::new("b").unwrap();
+        let bound = [a.clone()];
+        assert!(ruleset_admits_tenant(&[], None));
+        assert!(ruleset_admits_tenant(&[], Some(&b)));
+        assert!(ruleset_admits_tenant(&bound, Some(&a)));
+        assert!(!ruleset_admits_tenant(&bound, Some(&b)));
+        assert!(!ruleset_admits_tenant(&bound, None));
+        assert!(ruleset_visible_to(&bound, None));
+        assert!(ruleset_visible_to(&bound, Some(&a)));
+        assert!(!ruleset_visible_to(&bound, Some(&b)));
+        assert!(ruleset_visible_to(&[], Some(&b)));
+    }
+
+    #[test]
+    fn rule_metadata_for_a_tenant_reads_only_the_rulesets_it_reaches() {
+        let a = TenantId::new("a").unwrap();
+        let b = TenantId::new("b").unwrap();
+        let engines = RulesetEngines::new(
+            vec![
+                tenant_bound_unit("for-a", &["a"]),
+                tenant_bound_unit("for-b", &["b"]),
+            ],
+            None,
+        )
+        .unwrap();
+        let variants = |lookup: RuleMetadataLookup| lookup.variants().len();
+        assert_eq!(variants(engines.rule_metadata("whoami")), 1);
+        assert_eq!(
+            variants(engines.rule_metadata_for_tenant("whoami", Some(&a))),
+            1
+        );
+        assert_eq!(
+            variants(engines.rule_metadata_for_tenant("whoami", Some(&b))),
+            1
+        );
+        assert!(matches!(
+            engines.rule_metadata_for_tenant("whoami", None),
+            RuleMetadataLookup::Missing
+        ));
+        let c = TenantId::new("c").unwrap();
+        assert!(matches!(
+            engines.rule_metadata_for_tenant("whoami", Some(&c)),
+            RuleMetadataLookup::Missing
+        ));
+    }
+
+    #[test]
     fn an_unbound_unit_accepts_every_tenant() {
         let a = TenantId::new("a").unwrap();
         let b = TenantId::new("b").unwrap();
@@ -1439,5 +1873,75 @@ detection:
 
         let stats = engines.ruleset_stats();
         assert_eq!(stats[0].tenants, vec![a]);
+    }
+
+    fn absence_unit(name: &str) -> RulesetUnit {
+        let collection = rsigma_parser::parse_sigma_yaml(
+            r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: login-without-mfa
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule and not mfa-rule
+"#,
+        )
+        .unwrap();
+        let mut engine = CorrelationEngine::new(crate::CorrelationConfig::default());
+        engine.add_collection(&collection).unwrap();
+        RulesetUnit {
+            name: Arc::from(name),
+            when_schemas: Vec::new(),
+            tenants: Vec::new(),
+            engine: UnitEngine::Correlation(Box::new(engine)),
+            field_set: RuleFieldSet::collect(&collection, &[], true),
+        }
+    }
+
+    #[test]
+    fn absence_forwarding_stamps_each_unit() {
+        let mut engines =
+            RulesetEngines::new(vec![absence_unit("a"), absence_unit("b")], None).unwrap();
+        let event = serde_json::json!({
+            "@timestamp": 1000,
+            "EventType": "login",
+            "User": "alice",
+        });
+        engines.process_event(&JsonEvent::borrow(&event));
+        assert!(engines.has_absence_correlations());
+        assert_eq!(engines.absence_pending(), 2);
+        assert_eq!(engines.absence_tenants(), vec![None]);
+        assert_eq!(engines.clocks(), vec![(None, 1000)]);
+
+        let fired = engines.advance_clock(None, 1061);
+        assert_eq!(fired.len(), 2);
+        let rulesets: Vec<Option<String>> = fired
+            .iter()
+            .map(|r| r.header.ruleset.as_ref().map(|name| name.to_string()))
+            .collect();
+        assert_eq!(rulesets, vec![Some("a".to_string()), Some("b".to_string())]);
+        assert_eq!(engines.absence_pending(), 0);
+        assert!(engines.finalize().is_empty());
+        assert_eq!(engines.take_absence_counters().fired, 2);
     }
 }

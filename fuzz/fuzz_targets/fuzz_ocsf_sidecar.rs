@@ -45,7 +45,9 @@ fn detection_result() -> EvaluationResult {
             matched_selections: Vec::new(),
             matched_fields: Vec::new(),
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -60,7 +62,9 @@ fn correlation_result() -> EvaluationResult {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

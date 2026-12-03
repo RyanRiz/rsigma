@@ -14,6 +14,7 @@ rsigma-eval = { path = "../crates/rsigma-eval" }
 rsigma-convert = { path = "../crates/rsigma-convert" }
 rsigma-runtime = { path = "../crates/rsigma-runtime", features = ["logfmt", "cef", "otlp", "mmdb-enrich", "dns-enrich", "stix-source"] }
 prost = "0.14"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "with-serde"] }
 serde = "1"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -22,7 +23,12 @@ tree-sitter-yaml = "0.7"
 yaml_serde = "0.10"
 regex = "1"
 arbitrary = { version = "1", features = ["derive"] }
-rstix = { path = "../crates/rstix", features = ["serde", "pattern", "validate", "taxii"] }
+rstix = { path = "../crates/rstix", features = ["serde", "pattern", "validate", "taxii", "store", "store-fs", "marking"] }
+tokio = { version = "1", features = ["rt"] }
+comrak = { version = "1.2", default-features = false, features = ["attributes"] }
+percent-encoding = "2"
+tempfile = "3"
+url = "2"
 
 [[bin]]
 name = "fuzz_stix_pattern"
@@ -32,6 +38,21 @@ doc = false
 [[bin]]
 name = "fuzz_taxii_envelope"
 path = "fuzz_targets/fuzz_taxii_envelope.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_taxii_headers"
+path = "fuzz_targets/fuzz_taxii_headers.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_taxii_dns_records"
+path = "fuzz_targets/fuzz_taxii_dns_records.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rstix_email_roundtrip"
+path = "fuzz_targets/fuzz_rstix_email_roundtrip.rs"
 doc = false
 
 [[bin]]
@@ -100,6 +121,21 @@ path = "fuzz_targets/fuzz_watchlist_request.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_silence_request"
+path = "fuzz_targets/fuzz_silence_request.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_alert_pipeline_snapshot"
+path = "fuzz_targets/fuzz_alert_pipeline_snapshot.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_risk_snapshot"
+path = "fuzz_targets/fuzz_risk_snapshot.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_alert_pipeline_config"
 path = "fuzz_targets/fuzz_alert_pipeline_config.rs"
 doc = false
@@ -140,8 +176,28 @@ path = "fuzz_targets/fuzz_http_response.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_apply_modifiers"
+path = "fuzz_targets/fuzz_apply_modifiers.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_windash_budget"
+path = "fuzz_targets/fuzz_windash_budget.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_walk"
+path = "fuzz_targets/fuzz_walk.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_eval_matcher_diff"
 path = "fuzz_targets/fuzz_eval_matcher_diff.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_parse_json_event"
+path = "fuzz_targets/fuzz_parse_json_event.rs"
 doc = false
 
 [[bin]]
@@ -152,6 +208,11 @@ doc = false
 [[bin]]
 name = "fuzz_scorecard_promtext"
 path = "fuzz_targets/fuzz_scorecard_promtext.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_project_files"
+path = "fuzz_targets/fuzz_project_files.rs"
 doc = false
 
 [[bin]]
@@ -180,6 +241,31 @@ path = "fuzz_targets/fuzz_rstix_validate_json.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_rstix_store_query"
+path = "fuzz_targets/fuzz_rstix_store_query.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rstix_store_load"
+path = "fuzz_targets/fuzz_rstix_store_load.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_rstix_marking"
+path = "fuzz_targets/fuzz_rstix_marking.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_postgres_select_fields"
+path = "fuzz_targets/fuzz_postgres_select_fields.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_postgres_literal"
+path = "fuzz_targets/fuzz_postgres_literal.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_lucene_frontend"
 path = "fuzz_targets/fuzz_lucene_frontend.rs"
 doc = false
@@ -187,6 +273,31 @@ doc = false
 [[bin]]
 name = "fuzz_otlp_logs_decode"
 path = "fuzz_targets/fuzz_otlp_logs_decode.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_otlp_logs_json"
+path = "fuzz_targets/fuzz_otlp_logs_json.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_syslog_header_lookup"
+path = "fuzz_targets/fuzz_syslog_header_lookup.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_command_strict"
+path = "fuzz_targets/fuzz_command_strict.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_line_framer"
+path = "fuzz_targets/fuzz_line_framer.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_field_keys"
+path = "fuzz_targets/fuzz_field_keys.rs"
 doc = false
 
 [[bin]]
@@ -212,4 +323,64 @@ doc = false
 [[bin]]
 name = "fuzz_ocsf_sidecar"
 path = "fuzz_targets/fuzz_ocsf_sidecar.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_host_guard"
+path = "fuzz_targets/fuzz_host_guard.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_enricher_extract"
+path = "fuzz_targets/fuzz_enricher_extract.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_correlation_absence"
+path = "fuzz_targets/fuzz_correlation_absence.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_correlation_chain"
+path = "fuzz_targets/fuzz_correlation_chain.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_draft_emit"
+path = "fuzz_targets/fuzz_draft_emit.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_emit_roundtrip"
+path = "fuzz_targets/fuzz_emit_roundtrip.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_terminal_escape"
+path = "fuzz_targets/fuzz_terminal_escape.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_markdown_escape"
+path = "fuzz_targets/fuzz_markdown_escape.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_mcp_confine"
+path = "fuzz_targets/fuzz_mcp_confine.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_incident_route"
+path = "fuzz_targets/fuzz_incident_route.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_fix_key_rename"
+path = "fuzz_targets/fuzz_fix_key_rename.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_source_template_escaping"
+path = "fuzz_targets/fuzz_source_template_escaping.rs"
 doc = false

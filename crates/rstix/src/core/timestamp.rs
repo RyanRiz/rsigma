@@ -3,22 +3,27 @@
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime};
 
 use crate::core::error::TimestampError;
 
-fn parse_fraction_digits(input: &str) -> u8 {
-    let Some((_, tail)) = input.split_once('T') else {
-        return 0;
-    };
-    let Some((time_part, _)) = tail.rsplit_once('Z') else {
-        return 0;
-    };
-    let Some((_, frac)) = time_part.split_once('.') else {
-        return 0;
-    };
-    u8::try_from(frac.len()).unwrap_or(u8::MAX)
+/// The fractional digits of `input`, a timestamp [`parse_utc`] accepted,
+/// and so never fewer than `nanos` needs: a leap second is held as the
+/// nanosecond before it. RFC 3339 allows any one-byte separator between
+/// the date and the time, so the seconds always end at byte 19.
+fn fraction_digits(input: &str, nanos: u32) -> u8 {
+    let written = input
+        .get(19..input.len() - 1)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map_or(0, |frac| u8::try_from(frac.len()).unwrap_or(u8::MAX));
+    let mut needed = 9;
+    let mut rest = nanos;
+    while needed > 0 && rest.is_multiple_of(10) {
+        needed -= 1;
+        rest /= 10;
+    }
+    written.max(needed)
 }
 
 fn parse_utc(input: &str) -> Result<OffsetDateTime, TimestampError> {
@@ -84,7 +89,7 @@ impl StixTimestamp {
         let inner = parse_utc(s)?;
         Ok(Self {
             inner,
-            subsec_digits: parse_fraction_digits(s),
+            subsec_digits: fraction_digits(s, inner.nanosecond()),
         })
     }
 
@@ -121,34 +126,92 @@ impl StixTimestamp {
     }
 }
 
+fn rfc3339_min() -> OffsetDateTime {
+    Date::from_calendar_date(0, Month::January, 1)
+        .map(|date| date.midnight().assume_utc())
+        .unwrap_or(PrimitiveDateTime::MIN.assume_utc())
+}
+
+fn rfc3339_max() -> OffsetDateTime {
+    Date::from_calendar_date(9999, Month::December, 31)
+        .and_then(|date| date.with_hms_micro(23, 59, 59, 999_999))
+        .map(PrimitiveDateTime::assume_utc)
+        .unwrap_or(PrimitiveDateTime::MAX.assume_utc())
+}
+
 /// TAXII timestamp normalized to six fractional digits.
+///
+/// Digits past the microsecond are dropped on construction, so a value
+/// compares equal to the one its [`to_rfc3339`](Self::to_rfc3339) form parses to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TaxiiTimestamp(OffsetDateTime);
+
+fn truncate_to_micros(dt: OffsetDateTime) -> OffsetDateTime {
+    dt.replace_nanosecond(dt.nanosecond() / 1_000 * 1_000)
+        .unwrap_or(dt)
+}
 
 impl TaxiiTimestamp {
     /// Current UTC timestamp.
     pub fn now() -> Self {
-        Self(OffsetDateTime::now_utc())
+        Self::from_datetime(OffsetDateTime::now_utc())
     }
 
-    /// Construct from datetime.
-    pub const fn from_datetime(dt: OffsetDateTime) -> Self {
-        Self(dt)
+    /// Construct from datetime, dropping digits past the microsecond.
+    pub fn from_datetime(dt: OffsetDateTime) -> Self {
+        Self(truncate_to_micros(dt))
     }
 
     /// Parse TAXII timestamp from RFC3339 UTC input.
+    ///
+    /// Fractional digits past the sixth are dropped.
     pub fn parse(s: &str) -> Result<Self, TimestampError> {
-        parse_utc(s).map(Self)
+        parse_utc(s).map(Self::from_datetime)
     }
 
     /// Shift by `delta` whole seconds (for HTTP `Date` clock skew correction).
+    ///
+    /// A result outside the RFC 3339 range (years 0000 to 9999) saturates at
+    /// the nearest end of that range.
     pub fn adjust_seconds(&self, delta: i64) -> Self {
-        Self(self.0 + time::Duration::seconds(delta))
+        self.saturating_shift(time::Duration::seconds(delta))
     }
 
     /// Shift by `delta` microseconds, the precision TAXII timestamps carry.
+    ///
+    /// A result outside the RFC 3339 range saturates like
+    /// [`adjust_seconds`](Self::adjust_seconds).
     pub fn adjust_micros(&self, delta: i64) -> Self {
-        Self(self.0 + time::Duration::microseconds(delta))
+        self.saturating_shift(time::Duration::microseconds(delta))
+    }
+
+    /// Shift by `delta` whole seconds, or `None` when the result falls outside
+    /// the RFC 3339 range (years 0000 to 9999).
+    pub fn checked_adjust_seconds(&self, delta: i64) -> Option<Self> {
+        self.checked_shift(time::Duration::seconds(delta))
+    }
+
+    /// Shift by `delta` microseconds, or `None` when the result falls outside
+    /// the RFC 3339 range.
+    pub fn checked_adjust_micros(&self, delta: i64) -> Option<Self> {
+        self.checked_shift(time::Duration::microseconds(delta))
+    }
+
+    fn checked_shift(&self, delta: time::Duration) -> Option<Self> {
+        let shifted = self.0.checked_add(delta)?;
+        (rfc3339_min()..=rfc3339_max())
+            .contains(&shifted)
+            .then_some(Self(shifted))
+    }
+
+    fn saturating_shift(&self, delta: time::Duration) -> Self {
+        self.checked_shift(delta).unwrap_or_else(|| {
+            if delta.is_negative() {
+                Self(rfc3339_min())
+            } else {
+                Self(rfc3339_max())
+            }
+        })
     }
 
     /// Format with exactly six fractional digits.
@@ -200,6 +263,49 @@ mod tests {
     }
 
     #[test]
+    fn taxii_timestamp_drops_digits_past_the_microsecond() {
+        let ts = TaxiiTimestamp::parse("9999-12-31T23:59:59.929999999Z").expect("valid");
+        assert_eq!(ts.to_rfc3339(), "9999-12-31T23:59:59.929999Z");
+        assert_eq!(TaxiiTimestamp::parse(&ts.to_rfc3339()).unwrap(), ts);
+        let now = TaxiiTimestamp::now();
+        assert_eq!(TaxiiTimestamp::parse(&now.to_rfc3339()).unwrap(), now);
+    }
+
+    #[test]
+    fn taxii_timestamp_adjust_saturates_at_the_rfc3339_range() {
+        let max = TaxiiTimestamp::parse("9999-12-31T23:59:59.999999Z").expect("valid");
+        let min = TaxiiTimestamp::parse("0000-01-01T00:00:00Z").expect("valid");
+        for delta in [1, 86_400, i64::MAX] {
+            assert_eq!(max.adjust_seconds(delta), max);
+            assert_eq!(max.adjust_micros(delta), max);
+            assert_eq!(max.checked_adjust_seconds(delta), None);
+            assert_eq!(max.checked_adjust_micros(delta), None);
+        }
+        for delta in [-1, -86_400, i64::MIN] {
+            assert_eq!(min.adjust_seconds(delta), min);
+            assert_eq!(min.adjust_micros(delta), min);
+            assert_eq!(min.checked_adjust_seconds(delta), None);
+            assert_eq!(min.checked_adjust_micros(delta), None);
+        }
+        assert_eq!(
+            max.adjust_micros(-1).to_rfc3339(),
+            "9999-12-31T23:59:59.999998Z"
+        );
+        assert_eq!(
+            min.adjust_micros(1).to_rfc3339(),
+            "0000-01-01T00:00:00.000001Z"
+        );
+        assert_eq!(
+            min.adjust_seconds(i64::MAX).to_rfc3339(),
+            "9999-12-31T23:59:59.999999Z"
+        );
+        assert_eq!(
+            max.adjust_seconds(i64::MIN).to_rfc3339(),
+            "0000-01-01T00:00:00.000000Z"
+        );
+    }
+
+    #[test]
     fn stix_timestamp_preserves_common_fraction_widths() {
         let cases = [
             ("2024-01-01T00:00:00.1Z", "2024-01-01T00:00:00.1Z"),
@@ -215,6 +321,29 @@ mod tests {
             let parsed = StixTimestamp::parse(input).expect("valid timestamp");
             assert_eq!(parsed.to_rfc3339(), expected);
         }
+    }
+
+    #[test]
+    fn stix_timestamp_keeps_its_fraction_with_any_separator() {
+        for (input, expected) in [
+            ("4894-11-21P15:55:06.010Z", "4894-11-21T15:55:06.010Z"),
+            ("2024-01-01t00:00:00.5Z", "2024-01-01T00:00:00.5Z"),
+            ("2024-01-01 00:00:00.123456Z", "2024-01-01T00:00:00.123456Z"),
+            ("2024-01-01 00:00:00Z", "2024-01-01T00:00:00Z"),
+        ] {
+            let parsed = StixTimestamp::parse(input).expect("valid timestamp");
+            assert_eq!(parsed.to_rfc3339(), expected);
+            assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
+        }
+    }
+
+    #[test]
+    fn stix_timestamp_writes_a_leap_second_as_the_instant_it_holds() {
+        let parsed = StixTimestamp::parse("2016-12-31T23:59:60Z").expect("valid leap second");
+        assert_eq!(parsed.to_rfc3339(), "2016-12-31T23:59:59.999999999Z");
+        assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
+        let parsed = StixTimestamp::parse("2016-12-31T23:59:60.5Z").expect("valid leap second");
+        assert_eq!(StixTimestamp::parse(&parsed.to_rfc3339()).unwrap(), parsed);
     }
 
     #[test]

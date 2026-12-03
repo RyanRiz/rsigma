@@ -40,7 +40,9 @@ fn detection_with_field(field: &str, value: serde_json::Value) -> EvaluationResu
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new(field, value)],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -64,7 +66,9 @@ fn correlation_for_ip(ip: &str) -> EvaluationResult {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

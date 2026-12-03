@@ -12,6 +12,7 @@
 //! field. This lives in `rsigma-runtime` (rather than the CLI) so every
 //! in-process consumer of the enrichment pipeline shares one loader.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +25,7 @@ use rsigma_eval::TenantId;
 use super::dns::{
     DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CACHE_TTL, DEFAULT_DNS_NEGATIVE_CACHE_TTL,
 };
+use super::http_cache::{DEFAULT_HTTP_CACHE_MAX_BYTES, DEFAULT_HTTP_CACHE_MAX_ENTRIES};
 #[cfg(feature = "mmdb-enrich")]
 use super::mmdb::DEFAULT_MMDB_CHECK_INTERVAL;
 use crate::{
@@ -63,6 +65,15 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 ///
 /// ```yaml
 /// max_concurrent_enrichments: 16
+/// max_concurrent_per_enricher: 8
+/// queue_timeout: 5s
+/// ordered_delivery: false
+/// failure_cache_ttl: 60s
+/// circuit_breaker:
+///   failures: 10
+///   window: 30s
+///   cooldown: 30s
+///   on_breaker_open: deliver
 /// enrichers:
 ///   - id: runbook_det
 ///     kind: detection
@@ -73,17 +84,115 @@ const DEFAULT_MAX_CONCURRENT_ENRICHMENTS: usize = 16;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrichersFile {
-    /// Global concurrency cap shared across both kinds. Defaults to 16
-    /// if omitted; values of 0 are treated as the default to keep the
-    /// pipeline functional even on a malformed config.
+    /// Calls to enrichers that wait on something outside the process
+    /// (`http`, `dns`, `command`, and bespoke types) in flight at once,
+    /// shared across both kinds. Defaults to 16 if omitted; values of 0 are
+    /// treated as the default to keep the pipeline functional even on a
+    /// malformed config.
     #[serde(default)]
     pub max_concurrent_enrichments: Option<usize>,
+
+    /// Calls one such enricher may have in flight at once, so a slow one
+    /// cannot take every permit. Defaults to `max_concurrent_enrichments`
+    /// divided by the number of such enrichers, at least 1.
+    #[serde(default)]
+    pub max_concurrent_per_enricher: Option<usize>,
+
+    /// When an enricher's circuit breaker opens and fails its calls fast.
+    #[serde(default)]
+    pub circuit_breaker: Option<CircuitBreakerFile>,
+
+    /// How long a call to such an enricher may wait for a free call before
+    /// the result is delivered without it, with status `shed`. Defaults to
+    /// each enricher's own `timeout`. The call then has its full `timeout`.
+    #[serde(default, with = "humantime_opt")]
+    pub queue_timeout: Option<Duration>,
+
+    /// Deliver detections, and acknowledge their events, in arrival order,
+    /// so one waiting on a slow enricher holds back the ones behind it.
+    /// Defaults to `false`: each batch goes out as soon as its enrichment
+    /// finishes.
+    #[serde(default)]
+    pub ordered_delivery: bool,
+
+    /// How long a timeout or fetch failure of an `http`, `dns`, or `command`
+    /// enricher is remembered for the same request, so later detections with
+    /// that request fail fast instead of waiting for the timeout again.
+    /// Accepts humantime strings (`60s`, `5m`); `0s` turns it off. Defaults
+    /// to 60 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub failure_cache_ttl: Option<Duration>,
 
     /// Per-enricher configurations. Empty list / missing key is allowed
     /// (no enrichment is configured) so an operator can keep an
     /// enrichers file with an empty list during a rollout.
     #[serde(default)]
     pub enrichers: Vec<EnricherConfig>,
+}
+
+/// The `circuit_breaker` block of an enrichers file. Omitted keys take the
+/// [`CircuitBreakerConfig`](crate::CircuitBreakerConfig) defaults.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerFile {
+    /// Unhealthy calls (upstream failures and slow successes) among the
+    /// recent calls that open the breaker, which also needs at least 20
+    /// recent calls and half of them unhealthy. `0` turns the breakers off.
+    /// Defaults to 10.
+    #[serde(default)]
+    pub failures: Option<u32>,
+    /// How far back calls count. Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub window: Option<Duration>,
+    /// How long an open breaker skips calls before one probe call.
+    /// Defaults to 30 seconds.
+    #[serde(default, with = "humantime_opt")]
+    pub cooldown: Option<Duration>,
+    /// What happens to a result whose enricher an open breaker skipped:
+    /// `deliver` it with status `skipped` (the default) or `drop` it.
+    #[serde(default)]
+    pub on_breaker_open: Option<OnBreakerOpenLabel>,
+}
+
+/// `on_breaker_open:` discriminator.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnBreakerOpenLabel {
+    #[default]
+    Deliver,
+    Drop,
+}
+
+impl From<OnBreakerOpenLabel> for crate::OnBreakerOpen {
+    fn from(label: OnBreakerOpenLabel) -> Self {
+        match label {
+            OnBreakerOpenLabel::Deliver => crate::OnBreakerOpen::Deliver,
+            OnBreakerOpenLabel::Drop => crate::OnBreakerOpen::Drop,
+        }
+    }
+}
+
+impl CircuitBreakerFile {
+    fn resolve(&self) -> Result<crate::CircuitBreakerConfig, EnrichersConfigError> {
+        let defaults = crate::CircuitBreakerConfig::default();
+        let config = crate::CircuitBreakerConfig {
+            failures: self.failures.unwrap_or(defaults.failures),
+            window: self.window.unwrap_or(defaults.window),
+            cooldown: self.cooldown.unwrap_or(defaults.cooldown),
+            on_open: self
+                .on_breaker_open
+                .map(Into::into)
+                .unwrap_or(defaults.on_open),
+        };
+        if config.failures > 0 && (config.window.is_zero() || config.cooldown.is_zero()) {
+            return Err(EnrichersConfigError::InvalidValue {
+                enricher_id: "<global>".to_string(),
+                field: "circuit_breaker",
+                message: "window and cooldown must be greater than 0".to_string(),
+            });
+        }
+        Ok(config)
+    }
 }
 
 /// One enricher's YAML config block.
@@ -186,6 +295,10 @@ pub struct EnricherConfig {
     /// `stix`: template-expanded substring for [`rstix::store::StixQuery::text_search`].
     #[serde(default)]
     pub text_search: Option<String>,
+    /// `stix`: how `text_search` (or the `attack_technique` term) is compared
+    /// with indexed text. Defaults to `substring`.
+    #[serde(default)]
+    pub text_match: Option<TextMatchLabel>,
     /// `stix`: derive `text_search` from the first `attack.t*` technique tag.
     #[serde(default)]
     pub attack_technique: bool,
@@ -226,9 +339,14 @@ pub struct EnricherConfig {
     /// minute.
     #[serde(default, with = "humantime_opt")]
     pub negative_cache_ttl: Option<Duration>,
-    /// `dns`: maximum number of cached responses. Defaults to 10000.
+    /// `http` / `dns`: maximum number of cached responses. Defaults to
+    /// 10000.
     #[serde(default)]
     pub cache_max_entries: Option<u64>,
+    /// `http`: maximum bytes of cached responses, counted as the size of
+    /// the response bodies. Defaults to 64 MiB.
+    #[serde(default)]
+    pub cache_max_bytes: Option<u64>,
 
     /// Keys the built-in schema does not recognize, kept as written so
     /// bespoke factories registered through
@@ -278,6 +396,8 @@ fn type_keys(type_name: &str) -> Option<&'static [&'static str]> {
             "headers",
             "body",
             "cache_ttl",
+            "cache_max_entries",
+            "cache_max_bytes",
             "extract",
             "extract_type",
             "default",
@@ -288,6 +408,7 @@ fn type_keys(type_name: &str) -> Option<&'static [&'static str]> {
         "stix" => &[
             "stix_id",
             "text_search",
+            "text_match",
             "attack_technique",
             "type_filter",
             "max_results",
@@ -342,6 +463,7 @@ impl EnricherConfig {
         push(self.on_miss.is_some(), "on_miss");
         push(self.stix_id.is_some(), "stix_id");
         push(self.text_search.is_some(), "text_search");
+        push(self.text_match.is_some(), "text_match");
         push(self.attack_technique, "attack_technique");
         push(!self.type_filter.is_empty(), "type_filter");
         push(self.max_results.is_some(), "max_results");
@@ -353,6 +475,7 @@ impl EnricherConfig {
         push(!self.nameservers.is_empty(), "nameservers");
         push(self.negative_cache_ttl.is_some(), "negative_cache_ttl");
         push(self.cache_max_entries.is_some(), "cache_max_entries");
+        push(self.cache_max_bytes.is_some(), "cache_max_bytes");
         keys
     }
 
@@ -447,6 +570,41 @@ impl From<OnErrorLabel> for OnError {
             OnErrorLabel::Skip => OnError::Skip,
             OnErrorLabel::Null => OnError::Null,
             OnErrorLabel::Drop => OnError::Drop,
+        }
+    }
+}
+
+/// `text_match:` discriminator for the `stix` primitive.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextMatchLabel {
+    /// The term appears anywhere in the indexed text.
+    #[default]
+    Substring,
+    /// The term appears with no letter, digit, `_`, `-`, or non-ASCII
+    /// character directly before or after it.
+    Token,
+    /// The term equals one whole indexed value.
+    Exact,
+}
+
+impl TextMatchLabel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Substring => "substring",
+            Self::Token => "token",
+            Self::Exact => "exact",
+        }
+    }
+}
+
+#[cfg(feature = "stix-enrich")]
+impl From<TextMatchLabel> for rstix::store::TextMatch {
+    fn from(label: TextMatchLabel) -> Self {
+        match label {
+            TextMatchLabel::Substring => Self::Substring,
+            TextMatchLabel::Token => Self::Token,
+            TextMatchLabel::Exact => Self::Exact,
         }
     }
 }
@@ -655,6 +813,12 @@ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfig
 /// before building each enricher.
 pub fn parse_enrichers_config(text: &str) -> Result<EnrichersFile, EnrichersConfigError> {
     let parsed: EnrichersFile = yaml_serde::from_str(text).map_err(EnrichersConfigError::Yaml)?;
+    validate_queue_timeout(parsed.queue_timeout)?;
+    parsed
+        .circuit_breaker
+        .clone()
+        .unwrap_or_default()
+        .resolve()?;
     for cfg in &parsed.enrichers {
         validate_entry(cfg)?;
         build_extract_expr(cfg)?;
@@ -711,9 +875,35 @@ pub fn build_enrichers_full(
     let cap = file
         .max_concurrent_enrichments
         .unwrap_or(DEFAULT_MAX_CONCURRENT_ENRICHMENTS);
-    let mut pipeline = EnrichmentPipeline::new(enrichers, cap).with_metrics(metrics);
+    let breaker = file.circuit_breaker.unwrap_or_default().resolve()?;
+    validate_queue_timeout(file.queue_timeout)?;
+    let mut pipeline = EnrichmentPipeline::new(enrichers, cap)
+        .with_max_concurrent_per_enricher(file.max_concurrent_per_enricher.unwrap_or(0))
+        .with_circuit_breaker(breaker)
+        .with_queue_timeout(file.queue_timeout)
+        .with_ordered_delivery(file.ordered_delivery)
+        .with_failure_cache_ttl(
+            file.failure_cache_ttl
+                .unwrap_or(super::DEFAULT_FAILURE_CACHE_TTL),
+        )
+        .with_metrics(metrics);
     pipeline.set_needs_event(needs_event);
     Ok(pipeline)
+}
+
+fn validate_queue_timeout(queue_timeout: Option<Duration>) -> Result<(), EnrichersConfigError> {
+    if queue_timeout.is_some_and(|t| t.is_zero()) {
+        return Err(EnrichersConfigError::InvalidValue {
+            enricher_id: "<global>".to_string(),
+            field: "queue_timeout",
+            message: "must be greater than 0".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
 }
 
 /// State shared by every [`build_one`] call in one
@@ -793,6 +983,46 @@ fn validate_values(cfg: &EnricherConfig) -> Result<(), EnrichersConfigError> {
             message: "has no effect when 'default' is set".to_string(),
         });
     }
+    if cfg.type_name == "http" {
+        for (field, value) in [
+            ("cache_max_entries", cfg.cache_max_entries),
+            ("cache_max_bytes", cfg.cache_max_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(EnrichersConfigError::InvalidValue {
+                    enricher_id: cfg.id.clone(),
+                    field,
+                    message: "must be greater than 0".to_string(),
+                });
+            }
+        }
+        if let Some(method) = &cfg.method
+            && reqwest::Method::from_bytes(method.as_bytes()).is_err()
+        {
+            return Err(EnrichersConfigError::InvalidValue {
+                enricher_id: cfg.id.clone(),
+                field: "method",
+                message: format!("'{method}' is not an HTTP method"),
+            });
+        }
+        super::http::validate_header_names(cfg.headers.keys().map(String::as_str)).map_err(
+            |message| EnrichersConfigError::InvalidValue {
+                enricher_id: cfg.id.clone(),
+                field: "headers",
+                message,
+            },
+        )?;
+    }
+    if cfg.type_name == "command"
+        && let Some((field, message)) =
+            super::command_rules::command_problem(&cfg.command, &cfg.env)
+    {
+        return Err(EnrichersConfigError::InvalidValue {
+            enricher_id: cfg.id.clone(),
+            field,
+            message,
+        });
+    }
     Ok(())
 }
 
@@ -870,8 +1100,13 @@ fn build_one(
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let extract = build_extract_expr(&cfg)?;
-            let cache_ttl = cfg.cache_ttl.unwrap_or_default();
-            let cache = HttpResponseCache::new(cache_ttl);
+            let cache = HttpResponseCache::bounded(
+                cfg.cache_ttl.unwrap_or_default(),
+                cfg.cache_max_entries
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_ENTRIES, saturating_usize),
+                cfg.cache_max_bytes
+                    .map_or(DEFAULT_HTTP_CACHE_MAX_BYTES, saturating_usize),
+            );
             let default = cfg.default.clone();
             let miss_status = cfg.miss_status.clone();
             Ok(Box::new(
@@ -971,11 +1206,19 @@ fn build_one(
                     field: "stix_id | text_search | attack_technique",
                 });
             }
+            if cfg.text_match.is_some() && cfg.text_search.is_none() && !cfg.attack_technique {
+                return Err(EnrichersConfigError::MissingField {
+                    enricher_id: cfg.id.clone(),
+                    type_name: cfg.type_name.clone(),
+                    field: "text_search | attack_technique (text_match applies to text searches)",
+                });
+            }
             let type_filter = parse_stix_type_filter(&cfg)?;
             let extract = build_extract_expr(&cfg)?;
             let query = StixEnricherQuery {
                 stix_id: cfg.stix_id.clone(),
                 text_search: cfg.text_search.clone(),
+                text_match: cfg.text_match.unwrap_or_default().into(),
                 attack_technique: cfg.attack_technique,
                 type_filter,
                 max_results: cfg.max_results.unwrap_or(1).max(1),
@@ -1230,7 +1473,7 @@ fn build_extract_expr(
         return Ok(None);
     };
     let kind = cfg.extract_type.as_deref().unwrap_or("jq");
-    Ok(Some(match kind {
+    let expr = match kind {
         "jq" => ExtractExpr::Jq(expr),
         "jsonpath" => ExtractExpr::JsonPath(expr),
         "cel" => ExtractExpr::Cel(expr),
@@ -1240,7 +1483,24 @@ fn build_extract_expr(
                 message: format!("unknown extract_type '{other}' (expected jq | jsonpath | cel)"),
             });
         }
-    }))
+    };
+    // `lookup` and `stix` render references in the extract; `http` and `dns`
+    // use it as written. Bespoke types interpret it themselves.
+    let templated = match cfg.type_name.as_str() {
+        "lookup" | "stix" => Some(true),
+        "http" | "dns" => Some(false),
+        _ => None,
+    };
+    if let Some(templated) = templated {
+        super::extract::ExtractTemplate::new(&expr, templated).map_err(|message| {
+            EnrichersConfigError::InvalidValue {
+                enricher_id: cfg.id.clone(),
+                field: "extract",
+                message,
+            }
+        })?;
+    }
+    Ok(Some(expr))
 }
 
 /// Walk every templated field on `cfg` and validate that its `${...}`
@@ -1250,14 +1510,14 @@ fn validate_templated_fields(
     kind: EnricherKind,
 ) -> Result<(), EnrichersConfigError> {
     let id = cfg.id.as_str();
-    let check = |s: &str, field: &'static str| -> Result<(), EnrichersConfigError> {
+    let check = |s: &str, field: Cow<'static, str>| -> Result<(), EnrichersConfigError> {
         validate_template_namespace(s, kind, id, field).map_err(EnrichersConfigError::Template)
     };
     if let Some(t) = &cfg.template {
-        check(t, "template")?;
+        check(t, Cow::Borrowed("template"))?;
     }
     if let Some(u) = &cfg.url {
-        check(u, "url")?;
+        check(u, Cow::Borrowed("url"))?;
         crate::validate_url_tenant_position(u).map_err(|message| EnrichersConfigError::Scope {
             enricher_id: id.to_string(),
             message,
@@ -1267,31 +1527,28 @@ fn validate_templated_fields(
         // Headers are key/value; we only template the value (the
         // typical case is `Authorization: Bearer ${TOKEN}`). We still
         // surface the header name in the error context for clarity.
-        let static_field: &'static str = Box::leak(format!("headers.{k}").into_boxed_str());
-        check(v, static_field)?;
+        check(v, Cow::Owned(format!("headers.{k}")))?;
     }
     if let Some(b) = &cfg.body {
-        check(b, "body")?;
+        check(b, Cow::Borrowed("body"))?;
     }
     for (i, c) in cfg.command.iter().enumerate() {
-        let static_field: &'static str = Box::leak(format!("command[{i}]").into_boxed_str());
-        check(c, static_field)?;
+        check(c, Cow::Owned(format!("command[{i}]")))?;
     }
     for (k, v) in &cfg.env {
-        let static_field: &'static str = Box::leak(format!("env.{k}").into_boxed_str());
-        check(v, static_field)?;
+        check(v, Cow::Owned(format!("env.{k}")))?;
     }
     if let Some(e) = &cfg.extract {
-        check(e, "extract")?;
+        check(e, Cow::Borrowed("extract"))?;
     }
     if let Some(id) = &cfg.stix_id {
-        check(id, "stix_id")?;
+        check(id, Cow::Borrowed("stix_id"))?;
     }
     if let Some(search) = &cfg.text_search {
-        check(search, "text_search")?;
+        check(search, Cow::Borrowed("text_search"))?;
     }
     if let Some(key) = &cfg.key {
-        check(key, "key")?;
+        check(key, Cow::Borrowed("key"))?;
     }
     Ok(())
 }
@@ -1385,6 +1642,9 @@ impl serde::Serialize for EnricherConfig {
         if let Some(search) = &self.text_search {
             m.serialize_entry("text_search", search)?;
         }
+        if let Some(mode) = self.text_match {
+            m.serialize_entry("text_match", mode.as_str())?;
+        }
         if self.attack_technique {
             m.serialize_entry("attack_technique", &self.attack_technique)?;
         }
@@ -1414,6 +1674,9 @@ impl serde::Serialize for EnricherConfig {
         }
         if let Some(max) = &self.cache_max_entries {
             m.serialize_entry("cache_max_entries", max)?;
+        }
+        if let Some(max) = &self.cache_max_bytes {
+            m.serialize_entry("cache_max_bytes", max)?;
         }
         for (k, v) in &self.extra {
             m.serialize_entry(k, v)?;
@@ -1493,6 +1756,21 @@ enrichers:
         let parsed: EnrichersFile = yaml_serde::from_str(cfg_template_yaml()).unwrap();
         let pipeline = build_enrichers(parsed).unwrap();
         assert_eq!(pipeline.len(), 2);
+        assert_eq!(pipeline.max_concurrent(), 8);
+        assert!(format!("{pipeline:?}").contains("failure_cache_ttl: Some(60s)"));
+    }
+
+    #[test]
+    fn failure_cache_ttl_is_configurable() {
+        let parse = |ttl: &str| {
+            let yaml = format!("failure_cache_ttl: {ttl}\nenrichers: []\n");
+            let parsed: EnrichersFile = yaml_serde::from_str(&yaml).unwrap();
+            format!("{:?}", build_enrichers(parsed).unwrap())
+        };
+        assert!(parse("5m").contains("failure_cache_ttl: Some(300s)"));
+        assert!(parse("0s").contains("failure_cache_ttl: None"));
+        let bad: Result<EnrichersFile, _> = yaml_serde::from_str("failure_cache_ttl: soon\n");
+        assert!(bad.is_err());
     }
 
     #[test]
@@ -1659,6 +1937,41 @@ enrichers:
             msg.contains("stix_id | text_search | attack_technique"),
             "got: {msg}"
         );
+    }
+
+    #[cfg(feature = "stix-enrich")]
+    #[test]
+    fn stix_text_match_parses_and_needs_a_text_search() {
+        use rstix::store::MemoryStore;
+
+        let build = |extra: &str| {
+            let yaml = format!(
+                "enrichers:\n  - id: intel\n    kind: detection\n    type: stix\n    inject_field: stix\n{extra}"
+            );
+            let parsed: EnrichersFile = yaml_serde::from_str(&yaml).map_err(|e| e.to_string())?;
+            build_enrichers_full(
+                parsed,
+                EnricherResources {
+                    stix_store: Some(std::sync::Arc::new(MemoryStore::new())),
+                    ..EnricherResources::default()
+                },
+                std::sync::Arc::new(NoopMetrics),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        for mode in ["substring", "token", "exact"] {
+            build(&format!(
+                "    text_search: \"${{detection.fields.Ip}}\"\n    text_match: {mode}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{mode}: {e}"));
+        }
+        build("    attack_technique: true\n    text_match: token\n").expect("attack technique");
+        let err =
+            build("    stix_id: \"${detection.fields.Id}\"\n    text_match: exact\n").unwrap_err();
+        assert!(err.contains("text_match applies to text searches"), "{err}");
+        let err = build("    text_search: x-term\n    text_match: fuzzy\n").unwrap_err();
+        assert!(err.contains("fuzzy"), "{err}");
     }
 
     #[cfg(feature = "mmdb-enrich")]
@@ -2222,15 +2535,15 @@ enrichers:
             ),
             (
                 "http",
-                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
+                "url: \"https://example.com/${detection.rule.id}\"\nmethod: POST\nheaders: { X-Token: abc }\nbody: \"{}\"\ncache_ttl: 1m\ncache_max_entries: 100\ncache_max_bytes: 1048576\nextract: \".a\"\nextract_type: jq\ndefault: {}\nmiss_status: [404]\non_miss: skip",
             ),
             (
                 "command",
-                "command: [\"echo\", \"${detection.rule.id}\"]\nenv: { A: b }\noutput: raw",
+                "command: [\"echo\"]\nenv: { A: \"${detection.rule.id}\" }\noutput: raw",
             ),
             (
                 "stix",
-                "stix_id: indicator--1\ntext_search: x\nattack_technique: true\ntype_filter: [indicator]\nmax_results: 2\nextract: \".id\"\nextract_type: jq\ndefault: none\non_miss: skip",
+                "stix_id: indicator--1\ntext_search: x\ntext_match: token\nattack_technique: true\ntype_filter: [indicator]\nmax_results: 2\nextract: \".id\"\nextract_type: jq\ndefault: none\non_miss: skip",
             ),
             (
                 "mmdb",
@@ -2282,7 +2595,7 @@ enrichers:
 
     #[test]
     fn key_tables_match_the_config_fields() {
-        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1";
+        let all_keys = "template: x\nurl: x\nmethod: x\nheaders: { a: b }\nbody: x\ncache_ttl: 1s\nextract: x\nextract_type: jq\ncommand: [x]\nenv: { a: b }\noutput: json\nsource: x\ndefault: x\nmiss_status: [404]\non_miss: skip\nstix_id: x\ntext_search: x\ntext_match: exact\nattack_technique: true\ntype_filter: [x]\nmax_results: 1\ndb_path: x\nkey: x\nfields: { a: b }\nmmap: true\nrecord_type: A\nnameservers: [x]\nnegative_cache_ttl: 1s\ncache_max_entries: 1\ncache_max_bytes: 1";
         let cfg = first_entry(&entry_yaml("template", all_keys));
         assert!(cfg.extra.is_empty(), "unexpected extra: {:?}", cfg.extra);
 
@@ -2325,6 +2638,42 @@ enrichers:
         }
         let parsed = parse_enrichers_config(&yaml).unwrap();
         assert_eq!(parsed.enrichers.len(), 7);
+    }
+
+    #[test]
+    fn template_errors_name_the_indexed_or_keyed_field() {
+        let cases = [
+            (
+                entry_yaml(
+                    "command",
+                    "command: [\"/bin/x\", \"${correlation.rule.id}\"]",
+                ),
+                "command[1]",
+            ),
+            (
+                entry_yaml(
+                    "command",
+                    "command: [\"/bin/x\"]\nenv:\n  REP_DB: \"${correlation.rule.id}\"",
+                ),
+                "env.REP_DB",
+            ),
+            (
+                entry_yaml(
+                    "http",
+                    "url: \"https://example.com/\"\nheaders:\n  X-Rule: \"${correlation.rule.id}\"",
+                ),
+                "headers.X-Rule",
+            ),
+        ];
+        for (yaml, field) in &cases {
+            match parse_enrichers_config(yaml) {
+                Err(EnrichersConfigError::Template(crate::TemplateError::CrossNamespace {
+                    field: got,
+                    ..
+                })) => assert_eq!(got, *field),
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2414,6 +2763,140 @@ enrichers:
             let parsed = parse_enrichers_config(&yaml).unwrap_err();
             assert_eq!(parsed.to_string(), built.to_string());
         }
+    }
+
+    #[test]
+    fn http_headers_and_method_that_would_fail_every_request_are_rejected() {
+        let cases = [
+            (
+                "url: \"https://example.com/\"\nheaders: { 'Bad Name': x }",
+                "headers",
+                "invalid header name 'Bad Name'",
+            ),
+            (
+                "url: \"https://example.com/\"\nheaders: { X-Key: a, x-key: b }",
+                "headers",
+                "is configured more than once",
+            ),
+            (
+                "url: \"https://example.com/\"\nmethod: \"GE T\"",
+                "method",
+                "'GE T' is not an HTTP method",
+            ),
+        ];
+        for (body, expected_field, expected) in cases {
+            let yaml = entry_yaml("http", body);
+            let built = build_err(&yaml);
+            match &built {
+                EnrichersConfigError::InvalidValue { field, .. } => {
+                    assert_eq!(*field, expected_field, "{body}");
+                }
+                other => panic!("{body}: expected InvalidValue, got {other}"),
+            }
+            assert!(built.to_string().contains(expected), "{built}");
+            let parsed = parse_enrichers_config(&yaml).unwrap_err();
+            assert_eq!(parsed.to_string(), built.to_string());
+        }
+    }
+
+    #[test]
+    fn concurrency_keys_are_read_and_validated() {
+        let yaml = "max_concurrent_enrichments: 12\nmax_concurrent_per_enricher: 5\ncircuit_breaker:\n  failures: 3\n  window: 10s\n  cooldown: 1m\nenrichers:\n  - id: e\n    kind: detection\n    type: http\n    inject_field: out\n    url: \"https://example.com/\"\n";
+        let parsed = parse_enrichers_config(yaml).unwrap();
+        let breaker = parsed.circuit_breaker.clone().unwrap();
+        assert_eq!(breaker.failures, Some(3));
+        assert_eq!(breaker.cooldown, Some(Duration::from_secs(60)));
+        let pipeline = build_enrichers(parsed).unwrap();
+        assert_eq!(pipeline.max_concurrent(), 12);
+        assert_eq!(pipeline.max_concurrent_per_enricher(), 5);
+        assert_eq!(pipeline.queue_timeout(), None);
+        assert!(!pipeline.ordered_delivery());
+
+        let queued =
+            parse_enrichers_config("queue_timeout: 30s\nordered_delivery: true\nenrichers: []\n")
+                .unwrap();
+        let pipeline = build_enrichers(queued).unwrap();
+        assert_eq!(pipeline.queue_timeout(), Some(Duration::from_secs(30)));
+        assert!(pipeline.ordered_delivery());
+        let err = parse_enrichers_config("queue_timeout: 0s\nenrichers: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("queue_timeout"), "{err}");
+
+        let off = "circuit_breaker:\n  failures: 0\n  window: 0s\nenrichers: []\n";
+        assert!(
+            parse_enrichers_config(off).is_ok(),
+            "a disabled breaker needs no window"
+        );
+        let bad = "circuit_breaker:\n  window: 0s\nenrichers: []\n";
+        let err = parse_enrichers_config(bad).unwrap_err().to_string();
+        assert!(err.contains("circuit_breaker"), "{err}");
+        let unknown = "circuit_breaker:\n  threshold: 3\nenrichers: []\n";
+        assert!(matches!(
+            parse_enrichers_config(unknown),
+            Err(EnrichersConfigError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn on_breaker_open_is_read_and_defaults_to_deliver() {
+        let resolve = |yaml: &str| {
+            parse_enrichers_config(yaml)
+                .unwrap()
+                .circuit_breaker
+                .unwrap_or_default()
+                .resolve()
+                .unwrap()
+                .on_open
+        };
+        assert_eq!(resolve("enrichers: []\n"), crate::OnBreakerOpen::Deliver);
+        assert_eq!(
+            resolve("circuit_breaker:\n  on_breaker_open: deliver\nenrichers: []\n"),
+            crate::OnBreakerOpen::Deliver
+        );
+        assert_eq!(
+            resolve("circuit_breaker:\n  on_breaker_open: drop\nenrichers: []\n"),
+            crate::OnBreakerOpen::Drop
+        );
+        assert!(matches!(
+            parse_enrichers_config("circuit_breaker:\n  on_breaker_open: skip\nenrichers: []\n"),
+            Err(EnrichersConfigError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn http_cache_bounds_are_validated_and_applied() {
+        for field in ["cache_max_entries", "cache_max_bytes"] {
+            let yaml = entry_yaml(
+                "http",
+                &format!("url: \"https://example.com/\"\ncache_ttl: 1m\n{field}: 0"),
+            );
+            let built = build_err(&yaml);
+            assert!(
+                matches!(&built, EnrichersConfigError::InvalidValue { field: f, .. } if *f == field),
+                "{built}"
+            );
+        }
+        let pipeline = build_enrichers(
+            parse_enrichers_config(&entry_yaml(
+                "http",
+                "url: \"https://example.com/\"\ncache_ttl: 1m\ncache_max_entries: 5\ncache_max_bytes: 4096",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pipeline.len(), 1);
+        let err = build_err(&entry_yaml("lookup", "source: users\ncache_max_bytes: 1"));
+        assert!(
+            matches!(
+                err,
+                EnrichersConfigError::InapplicableField {
+                    field: "cache_max_bytes",
+                    ..
+                }
+            ),
+            "got {err}"
+        );
     }
 
     #[test]
@@ -2588,5 +3071,181 @@ enrichers:
         validate_keys(&cfg).unwrap();
         assert_eq!(cfg.extra.len(), 1);
         assert_eq!(cfg.extra["api_key_env"], "KEY");
+    }
+
+    /// A `command` entry of `kind` with `argv` and `env`.
+    fn command_yaml(kind: &str, argv: &[&str], env: &[(&str, &str)]) -> String {
+        let env: serde_json::Map<String, serde_json::Value> = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect();
+        serde_json::json!({
+            "enrichers": [{
+                "id": "e",
+                "kind": kind,
+                "type": "command",
+                "inject_field": "out",
+                "command": argv,
+                "env": env,
+            }]
+        })
+        .to_string()
+    }
+
+    /// Kind, argv, env, and the expected load error (`None` to load).
+    type CommandCase<'a> = (
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+        Option<&'a str>,
+    );
+
+    /// Load each case and panic listing every one that does not fail with
+    /// its expected message, or that fails when it should load (`None`).
+    fn assert_command_loads(cases: &[CommandCase]) {
+        let mut wrong = Vec::new();
+        for (kind, argv, env, expected) in cases {
+            let got = parse_enrichers_config(&command_yaml(kind, argv, env))
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let ok = match (expected, &got) {
+                (None, Ok(())) => true,
+                (Some(message), Err(err)) => err.contains(message),
+                _ => false,
+            };
+            if !ok {
+                wrong.push(format!(
+                    "{argv:?} env {env:?}: expected {expected:?}, got {got:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    const HOST_FROM_EVENT: &[(&str, &str)] = &[("HOST", "${detection.fields.Host}")];
+
+    #[test]
+    fn command_argv_cannot_use_event_values() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["sh", "-c", "echo ${detection.fields.x}"],
+                &[],
+                Some("command[2] uses an event value; pass it through env instead"),
+            ),
+            (
+                "detection",
+                &["printf", "%s", "${detection.fields.x}"],
+                &[],
+                Some("command[2] uses an event value; pass it through env instead"),
+            ),
+            (
+                "detection",
+                &["dig", "${detection.fields.x}"],
+                &[],
+                Some("command[1] uses an event value; pass it through env instead"),
+            ),
+            (
+                "correlation",
+                &["tool", "${correlation.group_key}"],
+                &[],
+                Some("command[1] uses an event value; pass it through env instead"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn command_env_keys_must_be_literal() {
+        assert_command_loads(&[(
+            "detection",
+            &["tool"],
+            &[("${detection.fields.k}", "v")],
+            Some("env key must be literal"),
+        )]);
+    }
+
+    #[test]
+    fn command_loader_variables_cannot_take_event_values() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["tool"],
+                &[("LD_PRELOAD", "${detection.fields.x}")],
+                Some("env LD_PRELOAD loads code; it cannot take an event value"),
+            ),
+            (
+                "detection",
+                &["tool"],
+                &[("NODE_OPTIONS", "${detection.fields.x}")],
+                Some("env NODE_OPTIONS loads code; it cannot take an event value"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn cmd_cannot_expand_event_values_early() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["cmd", "/c", "tool %HOST%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+            (
+                "detection",
+                &["cmd", "/c", "tool %host:~0,5%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+            (
+                "detection",
+                &["CMD.EXE", "/c", "tool %HOST:a=b%"],
+                HOST_FROM_EVENT,
+                Some("command[2] expands %HOST%"),
+            ),
+        ]);
+    }
+
+    #[test]
+    fn command_event_values_in_env_load() {
+        assert_command_loads(&[
+            (
+                "detection",
+                &["sh", "-c", "printf '%s' \"$HOST\""],
+                HOST_FROM_EVENT,
+                None,
+            ),
+            (
+                "detection",
+                &["pwsh", "-NoProfile", "-Command", "Write-Output $env:HOST"],
+                HOST_FROM_EVENT,
+                None,
+            ),
+            (
+                "detection",
+                &["tool", "--flag", "${ENV_OPERATOR_VAR}"],
+                &[],
+                None,
+            ),
+            (
+                "detection",
+                &["cmd", "/V:ON", "/c", "tool !HOST!"],
+                HOST_FROM_EVENT,
+                None,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn doc_examples_load() {
+        for example in [
+            "command: [\"sh\", \"-c\", \"exec dig +short -- \\\"$DOMAIN\\\"\"]\nenv: { DOMAIN: \"${detection.fields.Domain}\" }",
+            "command: [\"sh\", \"-c\", \"case \\\"$HOST\\\" in -*) exit 1;; esac; exec whois \\\"$HOST\\\"\"]\nenv: { HOST: \"${detection.fields.Host}\" }",
+            "command: [\"pwsh\", \"-NoProfile\", \"-Command\", \"Resolve-DnsName -Name $env:DOMAIN | ConvertTo-Json\"]\nenv: { DOMAIN: \"${detection.fields.Domain}\" }",
+            "command: [\"python3\", \"-c\", \"import os,sys,json; print(json.dumps({'len': len(os.environ['VALUE'])}))\"]\nenv: { VALUE: \"${detection.fields.CommandLine}\" }",
+        ] {
+            parse_enrichers_config(&entry_yaml("command", example))
+                .unwrap_or_else(|e| panic!("{example}: {e}"));
+        }
     }
 }

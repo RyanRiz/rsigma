@@ -13,7 +13,7 @@ use super::types::GroupByField;
 /// Composite key for group-by partitioning.
 ///
 /// Each element corresponds to a `GroupByField` value extracted from an event.
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Hash, Eq, PartialEq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub struct GroupKey(pub Vec<Option<String>>);
 
 impl GroupKey {
@@ -45,10 +45,24 @@ impl GroupKey {
     /// Returns `None` when the child correlation did not provide every field
     /// required by the parent.
     pub fn from_pairs(pairs: &[(String, String)], group_by: &[GroupByField]) -> Option<Self> {
+        Self::from_child_pairs(pairs, group_by, &[])
+    }
+
+    /// Build a group key from a child correlation's group-key pairs, resolving
+    /// each aliased group-by field through its mapping for the child, which is
+    /// referenced by any of `child_refs`.
+    ///
+    /// Returns `None` when the child did not provide every field required by
+    /// the parent.
+    pub fn from_child_pairs(
+        pairs: &[(String, String)],
+        group_by: &[GroupByField],
+        child_refs: &[&str],
+    ) -> Option<Self> {
         let values: Option<Vec<_>> = group_by
             .iter()
             .map(|field| {
-                let name = field.name();
+                let name = field.resolve(child_refs);
                 pairs
                     .iter()
                     .find(|(k, _)| k == name)

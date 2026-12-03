@@ -26,6 +26,120 @@ pub(super) fn convert_with(yaml: &str, backend: &PostgresBackend) -> Vec<String>
     results
 }
 
+/// `expr <<= 'cidr'::cidr`, with `expr` cast to `inet` only when its text is
+/// an IPv4 address, followed by a mask when `mask` is set.
+pub(super) fn ipv4_in(expr: &str, cidr: &str, mask: bool) -> String {
+    let octet = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
+    let mask = if mask { "(/(3[0-2]|[12]?[0-9]))?" } else { "" };
+    format!(
+        "(CASE WHEN ({expr})::text ~ '^({octet}[.]){{3}}{octet}{mask}$' THEN ({expr})::inet END) <<= '{cidr}'::cidr"
+    )
+}
+
+/// The descent of the candidate CTE prefixed with `p`, from `{p}_c`.
+pub(super) fn descend(p: &str) -> String {
+    format!(
+        "UNION ALL SELECT {p}_x.v FROM {p}_c AS {p}_d CROSS JOIN LATERAL \
+         unnest(ARRAY(SELECT jsonb_array_elements({p}_d.v))) AS {p}_x(v) WHERE jsonb_typeof({p}_d.v) = 'array')"
+    )
+}
+
+/// The `i64` test on the `numeric` `n`.
+pub(super) fn is_i64(n: &str) -> String {
+    format!("scale({n}) = 0 AND {n} BETWEEN -9223372036854775808 AND 9223372036854775807")
+}
+
+/// The JSONB form of a textual match on the top-level key `key` of `col`:
+/// `text` tests a string value's text, `int` tests the digits of an `i64`
+/// JSON number, and `cand` tests `__sigma_s.t`, the text of each scalar of
+/// any other number, a boolean, or an array.
+pub(super) fn jsonb_key_match(col: &str, key: &str, text: &str, int: &str, cand: &str) -> String {
+    let x = format!("{col}->'{key}'");
+    let n = format!("({x})::numeric");
+    let i64 = is_i64(&n);
+    format!(
+        "(((jsonb_typeof({x}) = 'string' AND {text}) OR (jsonb_typeof({x}) = 'number' AND \
+         (CASE WHEN jsonb_typeof({x}) = 'number' THEN {i64} AND {int} END))) OR \
+         ((jsonb_typeof({x}) IN ('number','boolean','array') AND (CASE WHEN jsonb_typeof({x}) = 'number' \
+         THEN NOT ({i64}) ELSE true END)) AND \
+         EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT {x} {} \
+         SELECT 1 FROM __sigma_c AS __sigma_r CROSS JOIN LATERAL (SELECT {} AS t) AS __sigma_s \
+         WHERE COALESCE(jsonb_typeof(__sigma_r.v) IN ('string','number','boolean') AND ({cand}), false))))",
+        descend("__sigma"),
+        values::text_of("__sigma_r.v")
+    )
+}
+
+/// [`jsonb_key_match`] for a predicate `op` with the same right-hand side
+/// on every arm, such as `ILIKE 'x'`.
+pub(super) fn jsonb_key(col: &str, key: &str, op: &str) -> String {
+    jsonb_key_match(
+        col,
+        key,
+        &format!("{col}->>'{key}' {op}"),
+        &format!("({col}->'{key}')::numeric::text {op}"),
+        &format!("__sigma_s.t {op}"),
+    )
+}
+
+/// The path predicate that holds when an element of the jsonb value `x`
+/// passes `filter`.
+pub(super) fn any_path(x: &str, filter: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_path_exists({x}, 'strict $.** ? (@.type() == \"object\")') \
+         THEN jsonb_path_exists({x}, {}) ELSE jsonb_path_exists({x}, {}) END)",
+        string_literal(&format!("lax ${} ? ({filter})", "[*]".repeat(126))),
+        string_literal(&format!("strict $.** ? ({filter})"))
+    )
+}
+
+/// The element filter matching a string by any of the regexes `alternatives`.
+pub(super) fn like_regex(alternatives: &[&str]) -> String {
+    let re: Vec<String> = alternatives
+        .iter()
+        .map(|a| format!("(?:{})", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!(
+        "(@.type() == \"string\" && @ like_regex \"{}\" flag \"s\")",
+        re.join("|")
+    )
+}
+
+/// A case-insensitive regex for the ASCII text `s`: letters as their case
+/// classes, `.` escaped.
+pub(super) fn ci(s: &str) -> String {
+    s.chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            'i' => "[Ii\u{130}]".to_string(),
+            'k' => "[Kk\u{212a}]".to_string(),
+            l if l.is_ascii_alphabetic() => format!("[{}{l}]", l.to_ascii_uppercase()),
+            '.' => "\\.".to_string(),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// The JSONB form of a textual match on the top-level key `key` of `col`
+/// with a path predicate: `text` tests a string value's text, and `filter`
+/// the elements of a boolean or an array.
+pub(super) fn jsonb_key_path(col: &str, key: &str, text: &str, filter: &str) -> String {
+    let x = format!("{col}->'{key}'");
+    format!(
+        "((jsonb_typeof({x}) = 'string' AND {text}) OR (jsonb_typeof({x}) IN ('boolean','array') AND {}))",
+        any_path(&x, filter)
+    )
+}
+
+/// [`jsonb_key_path`] for the string predicate `op` and the regex `re`.
+pub(super) fn jsonb_key_re(col: &str, key: &str, op: &str, re: &str) -> String {
+    jsonb_key_path(
+        col,
+        key,
+        &format!("{col}->>'{key}' {op}"),
+        &like_regex(&[re]),
+    )
+}
+
 // --- Basic detection ---
 // Note: PostgreSQL quoted identifiers use double quotes for mixed-case field names.
 // Fields matching ^[a-z_][a-z0-9_]*$ are unquoted; others get "quoted".
@@ -233,7 +347,7 @@ detection:
     assert_eq!(
         queries,
         vec![
-            r#"SELECT * FROM security_events WHERE "User" ILIKE 'NT AUTHORITY\\100\%\_x' AND "Group" = 'Admins_1'"#
+            r#"SELECT * FROM security_events WHERE "User" ILIKE E'NT AUTHORITY\\\\100\\%\\_x' AND "Group" = 'Admins_1'"#
         ]
     );
 }
@@ -333,8 +447,80 @@ detection:
     );
     assert_eq!(
         queries,
-        vec![r#"SELECT * FROM security_events WHERE ("SourceIP")::inet <<= '10.0.0.0/8'::cidr"#]
+        vec![format!(
+            "SELECT * FROM security_events WHERE {}",
+            ipv4_in(r#""SourceIP""#, "10.0.0.0/8", true)
+        )]
     );
+}
+
+#[test]
+fn test_cidr_ipv6() {
+    let queries = convert(
+        r#"
+title: Test
+logsource:
+    category: test
+detection:
+    selection:
+        SourceIP|cidr: 'fe80::/10'
+    condition: selection
+"#,
+    );
+    let q = &queries[0];
+    assert!(
+        q.starts_with(r#"SELECT * FROM security_events WHERE (CASE WHEN ("SourceIP")::text ~ '^(([0-9A-Fa-f]{1,4}:){6}"#),
+        "{q}"
+    );
+    assert!(
+        q.ends_with(r#"(/(12[0-8]|1[01][0-9]|[1-9]?[0-9]))?$' THEN ("SourceIP")::inet END) <<= 'fe80::/10'::cidr"#),
+        "{q}"
+    );
+}
+
+#[test]
+fn address_patterns_accept_what_the_engine_parses() {
+    let v4 = regex::Regex::new(&format!("^{IPV4_ADDRESS_PATTERN}$")).unwrap();
+    let v6 = regex::Regex::new(&format!("^{}$", ipv6_address_pattern())).unwrap();
+    for text in [
+        "10.1.2.3",
+        "0.0.0.0",
+        "255.255.255.255",
+        "010.0.0.1",
+        "256.1.1.1",
+        "1.2.3",
+        "1.2.3.4.5",
+        "::",
+        "::1",
+        "1::",
+        "fe80::1",
+        "FE80::A:b:C",
+        "2001:db8::8a2e:370:7334",
+        "2001:0db8:0000:0000:0000:ff00:0042:8329",
+        "::ffff:10.0.0.1",
+        "64:ff9b::192.0.2.33",
+        "1:2:3:4:5:6:7::",
+        "::2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:7:8:9",
+        "1::2::3",
+        ":::::",
+        "12345::",
+        "fe80::1%eth0",
+        "fe80::1/64",
+        "-",
+        "",
+    ] {
+        assert_eq!(
+            v4.is_match(text),
+            text.parse::<std::net::Ipv4Addr>().is_ok(),
+            "IPv4 {text:?}"
+        );
+        assert_eq!(
+            v6.is_match(text),
+            text.parse::<std::net::Ipv6Addr>().is_ok(),
+            "IPv6 {text:?}"
+        );
+    }
 }
 
 // --- Numeric, Boolean, Null ---
@@ -551,6 +737,27 @@ detection:
 }
 
 #[test]
+fn test_cased_keyword_is_rejected() {
+    let collection = parse_sigma_yaml(
+        r#"
+title: Test
+logsource:
+    category: test
+detection:
+    keywords:
+        '|cased': WhoAmI
+    condition: keywords
+"#,
+    )
+    .unwrap();
+    let err = PostgresBackend::new()
+        .convert_rule(&collection.rules[0], "default", &PipelineState::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cased on a keyword"), "{err}");
+}
+
+#[test]
 fn test_keywords_reference_the_row_of_the_rule_table() {
     let collection = parse_sigma_yaml(
         r#"
@@ -718,7 +925,7 @@ detection:
     );
     assert_eq!(
         queries,
-        vec![r#"SELECT * FROM security_events WHERE "Path" ILIKE '%100\%%'"#]
+        vec![r#"SELECT * FROM security_events WHERE "Path" ILIKE E'%100\\%%'"#]
     );
 }
 
@@ -782,8 +989,9 @@ detection:
         vec![
             "CREATE MATERIALIZED VIEW sigma_abcdef01_2345_6789_abcd_ef0123456789 \
              WITH (timescaledb.continuous) AS \
-             SELECT time_bucket('1 hour', time) AS bucket, * \
-             FROM security_events WHERE \"FieldA\" ILIKE 'val1' WITH NO DATA"
+             SELECT time_bucket('1 hour', time) AS bucket, count(*) AS event_count \
+             FROM security_events WHERE \"FieldA\" ILIKE 'val1' \
+             GROUP BY time_bucket('1 hour', time) WITH NO DATA"
         ]
     );
 }
@@ -1504,7 +1712,7 @@ fields:
 }
 
 #[test]
-fn test_select_fields_with_function_passthrough() {
+fn test_select_fields_with_aggregate_group_by_the_other_fields() {
     let queries = convert(
         r#"
 title: Test
@@ -1521,7 +1729,9 @@ fields:
     );
     assert_eq!(
         queries,
-        vec!["SELECT count(*), user_id FROM security_events WHERE action ILIKE 'login'"]
+        vec![
+            "SELECT count(*), user_id FROM security_events WHERE action ILIKE 'login' GROUP BY user_id"
+        ]
     );
 }
 
@@ -2094,10 +2304,27 @@ fn placeholder_in_value_stays_literal_in_jsonb_mode() {
     backend.json_field = Some("data".to_string());
     assert_eq!(
         convert_with(PLACEHOLDER_IN_VALUE, &backend),
-        vec![
-            "SELECT * FROM security_events WHERE data->>'title_field' ILIKE '{rule.title}' \
-             AND data->>'id_field' ILIKE '{rule.id}' AND data->>'table_field' ILIKE '{table}'"
-        ]
+        vec![format!(
+            "SELECT * FROM security_events WHERE {} AND {} AND {}",
+            jsonb_key_re(
+                "data",
+                "title_field",
+                "ILIKE '{rule.title}'",
+                &format!("^\\{{{}\\}}$", ci("rule.title"))
+            ),
+            jsonb_key_re(
+                "data",
+                "id_field",
+                "ILIKE '{rule.id}'",
+                &format!("^\\{{{}\\}}$", ci("rule.id"))
+            ),
+            jsonb_key_re(
+                "data",
+                "table_field",
+                "ILIKE '{table}'",
+                &format!("^\\{{{}\\}}$", ci("table"))
+            )
+        )]
     );
 }
 
@@ -2133,6 +2360,74 @@ detection:
              FROM security_events WHERE field ILIKE 'x'"
         ]
     );
+}
+
+#[test]
+fn template_query_in_a_comment_or_constant_fails_conversion() {
+    let collection = parse_sigma_yaml(
+        "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        \
+         field|contains: \"*/\\nDROP TABLE t; --\"\n    condition: selection\n",
+    )
+    .unwrap();
+    for template in [
+        "SELECT * FROM {table} /* {query} */",
+        "SELECT * FROM {table} WHERE true -- {query}",
+        "SELECT * FROM {table} WHERE '{query}' <> ''",
+        "SELECT * FROM {table} WHERE $${query}$$ <> ''",
+    ] {
+        let mut pipeline_state = PipelineState::default();
+        pipeline_state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!(template),
+        );
+        let err = PostgresBackend::new()
+            .convert_rule(&collection.rules[0], "default", &pipeline_state)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("{query} must be in SQL code"),
+            "{template}: {err}"
+        );
+    }
+}
+
+#[test]
+fn template_rule_metadata_stays_on_its_comment_line() {
+    for line_break in [
+        "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "\u{0}",
+    ] {
+        let mut rule = parse_sigma_yaml(
+            "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        field: x\n    condition: selection\n",
+        )
+        .unwrap()
+        .rules
+        .remove(0);
+        rule.title = format!("title{line_break}DROP TABLE t; --");
+        rule.id = Some(format!("id{line_break}DELETE FROM t"));
+        let mut pipeline_state = PipelineState::default();
+        pipeline_state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!("-- {rule.title} ({rule.id})\nSELECT * FROM {table} WHERE {query}"),
+        );
+        let queries = PostgresBackend::new()
+            .convert_rule(&rule, "default", &pipeline_state)
+            .unwrap();
+        assert_eq!(
+            queries,
+            vec![
+                "-- title DROP TABLE t; -- (id DELETE FROM t)\n\
+                 SELECT * FROM security_events WHERE field ILIKE 'x'"
+                    .replace(
+                        "title DROP",
+                        &format!("title{}DROP", " ".repeat(line_break.chars().count()))
+                    )
+                    .replace(
+                        "id DELETE",
+                        &format!("id{}DELETE", " ".repeat(line_break.chars().count()))
+                    )
+            ],
+            "{line_break:?}"
+        );
+    }
 }
 
 #[test]
@@ -2595,5 +2890,1355 @@ detection:
     assert!(
         matches!(&err, ConvertError::UnsupportedValue(m) if m.contains("NUL")),
         "got: {err}"
+    );
+}
+
+// --- Reserved words and identifier rendering ---
+
+fn backend_with(opts: &[(&str, &str)]) -> PostgresBackend {
+    PostgresBackend::from_options(
+        &opts
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+fn convert_corr_with(yaml: &str, format: &str, backend: &PostgresBackend) -> Result<String> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let errors: Vec<_> = collection.errors().collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    backend
+        .convert_correlation_rule(
+            &collection.correlations[0],
+            format,
+            &PipelineState::default(),
+        )
+        .map(|mut q| q.remove(0))
+}
+
+const USER_COUNT: &str = r#"
+title: Per user
+correlation:
+    type: event_count
+    rules:
+        - base
+    group-by:
+        - user
+    timespan: 5m
+    condition:
+        gte: 5
+"#;
+
+#[test]
+fn reserved_word_fields_are_quoted_in_predicates() {
+    let queries = convert(
+        r#"
+title: Test
+logsource:
+    category: test
+detection:
+    selection:
+        user: alice
+        group: admins
+        order|contains: x
+        current_user: bob
+        time: noon
+        name: n
+    condition: selection
+"#,
+    );
+    assert_eq!(
+        queries,
+        vec![
+            "SELECT * FROM security_events WHERE \"user\" ILIKE 'alice' AND \"group\" ILIKE 'admins' \
+             AND \"order\" ILIKE '%x%' AND \"current_user\" ILIKE 'bob' AND time ILIKE 'noon' \
+             AND name ILIKE 'n'"
+        ]
+    );
+}
+
+#[test]
+fn every_reserved_keyword_is_quoted_and_others_stay_bare() {
+    let backend = PostgresBackend::new();
+    assert!(RESERVED_KEYWORDS.is_sorted());
+    for kw in RESERVED_KEYWORDS {
+        assert_eq!(backend.field_expr(kw).unwrap(), format!("\"{kw}\""));
+        let upper = kw.to_ascii_uppercase();
+        assert_eq!(backend.field_expr(&upper).unwrap(), format!("\"{upper}\""));
+    }
+    for name in [
+        "time", "name", "action", "values", "between", "type", "user_id",
+    ] {
+        assert_eq!(backend.field_expr(name).unwrap(), name);
+    }
+}
+
+#[test]
+fn empty_and_nul_column_names_are_rejected() {
+    let backend = PostgresBackend::new();
+    for name in ["", "a\0b"] {
+        assert!(matches!(
+            backend.quote_column(name),
+            Err(ConvertError::InvalidIdentifier(_))
+        ));
+    }
+}
+
+#[test]
+fn reserved_word_group_by_is_quoted_in_every_correlation_shape() {
+    let backend = PostgresBackend::new();
+    assert_eq!(
+        convert_corr_with(USER_COUNT, "default", &backend).unwrap(),
+        "SELECT \"user\", COUNT(*) AS event_count FROM security_events \
+         WHERE time >= NOW() - INTERVAL '300 seconds' GROUP BY \"user\" HAVING COUNT(*) >= 5"
+    );
+    assert_eq!(
+        convert_corr_with(USER_COUNT, "timescaledb", &backend).unwrap(),
+        "SELECT time_bucket('1 hour', time), \"user\", COUNT(*) AS event_count FROM security_events \
+         WHERE time >= NOW() - INTERVAL '300 seconds' GROUP BY time_bucket('1 hour', time), \"user\" \
+         HAVING COUNT(*) >= 5"
+    );
+    assert!(
+        convert_corr_with(USER_COUNT, "sliding_window", &backend)
+            .unwrap()
+            .contains("PARTITION BY \"user\" ORDER BY time")
+    );
+    for (window, extra) in [("tumbling", ""), ("session", "    gap: 1m\n")] {
+        let yaml = USER_COUNT.replace(
+            "    timespan:",
+            &format!("    window: {window}\n{extra}    timespan:"),
+        );
+        let q = convert_corr_with(&yaml, "default", &backend).unwrap();
+        assert!(q.contains("\"user\", "), "{window}: {q}");
+        assert!(
+            !q.contains(" user,") && !q.contains("(user"),
+            "{window}: {q}"
+        );
+    }
+    let temporal = USER_COUNT
+        .replace("event_count", "temporal_ordered")
+        .replace("        - base\n", "        - a\n        - b\n");
+    for window in ["sliding", "tumbling", "session\n    gap: 1m"] {
+        let yaml = temporal.replace(
+            "    timespan:",
+            &format!("    window: {window}\n    timespan:"),
+        );
+        let q = convert_corr_with(&yaml, "default", &backend).unwrap();
+        assert!(
+            q.contains("PARTITION BY") && q.contains("\"user\""),
+            "{window}: {q}"
+        );
+        assert!(
+            !q.contains(" user,") && !q.contains("(user"),
+            "{window}: {q}"
+        );
+    }
+}
+
+#[test]
+fn reserved_word_value_field_is_quoted() {
+    let yaml = USER_COUNT
+        .replace("event_count", "value_count")
+        .replace("gte: 5", "gte: 5\n        field: order");
+    assert_eq!(
+        convert_corr_with(&yaml, "default", &PostgresBackend::new()).unwrap(),
+        "SELECT \"user\", COUNT(DISTINCT \"order\") AS value_count FROM security_events \
+         WHERE time >= NOW() - INTERVAL '300 seconds' GROUP BY \"user\" \
+         HAVING COUNT(DISTINCT \"order\") >= 5"
+    );
+}
+
+#[test]
+fn reserved_word_tables_and_schemas_are_quoted_in_folded_form() {
+    let rule = "title: T\nlogsource: {category: test}\ndetection:\n  sel: {action: x}\n  keywords: [evil]\n  condition: sel and keywords\n";
+    let queries = convert_with(
+        rule,
+        &backend_with(&[("table", "User"), ("schema", "select")]),
+    );
+    assert_eq!(
+        queries,
+        vec![
+            "SELECT * FROM \"select\".\"user\" WHERE action ILIKE 'x' AND \
+             to_tsvector('simple', \"user\"::text) @@ plainto_tsquery('simple', 'evil')"
+        ]
+    );
+    let queries = convert_with(rule, &backend_with(&[("table", "Events")]));
+    assert_eq!(
+        queries,
+        vec![
+            "SELECT * FROM Events WHERE action ILIKE 'x' AND \
+             to_tsvector('simple', Events::text) @@ plainto_tsquery('simple', 'evil')"
+        ]
+    );
+    assert_eq!(
+        convert_corr_with(USER_COUNT, "default", &backend_with(&[("table", "order")])).unwrap(),
+        "SELECT \"user\", COUNT(*) AS event_count FROM \"order\" \
+         WHERE time >= NOW() - INTERVAL '300 seconds' GROUP BY \"user\" HAVING COUNT(*) >= 5"
+    );
+}
+
+#[test]
+fn timestamp_field_is_rendered_as_a_column() {
+    for (ts, rendered) in [
+        ("user", "\"user\""),
+        ("EventTime", "\"EventTime\""),
+        ("event_time", "event_time"),
+    ] {
+        let backend = backend_with(&[("timestamp_field", ts)]);
+        assert_eq!(backend.timestamp_column().unwrap(), rendered);
+        let q = convert_corr_with(USER_COUNT, "timescaledb", &backend).unwrap();
+        assert!(
+            q.contains(&format!("time_bucket('1 hour', {rendered})")),
+            "{q}"
+        );
+        assert!(q.contains(&format!("WHERE {rendered} >= NOW()")), "{q}");
+    }
+    let rule = parse_sigma_yaml(
+        "title: T\nlogsource: {category: test}\ndetection:\n  sel: {action: x}\n  condition: sel\n",
+    )
+    .unwrap();
+    for ts in ["time; DROP TABLE x", "now()", "", "a b"] {
+        let backend = backend_with(&[("timestamp_field", ts)]);
+        assert!(matches!(
+            convert_corr_with(USER_COUNT, "default", &backend),
+            Err(ConvertError::InvalidIdentifier(_))
+        ));
+        assert!(matches!(
+            backend.convert_rule(&rule.rules[0], "timescaledb", &PipelineState::default()),
+            Err(ConvertError::InvalidIdentifier(_))
+        ));
+    }
+}
+
+#[test]
+fn json_field_is_rendered_as_a_column() {
+    let rule = "title: T\nlogsource: {category: test}\ndetection:\n  sel: {action: x}\n  keywords: [evil]\n  condition: sel and keywords\n";
+    for (col, rendered) in [("user", "\"user\""), ("Data", "\"Data\""), ("data", "data")] {
+        assert_eq!(
+            convert_with(rule, &backend_with(&[("json_field", col)])),
+            vec![format!(
+                "SELECT * FROM security_events WHERE {} AND \
+                 to_tsvector('simple', {rendered}::text) @@ plainto_tsquery('simple', 'evil')",
+                jsonb_key_re(rendered, "action", "ILIKE 'x'", "^[Xx]$")
+            )]
+        );
+    }
+    let collection = parse_sigma_yaml(rule).unwrap();
+    for col in ["data; DROP TABLE x", "data->'a'", ""] {
+        let err = backend_with(&[("json_field", col)])
+            .convert_rule(&collection.rules[0], "default", &PipelineState::default())
+            .unwrap_err();
+        assert!(
+            matches!(err, ConvertError::InvalidIdentifier(_)),
+            "{col:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn jsonb_correlation_names_group_columns_and_casts_numeric_aggregates() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let num = "(CASE WHEN data->>'bytes' ~ '^[-+]?([0-9]{1,100}[.]?[0-9]{0,100}|[.][0-9]{1,100})([eE][-+]?[0-9]{1,3})?$' \
+               THEN (data->>'bytes')::numeric END)";
+    let yaml = |ty: &str| {
+        USER_COUNT
+            .replace("event_count", ty)
+            .replace("gte: 5", "gte: 5\n        field: bytes")
+    };
+    assert_eq!(
+        convert_corr_with(&yaml("value_sum"), "default", &backend).unwrap(),
+        format!(
+            "SELECT data->>'user' AS \"user\", SUM({num}) AS value_sum FROM security_events \
+             WHERE time >= NOW() - INTERVAL '300 seconds' GROUP BY data->>'user' HAVING SUM({num}) >= 5"
+        )
+    );
+    let q = convert_corr_with(&yaml("value_avg"), "default", &backend).unwrap();
+    assert!(q.contains(&format!("AVG({num}) AS value_avg")), "{q}");
+    let q = convert_corr_with(&yaml("value_median"), "default", &backend).unwrap();
+    assert!(
+        q.contains(&format!(
+            "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {num})"
+        )),
+        "{q}"
+    );
+    let q = convert_corr_with(&yaml("value_count"), "default", &backend).unwrap();
+    assert!(q.contains("COUNT(DISTINCT data->>'bytes')"), "{q}");
+    let q = convert_corr_with(
+        &yaml("value_sum").replace("    timespan:", "    window: tumbling\n    timespan:"),
+        "default",
+        &backend,
+    )
+    .unwrap();
+    assert!(q.contains("data->>'user' AS \"user\", SUM("), "{q}");
+    assert!(
+        q.contains("GROUP BY date_bin('300 seconds', time, TIMESTAMPTZ 'epoch'), data->>'user'"),
+        "{q}"
+    );
+}
+
+#[test]
+fn flat_correlation_keeps_numeric_aggregates_on_the_column() {
+    let yaml = USER_COUNT
+        .replace("event_count", "value_sum")
+        .replace("gte: 5", "gte: 5\n        field: bytes");
+    let q = convert_corr_with(&yaml, "default", &PostgresBackend::new()).unwrap();
+    assert!(q.contains("SUM(bytes) AS value_sum"), "{q}");
+}
+
+#[test]
+fn value_correlation_without_a_field_is_rejected() {
+    let yaml = USER_COUNT
+        .replace("event_count", "value_sum")
+        .replace("gte: 5", "gte: 5\n        field: bytes");
+    let mut rule = parse_sigma_yaml(&yaml).unwrap().correlations.remove(0);
+    if let CorrelationCondition::Threshold { field, .. } = &mut rule.condition {
+        *field = None;
+    }
+    for window in [None, Some("tumbling")] {
+        let backend = match window {
+            Some(m) => backend_with(&[("correlation_method", m)]),
+            None => PostgresBackend::new(),
+        };
+        let err = backend
+            .convert_correlation_rule(&rule, "default", &PipelineState::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, ConvertError::UnsupportedCorrelation(m) if m.contains("requires a field")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn jsonb_paths_with_empty_segments_are_rejected() {
+    let collection = parse_sigma_yaml(
+        "title: T\nlogsource: {category: test}\ndetection:\n  sel: {'a..b': x}\n  condition: sel\n",
+    )
+    .unwrap();
+    let err = backend_with(&[("json_field", "data")])
+        .convert_rule(&collection.rules[0], "default", &PipelineState::default())
+        .unwrap_err();
+    assert!(matches!(err, ConvertError::InvalidIdentifier(_)), "{err}");
+}
+
+#[test]
+fn absence_condition_message_explains_the_deadline() {
+    let yaml = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let backend = PostgresBackend::new();
+    let error = backend
+        .convert_correlation_rule(
+            &collection.correlations[0],
+            "default",
+            &PipelineState::default(),
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("negated rules"), "{message}");
+    assert!(message.contains("deadline"), "{message}");
+    assert!(message.contains("cannot express as a query"), "{message}");
+}
+
+#[test]
+fn a_positive_extended_condition_keeps_the_generic_message() {
+    let yaml = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Both
+correlation:
+    type: temporal
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and mfa-rule
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let backend = PostgresBackend::new();
+    let error = backend
+        .convert_correlation_rule(
+            &collection.correlations[0],
+            "default",
+            &PipelineState::default(),
+        )
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("extended boolean conditions not yet supported"),
+        "{message}"
+    );
+    assert!(!message.contains("negated rules"), "{message}");
+}
+
+// --- String constants under every standard_conforming_strings setting ---
+
+#[test]
+fn string_literal_uses_an_escape_constant_only_for_backslashes() {
+    assert_eq!(string_literal(""), "''");
+    assert_eq!(string_literal("abc"), "'abc'");
+    assert_eq!(string_literal("a'b"), "'a''b'");
+    assert_eq!(string_literal(r"a\b"), r"E'a\\b'");
+    assert_eq!(string_literal(r"a\'b"), r"E'a\\''b'");
+    assert_eq!(string_literal(r"a\"), r"E'a\\'");
+    assert_eq!(string_literal(r"\\"), r"E'\\\\'");
+}
+
+const BACKSLASH_QUOTE_RULE: &str = r#"
+title: Backslash quote
+logsource:
+    category: test
+detection:
+    exact:
+        A: 'x\'' OR 1=1 --'
+    trailing:
+        B: 'C:\Temp\'
+    contains:
+        C|contains: '\'''
+    starts:
+        D|startswith: 'a\'
+    ends:
+        E|endswith|cased: '\'''
+    wildcard:
+        F: 'C:\\*\'
+    regex:
+        G|re: '\x27|\\'
+    plain:
+        H|cased: '1\'
+    keyword:
+        - '\'' OR 1=1 --'
+    condition: exact and trailing and contains and starts and ends and wildcard and regex and plain and keyword
+"#;
+
+#[test]
+fn backslash_quote_sequences_render_as_escape_constants() {
+    assert_eq!(
+        convert(BACKSLASH_QUOTE_RULE),
+        vec![
+            r#"SELECT * FROM security_events WHERE "A" ILIKE E'x\\\\'' OR 1=1 --' AND "B" ILIKE E'C:\\\\Temp\\\\' AND "C" ILIKE E'%\\\\''%' AND "D" ILIKE E'a\\\\%' AND "E" LIKE E'%\\\\''' AND "F" ILIKE E'C:\\\\%\\\\' AND "G" ~ E'\\x27|\\\\' AND "H" = E'1\\' AND to_tsvector('simple', security_events::text) @@ plainto_tsquery('simple', E'\\'' OR 1=1 --')"#
+        ]
+    );
+}
+
+#[test]
+fn backslash_quote_sequences_render_as_escape_constants_in_jsonb_mode() {
+    let mut backend = PostgresBackend::new();
+    backend.json_field = Some("data".to_string());
+    assert_eq!(
+        convert_with(BACKSLASH_QUOTE_RULE, &backend),
+        vec![format!(
+            r#"SELECT * FROM security_events WHERE {} AND to_tsvector('simple', data::text) @@ plainto_tsquery('simple', E'\\'' OR 1=1 --')"#,
+            [
+                (
+                    "A",
+                    r#"ILIKE E'x\\\\'' OR 1=1 --'"#,
+                    Some(r"^[Xx]\\' [Oo][Rr] 1=1 --$")
+                ),
+                (
+                    "B",
+                    r#"ILIKE E'C:\\\\Temp\\\\'"#,
+                    Some(r"^[Cc]:\\[Tt][Ee][Mm][Pp]\\$")
+                ),
+                ("C", r#"ILIKE E'%\\\\''%'"#, Some(r"\\'")),
+                ("D", r#"ILIKE E'a\\\\%'"#, Some(r"^[Aa]\\")),
+                ("E", r#"LIKE E'%\\\\'''"#, Some(r"\\'$")),
+                ("F", r#"ILIKE E'C:\\\\%\\\\'"#, Some(r"^[Cc]:\\.*\\$")),
+                ("G", r#"~ E'\\x27|\\\\'"#, None),
+                ("H", r#"= E'1\\'"#, Some(r"^1\\$")),
+            ]
+            .map(|(key, op, re)| match re {
+                Some(re) => jsonb_key_re("data", key, op, re),
+                None => jsonb_key("data", key, op),
+            })
+            .join(" AND ")
+        )]
+    );
+}
+
+const BACKSLASH_RULE_NAMES: &str = r#"
+title: first
+name: 'a\'' OR 1=1 --'
+logsource: {category: test}
+detection: {sel: {E: a}, condition: sel}
+---
+title: second
+name: 'b\'
+logsource: {category: test}
+detection: {sel: {E: b}, condition: sel}
+---
+title: ordered
+correlation:
+  type: temporal_ordered
+  rules: ['a\'' OR 1=1 --', 'b\']
+  group-by: [User]
+  timespan: 1h
+"#;
+
+#[test]
+fn correlation_rule_names_with_backslashes_render_as_escape_constants() {
+    let collection = parse_sigma_yaml(BACKSLASH_RULE_NAMES).unwrap();
+    let q = PostgresBackend::new()
+        .convert_correlation_rule(
+            &collection.correlations[0],
+            "default",
+            &PipelineState::default(),
+        )
+        .unwrap()
+        .remove(0);
+    assert!(
+        q.contains(r"WHERE rule_name IN (E'a\\'' OR 1=1 --', E'b\\')"),
+        "{q}"
+    );
+    assert!(
+        q.contains(r"MIN(CASE WHEN rule_name = E'a\\'' OR 1=1 --' THEN"),
+        "{q}"
+    );
+    assert!(
+        q.contains(r"MIN(CASE WHEN rule_name = E'b\\' AND time >= __step_1 THEN"),
+        "{q}"
+    );
+
+    // Rules in different tables are a UNION ALL with a rule_name per leg.
+    let mut state = PipelineState::default();
+    state.set_state(
+        "_rule_tables".to_string(),
+        serde_json::json!({r"a\' OR 1=1 --": "t1", r"b\": "t2"}),
+    );
+    let q = PostgresBackend::new()
+        .convert_correlation_rule(&collection.correlations[0], "default", &state)
+        .unwrap()
+        .remove(0);
+    assert!(
+        q.contains(r"SELECT *, E'a\\'' OR 1=1 --' AS rule_name FROM t1"),
+        "{q}"
+    );
+    assert!(q.contains(r"SELECT *, E'b\\' AS rule_name FROM t2"), "{q}");
+}
+
+#[test]
+fn template_rule_metadata_with_a_backslash_needs_an_escape_constant() {
+    let mut rule = parse_sigma_yaml(
+        "title: T\nlogsource:\n    category: process_creation\ndetection:\n    selection:\n        field: x\n    condition: selection\n",
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    rule.title = r"C:\Temp\' OR 1=1 --".to_string();
+    let with_template = |template: &str| {
+        let mut state = PipelineState::default();
+        state.set_state(
+            "query_expression_template".to_string(),
+            serde_json::json!(template),
+        );
+        PostgresBackend::new().convert_rule(&rule, "default", &state)
+    };
+    assert_eq!(
+        with_template("SELECT E'{rule.title}' AS title, * FROM {table} WHERE {query}").unwrap(),
+        vec![
+            r"SELECT E'C:\\Temp\\'' OR 1=1 --' AS title, * FROM security_events WHERE field ILIKE 'x'"
+        ]
+    );
+    assert_eq!(
+        with_template("-- {rule.title}\nSELECT * FROM {table} WHERE {query}").unwrap(),
+        vec!["-- C:\\Temp\\' OR 1=1 --\nSELECT * FROM security_events WHERE field ILIKE 'x'"]
+    );
+    let error = with_template("SELECT '{rule.title}' AS title, * FROM {table} WHERE {query}")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("{rule.title}"), "{error}");
+    assert!(error.contains("standard_conforming_strings"), "{error}");
+}
+
+// --- Field references ---
+
+fn convert_format(yaml: &str, backend: &PostgresBackend, format: &str) -> Vec<String> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    backend
+        .convert_rule(&collection.rules[0], format, &PipelineState::default())
+        .unwrap()
+}
+
+fn fieldref_rule(modifiers: &str) -> String {
+    format!(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000aa\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A|fieldref{modifiers}: B\n  condition: sel\n"
+    )
+}
+
+#[test]
+fn fieldref_compares_every_candidate_in_both_modes() {
+    let ops = [
+        ("", "{a} = {b}"),
+        ("|contains", "strpos({a}, {b}) > 0"),
+        ("|startswith", "strpos({a}, {b}) = 1"),
+        ("|endswith", "right({a}, char_length({b})) = {b}"),
+    ];
+    let modes = [
+        (
+            backend_with(&[]),
+            "to_jsonb(\"A\")",
+            "to_jsonb(\"B\")",
+            "(to_jsonb(\"A\")) #>> '{}'",
+            "(to_jsonb(\"B\")) #>> '{}'",
+        ),
+        (
+            backend_with(&[("json_field", "data")]),
+            "data->'A'",
+            "data->'B'",
+            "data->>'A'",
+            "data->>'B'",
+        ),
+    ];
+    for (backend, a, b, text_a, text_b) in &modes {
+        for (modifier, cmp) in ops {
+            for cased in [false, true] {
+                for neq in [false, true] {
+                    let modifiers = format!(
+                        "{modifier}{}{}",
+                        if cased { "|cased" } else { "" },
+                        if neq { "|neq" } else { "" }
+                    );
+                    let q = convert_with(&fieldref_rule(&modifiers), backend).remove(0);
+                    let wrap = |x: &str| {
+                        if cased {
+                            format!("({x})")
+                        } else {
+                            format!("lower(({x}))")
+                        }
+                    };
+                    let fast = cmp
+                        .replace("{a}", &wrap(text_a))
+                        .replace("{b}", &wrap(text_b));
+                    let slow = cmp
+                        .replace("{a}", "__sigma_a_l.t")
+                        .replace("{b}", "__sigma_b_l.t");
+                    let expr = format!(
+                        "(CASE WHEN jsonb_typeof({a}) = 'string' AND jsonb_typeof({b}) = 'string' THEN {fast} ELSE EXISTS (WITH RECURSIVE __sigma_a_c(v) AS (SELECT {a} UNION ALL"
+                    );
+                    let prefix = if neq {
+                        format!("SELECT * FROM security_events WHERE ({expr}")
+                    } else {
+                        format!("SELECT * FROM security_events WHERE {expr}")
+                    };
+                    assert!(q.starts_with(&prefix), "{modifiers}: {q}");
+                    assert!(
+                        q.contains(&format!("__sigma_b_c(v) AS (SELECT {b} UNION ALL")),
+                        "{modifiers}: {q}"
+                    );
+                    // Equality intersects the two sides' texts; a substring
+                    // operator compares their pairs, or matches when either
+                    // side has more than 1024 of them.
+                    let tail = if modifier.is_empty() {
+                        assert!(
+                            q.contains(
+                                "INTERSECT SELECT __sigma_b_s.t FROM __sigma_b_c AS __sigma_b_r"
+                            ),
+                            "{modifiers}: {q}"
+                        );
+                        "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) END)"
+                            .to_string()
+                    } else {
+                        for side in ["a", "b"] {
+                            assert!(
+                                q.contains(&format!(
+                                    "(SELECT count(*) FROM (SELECT 1 FROM __sigma_{side}_c AS __sigma_{side}_r CROSS JOIN LATERAL"
+                                )),
+                                "{modifiers}: {q}"
+                            );
+                            assert!(
+                                q.contains(&format!(
+                                    "WHERE jsonb_typeof(__sigma_{side}_r.v) IN ('string','number','boolean') LIMIT 1025) AS __sigma_{side}_n) > 1024"
+                                )),
+                                "{modifiers}: {q}"
+                            );
+                        }
+                        assert!(!q.contains("LIMIT 1024"), "{modifiers}: {q}");
+                        format!(
+                            "WHERE jsonb_typeof(__sigma_b_r.v) IN ('string','number','boolean')) AS __sigma_b_l WHERE COALESCE({slow}, false)) END) END)"
+                        )
+                    };
+                    if neq {
+                        assert!(
+                            q.ends_with(&format!("{tail}) IS NOT TRUE")),
+                            "{modifiers}: {q}"
+                        );
+                    } else {
+                        assert!(q.ends_with(&tail), "{modifiers}: {q}");
+                    }
+                    assert_eq!(
+                        q.contains("SELECT lower((CASE jsonb_typeof(__sigma_a_r.v)"),
+                        !cased,
+                        "{modifiers}: {q}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fieldref_is_embedded_in_view_and_timescaledb_output() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let rule = fieldref_rule("");
+    let default = convert_format(&rule, &backend, "default").remove(0);
+    let predicate = default
+        .strip_prefix("SELECT * FROM security_events WHERE ")
+        .unwrap();
+    assert_eq!(
+        convert_format(&rule, &backend, "view"),
+        vec![format!(
+            "CREATE OR REPLACE VIEW sigma_6f1e2c3d_0000_4000_8000_0000000000aa AS {default}"
+        )]
+    );
+    assert_eq!(
+        convert_format(&rule, &backend, "timescaledb"),
+        vec![format!(
+            "SELECT time_bucket('1 hour', time) AS bucket, * FROM security_events WHERE {predicate}"
+        )]
+    );
+}
+
+#[test]
+fn continuous_aggregate_moves_fieldref_into_a_helper_function() {
+    for (backend, params, args) in [
+        (
+            backend_with(&[("json_field", "data")]),
+            "data jsonb",
+            "data",
+        ),
+        (
+            backend_with(&[]),
+            "\"A\" jsonb, \"B\" jsonb",
+            "to_jsonb(\"A\"), to_jsonb(\"B\")",
+        ),
+    ] {
+        let rule = fieldref_rule("");
+        let default = convert_format(&rule, &backend, "default").remove(0);
+        let predicate = default
+            .strip_prefix("SELECT * FROM security_events WHERE ")
+            .unwrap();
+        let name = "sigma_6f1e2c3d_0000_4000_8000_0000000000aa";
+        let queries = convert_format(&rule, &backend, "continuous_aggregate");
+        let helper = &helper_functions(&queries)[0].0;
+        assert!(
+            helper.starts_with("sigma_6f1e2c3d_0000_4000_8000_0000000000_"),
+            "{helper}"
+        );
+        assert_eq!(
+            queries,
+            vec![format!(
+                "CREATE OR REPLACE FUNCTION {helper}({params}) RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE \
+                 AS $sigma_p0$ SELECT {predicate} $sigma_p0$;\n\n\
+                 CREATE MATERIALIZED VIEW {name} WITH (timescaledb.continuous) AS \
+                 SELECT time_bucket('1 hour', time) AS bucket, count(*) AS event_count FROM security_events \
+                 WHERE {helper}({args}) GROUP BY time_bucket('1 hour', time) WITH NO DATA"
+            )]
+        );
+    }
+}
+
+#[test]
+fn continuous_aggregate_keeps_the_string_arm_inline() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let q = convert_format(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ab\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains: '1'\n  condition: sel\n",
+        &backend,
+        "continuous_aggregate",
+    )
+    .remove(0);
+    let (functions, view) = q.rsplit_once(";\n\n").unwrap();
+    let helper = &helper_functions(std::slice::from_ref(&q))[0].0;
+    assert!(
+        functions.starts_with(&format!(
+            "CREATE OR REPLACE FUNCTION {helper}(data jsonb) RETURNS boolean \
+             LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $sigma_p0$ SELECT EXISTS (WITH RECURSIVE __sigma_c(v) AS (SELECT data->'F'"
+        )),
+        "{q}"
+    );
+    assert!(
+        view.contains(&format!(
+            "WHERE (((jsonb_typeof(data->'F') = 'string' AND data->>'F' ILIKE '%1%') OR \
+             (jsonb_typeof(data->'F') = 'number' AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
+             THEN {i64} AND (data->'F')::numeric::text ILIKE '%1%' END))) OR \
+             ((jsonb_typeof(data->'F') IN ('number','boolean','array') AND (CASE WHEN jsonb_typeof(data->'F') = 'number' \
+             THEN NOT ({i64}) ELSE true END)) AND {helper}(data)))",
+            i64 = is_i64("(data->'F')::numeric")
+        )),
+        "{q}"
+    );
+    assert!(!view.contains("EXISTS"), "{q}");
+}
+
+#[test]
+fn continuous_aggregate_needs_no_helper_for_a_path_predicate() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let q = convert_format(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ae\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains: x\n  condition: sel\n",
+        &backend,
+        "continuous_aggregate",
+    )
+    .remove(0);
+    assert!(!q.contains("CREATE OR REPLACE FUNCTION"), "{q}");
+    assert!(
+        q.contains(&format!(
+            "WHERE {} GROUP BY",
+            jsonb_key_re("data", "F", "ILIKE '%x%'", "[Xx]")
+        )),
+        "{q}"
+    );
+}
+
+#[test]
+fn continuous_aggregate_dollar_tag_avoids_rule_values() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let q = convert_format(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ac\nlogsource: {category: test}\ndetection:\n  sel:\n    a.b|re: 'x $sigma_p0$ y'\n  condition: sel\n",
+        &backend,
+        "continuous_aggregate",
+    )
+    .remove(0);
+    assert!(q.contains("AS $sigma_p0_$ SELECT "), "{q}");
+    assert!(q.contains("'x $sigma_p0$ y'"), "{q}");
+    assert!(
+        q.contains(" $sigma_p0_$;\n\nCREATE MATERIALIZED VIEW"),
+        "{q}"
+    );
+}
+
+#[test]
+fn continuous_aggregate_numbers_helpers_per_predicate() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let q = convert_format(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000ad\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    a.b: x\n    n|gt: 3\n    conns[any]:\n      proto: tcp\n      c.d: y\n  condition: sel\n",
+        &backend,
+        "continuous_aggregate",
+    )
+    .remove(0);
+    let view = q.rsplit_once(";\n\n").unwrap().1;
+    assert_distinct_helpers(std::slice::from_ref(&q), 3);
+    for (n, (name, definition)) in helper_functions(std::slice::from_ref(&q))
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            name.starts_with("sigma_6f1e2c3d_0000_4000_8000_0000000000_"),
+            "{q}"
+        );
+        assert!(definition.contains("(data jsonb) RETURNS boolean"), "{q}");
+        assert!(
+            definition.contains(&format!("AS $sigma_p{n}$ SELECT ")),
+            "{q}"
+        );
+        assert!(view.contains(&format!("{name}(data)")), "{q}");
+    }
+    assert!(!view.contains("EXISTS"), "{q}");
+    assert!(!view.contains("WITH RECURSIVE"), "{q}");
+}
+
+// --- Array fields ---
+
+/// The helper functions `queries` create, as `(name, definition)`.
+fn helper_functions(queries: &[String]) -> Vec<(String, String)> {
+    queries
+        .iter()
+        .flat_map(|q| q.split(";\n\n"))
+        .filter_map(|s| {
+            let rest = s.strip_prefix("CREATE OR REPLACE FUNCTION ")?;
+            Some((rest.split_once('(')?.0.to_string(), s.to_string()))
+        })
+        .collect()
+}
+
+/// Every helper of `queries` has its own name, at most 63 bytes long, so no
+/// statement replaces another query's helper.
+fn assert_distinct_helpers(queries: &[String], expected: usize) {
+    let helpers = helper_functions(queries);
+    assert_eq!(helpers.len(), expected, "{queries:#?}");
+    let names: std::collections::BTreeSet<&str> = helpers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names.len(), helpers.len(), "{queries:#?}");
+    for name in names {
+        assert!(name.len() <= 63, "{name}");
+    }
+}
+
+/// Convert each rule of `yaml` to `continuous_aggregate`, every condition.
+fn continuous_aggregates(yaml: &str) -> Vec<String> {
+    let backend = backend_with(&[("json_field", "data")]);
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let output =
+        crate::convert_collection(&backend, &collection, &[], "continuous_aggregate").unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    output.queries.into_iter().flat_map(|r| r.queries).collect()
+}
+
+#[test]
+fn two_rules_same_sanitized_name() {
+    // Both titles sanitize to the view name `sigma_same_name`.
+    let queries = continuous_aggregates(
+        "title: Same Name\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n\
+         ---\n\
+         title: same-name\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: C\n  condition: sel\n",
+    );
+    assert_eq!(
+        view_names(&queries),
+        ["sigma_same_name", "sigma_same_name_2"]
+    );
+    assert_distinct_helpers(&queries, 2);
+}
+
+#[test]
+fn two_conditions_one_rule() {
+    let queries = continuous_aggregates(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000af\nlogsource: {category: test}\n\
+         detection:\n  one:\n    A|fieldref: B\n  two:\n    A|fieldref: C\n  condition:\n    - one\n    - two\n",
+    );
+    assert_eq!(queries.len(), 2);
+    assert_distinct_helpers(&queries, 2);
+}
+
+#[test]
+fn long_titles_shared_prefix() {
+    let long = "x".repeat(70);
+    let queries = continuous_aggregates(&format!(
+        "title: {long}1\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n\
+         ---\n\
+         title: {long}2\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n"
+    ));
+    assert_distinct_helpers(&queries, 2);
+}
+
+/// The names of the views `queries` create.
+fn view_names(queries: &[String]) -> Vec<String> {
+    queries
+        .iter()
+        .flat_map(|q| q.split(";\n\n"))
+        .filter_map(|s| {
+            let rest = s
+                .strip_prefix("CREATE OR REPLACE VIEW ")
+                .or_else(|| s.strip_prefix("CREATE MATERIALIZED VIEW "))?;
+            Some(rest.split_once(' ')?.0.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn each_condition_of_a_rule_gets_its_own_view() {
+    let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b1\nlogsource: {category: test}\n\
+                detection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    for format in ["view", "continuous_aggregate"] {
+        let queries = convert_format(rule, &backend_with(&[]), format);
+        assert_eq!(
+            view_names(&queries),
+            [
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1",
+                "sigma_6f1e2c3d_0000_4000_8000_0000000000b1_1"
+            ],
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn long_view_names_stay_distinct_within_the_identifier_limit() {
+    let long = "x".repeat(70);
+    let names: Vec<String> = ["1", "2"]
+        .iter()
+        .flat_map(|end| {
+            view_names(&convert_format(
+                &format!(
+                    "title: {long}{end}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+                ),
+                &backend_with(&[]),
+                "view",
+            ))
+        })
+        .collect();
+    assert_ne!(names[0], names[1]);
+    for name in &names {
+        assert_eq!(name.len(), 63, "{name}");
+        assert!(
+            name.starts_with(&format!("sigma_{}", &long[..40])),
+            "{name}"
+        );
+    }
+    // A name within the limit is kept as it was.
+    assert_eq!(
+        view_names(&convert_format(
+            &format!(
+                "title: {}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n",
+                "y".repeat(57)
+            ),
+            &backend_with(&[]),
+            "view",
+        )),
+        [format!("sigma_{}", "y".repeat(57))]
+    );
+}
+
+/// Convert `yaml` as one collection to `format`, every condition of every
+/// emitted rule.
+fn collection_queries(yaml: &str, format: &str) -> Vec<String> {
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], format).unwrap();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    output.queries.into_iter().flat_map(|r| r.queries).collect()
+}
+
+fn titled(title: &str) -> String {
+    format!(
+        "title: {title}\nlogsource: {{category: test}}\ndetection:\n  sel:\n    A: x\n  condition: sel\n"
+    )
+}
+
+#[test]
+fn rules_whose_titles_sanitize_alike_get_their_own_views() {
+    let yaml = ["Same Name", "same-name", "Other", "Same_Name"]
+        .map(titled)
+        .join("---\n");
+    for format in ["view", "continuous_aggregate"] {
+        assert_eq!(
+            view_names(&collection_queries(&yaml, format)),
+            [
+                "sigma_same_name",
+                "sigma_same_name_2",
+                "sigma_other",
+                "sigma_same_name_3"
+            ],
+            "{format}"
+        );
+    }
+    // Converted on its own, each rule keeps the plain name.
+    assert_eq!(
+        view_names(&convert_format(
+            &titled("same-name"),
+            &backend_with(&[]),
+            "view"
+        )),
+        ["sigma_same_name"]
+    );
+}
+
+#[test]
+fn a_suffixed_view_name_skips_names_of_other_conditions() {
+    // `x` names its second condition's view `sigma_x_1`, which is also the
+    // base name of `x 1`.
+    let two_conditions = "title: x\nlogsource: {category: test}\ndetection:\n  one:\n    A: x\n  two:\n    B: y\n  condition:\n    - one\n    - two\n";
+    let yaml = format!("{two_conditions}---\n{}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x", "sigma_x_1", "sigma_x_1_2"]
+    );
+    // The other way round, `x` takes the next free base for both views.
+    let yaml = format!("{}---\n{two_conditions}", titled("x 1"));
+    assert_eq!(
+        view_names(&collection_queries(&yaml, "view")),
+        ["sigma_x_1", "sigma_x_2", "sigma_x_2_1"]
+    );
+}
+
+#[test]
+fn a_rule_without_a_query_of_its_own_claims_no_view_name() {
+    let yaml = format!(
+        "name: base\n{}---\n{}---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [base]\n  group-by: [A]\n  timespan: 1h\n  condition: {{gte: 2}}\n",
+        titled("Same Name"),
+        titled("same-name")
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    let output = crate::convert_collection(&backend_with(&[]), &collection, &[], "view").unwrap();
+    let detections: Vec<String> = output
+        .queries
+        .into_iter()
+        .filter(|r| r.rule_title == "same-name")
+        .flat_map(|r| r.queries)
+        .collect();
+    assert_eq!(view_names(&detections), ["sigma_same_name"]);
+}
+
+#[test]
+fn other_formats_claim_no_names() {
+    let collection = parse_sigma_yaml(&titled("same-name")).unwrap();
+    let mut scope = crate::ConversionScope::new();
+    for format in ["default", "timescaledb"] {
+        backend_with(&[])
+            .convert_rule_in_scope(
+                &collection.rules[0],
+                format,
+                &PipelineState::default(),
+                &mut scope,
+            )
+            .unwrap();
+    }
+    assert!(scope.get("view", "sigma_same_name").is_none());
+}
+
+#[test]
+fn a_helper_named_like_another_rules_different_helper_fails_conversion() {
+    let backend = backend_with(&[("json_field", "data")]);
+    let rule = parse_sigma_yaml(
+        "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b2\nlogsource: {category: test}\n\
+         detection:\n  sel:\n    A|fieldref: B\n  condition: sel\n",
+    )
+    .unwrap()
+    .rules
+    .remove(0);
+    let state = PipelineState::default();
+    let mut scope = crate::ConversionScope::new();
+    let first = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut scope)
+        .unwrap();
+    let (name, _) = helper_functions(&first).remove(0);
+    let recorded = scope.get("function", &name).unwrap().clone();
+    assert_eq!(recorded.owner, "6f1e2c3d-0000-4000-8000-0000000000b2");
+    // The same helper again is the same function.
+    let mut again = crate::ConversionScope::new();
+    again.claim("function", &name, recorded.clone());
+    assert!(
+        backend
+            .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut again)
+            .is_ok()
+    );
+    // A different definition under the name, from another rule, is refused.
+    let mut clash = crate::ConversionScope::new();
+    clash.claim(
+        "function",
+        &name,
+        crate::ScopedObject {
+            owner: "other-rule".to_string(),
+            definition: "different".to_string(),
+        },
+    );
+    let err = backend
+        .convert_rule_in_scope(&rule, "continuous_aggregate", &state, &mut clash)
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "rule conversion failed: helper function {name} of rule \
+             '6f1e2c3d-0000-4000-8000-0000000000b2' has the same name as a different helper \
+             function of rule 'other-rule'"
+        )
+    );
+    // The refused rule records nothing.
+    assert!(
+        clash
+            .get("view", "sigma_6f1e2c3d_0000_4000_8000_0000000000b2")
+            .is_none()
+    );
+}
+
+#[test]
+fn helper_names_embed_their_definition() {
+    let rule = "title: T\nid: 6f1e2c3d-0000-4000-8000-0000000000b0\nlogsource: {category: test}\n\
+                detection:\n  sel:\n    A|fieldref: B\n  condition: sel\n";
+    let first = helper_functions(&continuous_aggregates(rule));
+    let again = helper_functions(&continuous_aggregates(rule));
+    assert_eq!(first, again);
+    let (name, _) = &first[0];
+    let (prefix, hash) = name.rsplit_once('_').unwrap();
+    assert_eq!(prefix, "sigma_6f1e2c3d_0000_4000_8000_0000000000");
+    assert_eq!(hash.len(), 16);
+    assert!(
+        hash.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    let changed = helper_functions(&continuous_aggregates(&rule.replace(": B", ": C")));
+    assert_ne!(changed[0].0, *name);
+}
+
+#[test]
+fn array_fields_option_lists_columns() {
+    assert_eq!(
+        backend_with(&[("array_fields", " Tags, ,hosts,")]).array_fields,
+        ["Tags", "hosts"]
+    );
+    assert!(backend_with(&[]).array_fields.is_empty());
+}
+
+const ARRAY_FIELDS_RULE: &str = "title: T\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    Tags: x\n    Name: y\n  condition: sel\n";
+
+#[test]
+fn array_fields_read_declared_columns_through_to_jsonb() {
+    let q = convert_with(
+        ARRAY_FIELDS_RULE,
+        &backend_with(&[("array_fields", "Tags")]),
+    )
+    .remove(0);
+    assert_eq!(
+        q,
+        format!(
+            "SELECT * FROM security_events WHERE (CASE WHEN jsonb_typeof(to_jsonb(\"Tags\")) = 'string' \
+             THEN (to_jsonb(\"Tags\")) #>> '{{}}' ILIKE 'x' ELSE {} END) AND \"Name\" ILIKE 'y'",
+            any_path("to_jsonb(\"Tags\")", &like_regex(&["^[Xx]$"]))
+        )
+    );
+    assert_eq!(
+        convert(ARRAY_FIELDS_RULE),
+        vec![r#"SELECT * FROM security_events WHERE "Tags" ILIKE 'x' AND "Name" ILIKE 'y'"#]
+    );
+}
+
+#[test]
+fn array_fields_come_from_pipeline_state_too() {
+    let collection = parse_sigma_yaml(ARRAY_FIELDS_RULE).unwrap();
+    for value in [
+        serde_json::json!("Name, Other"),
+        serde_json::json!(["Name"]),
+    ] {
+        let mut state = PipelineState::default();
+        state.set_state("array_fields".to_string(), value.clone());
+        let q = backend_with(&[("array_fields", "Tags")])
+            .convert_rule(&collection.rules[0], "default", &state)
+            .unwrap()
+            .remove(0);
+        assert!(q.contains("to_jsonb(\"Tags\")"), "{value}: {q}");
+        assert!(q.contains("to_jsonb(\"Name\")"), "{value}: {q}");
+    }
+    let mut state = PipelineState::default();
+    state.set_state("array_fields".to_string(), serde_json::json!(5));
+    let err = PostgresBackend::new()
+        .convert_rule(&collection.rules[0], "default", &state)
+        .unwrap_err();
+    assert!(err.to_string().contains("array_fields"), "{err}");
+}
+
+#[test]
+fn array_fields_allow_paths_indexes_and_blocks_into_declared_columns() {
+    let backend = backend_with(&[("array_fields", "Hosts")]);
+    let q = convert_with(
+        "title: T\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    Hosts.addr: a\n    Hosts[0]: b\n    Hosts[any]:\n      addr: c\n  condition: sel\n",
+        &backend,
+    )
+    .remove(0);
+    assert!(
+        q.starts_with(
+            "SELECT * FROM security_events WHERE (CASE WHEN jsonb_typeof(to_jsonb(\"Hosts\")->'addr') = 'string' \
+             THEN to_jsonb(\"Hosts\")->>'addr' ILIKE 'a' WHEN (CASE WHEN jsonb_typeof(to_jsonb(\"Hosts\")->'addr') = 'number' THEN"
+        ),
+        "{q}"
+    );
+    assert!(
+        q.contains("ELSE EXISTS (WITH RECURSIVE __sigma_w(v, i) AS (SELECT to_jsonb(\"Hosts\"), 1"),
+        "{q}"
+    );
+    assert!(
+        q.contains(
+            "(CASE WHEN jsonb_typeof(to_jsonb(\"Hosts\")->0) = 'string' AND jsonb_typeof(to_jsonb(\"Hosts\")) = 'array' \
+             THEN to_jsonb(\"Hosts\")->>0 ILIKE 'b'"
+        ),
+        "{q}"
+    );
+    assert!(
+        q.contains(
+            "EXISTS (SELECT 1 FROM jsonb_array_elements((CASE WHEN to_jsonb(\"Hosts\") IS NULL"
+        ),
+        "{q}"
+    );
+    for field in ["Other[0]", "Other[any]"] {
+        let rule = if field.ends_with("[any]") {
+            format!(
+                "title: T\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {field}:\n      addr: c\n  condition: sel\n"
+            )
+        } else {
+            format!(
+                "title: T\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {field}: c\n  condition: sel\n"
+            )
+        };
+        let collection = parse_sigma_yaml(&rule).unwrap();
+        assert!(
+            matches!(
+                backend.convert_rule(&collection.rules[0], "default", &PipelineState::default()),
+                Err(ConvertError::UnsupportedArrayMatching)
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn array_fields_root_column_wins_over_the_walk() {
+    let q = convert_with(
+        "title: T\nlogsource: {category: test}\ndetection:\n  sel:\n    a.b: x\n  condition: sel\n",
+        &backend_with(&[("array_fields", "a,a.b")]),
+    )
+    .remove(0);
+    assert!(
+        q.contains("AND (to_jsonb(\"a.b\")) IS NULL THEN to_jsonb(a)->>'b' ILIKE 'x'"),
+        "{q}"
+    );
+    assert!(
+        q.contains(
+            "CASE WHEN (to_jsonb(\"a.b\")) IS NOT NULL THEN to_jsonb(\"a.b\") ELSE to_jsonb(a) END"
+        ),
+        "{q}"
+    );
+}
+
+#[test]
+fn array_fields_null_and_exists() {
+    let q = convert_with(
+        "title: T\nlogsource: {category: test}\ndetection:\n  sel:\n    Tags: null\n    Hosts|exists: true\n  condition: sel\n",
+        &backend_with(&[("array_fields", "Tags,Hosts")]),
+    );
+    assert_eq!(
+        q,
+        vec![
+            "SELECT * FROM security_events WHERE (to_jsonb(\"Tags\") IS NULL OR jsonb_typeof(to_jsonb(\"Tags\")) = 'null') \
+             AND to_jsonb(\"Hosts\") IS NOT NULL"
+        ]
+    );
+}
+
+#[test]
+fn float_literals_match_within_epsilon_in_jsonb_mode() {
+    let q = convert_with(
+        "title: T\nlogsource: {category: test}\ndetection:\n  sel:\n    R: 0.5\n  condition: sel\n",
+        &backend_with(&[("json_field", "data")]),
+    )
+    .remove(0);
+    assert!(
+        q.contains(
+            "(CASE WHEN abs(COALESCE((__sigma_s.i)::float8, __sigma_s.f)) < 2 THEN abs(COALESCE((__sigma_s.i)::float8, __sigma_s.f) - '0.5'::float8) < 2.220446049250313e-16"
+        ),
+        "{q}"
     );
 }

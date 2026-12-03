@@ -11,11 +11,15 @@ use std::path::Path;
 use rsigma_parser::lint::fix::apply_fixes_to_source;
 use rsigma_parser::lint::{FileLintResult, LintWarning};
 
+use crate::output::escape_controls;
+
 /// Result of applying fixes to a set of files.
 pub struct FixResult {
     pub applied: usize,
     pub failed: usize,
     pub files_modified: usize,
+    /// Files left alone because they resolve outside the linted path.
+    pub files_skipped: usize,
 }
 
 /// Collect fixable warnings from lint results, grouped by file path.
@@ -34,21 +38,47 @@ fn collect_fixable_warnings(results: &[FileLintResult]) -> HashMap<&Path, Vec<&L
 /// Apply all safe fixes from lint results to the files on disk.
 ///
 /// For each file with fixable warnings:
-/// 1. Reads the file source.
-/// 2. Applies all safe fixes via [`apply_fixes_to_source`].
-/// 3. Writes the modified source back only if it actually changed.
-pub fn apply_fixes(results: &[FileLintResult]) -> FixResult {
+/// 1. Skips it when it resolves outside `root`, the linted file or
+///    directory, so a symlink in the tree cannot redirect the write, and
+///    writes it through directories held open below `root`, so one swapped
+///    for a symlink during the run cannot either.
+/// 2. Reads the file source.
+/// 3. Applies all safe fixes via [`apply_fixes_to_source`].
+/// 4. Writes the modified source back only if it actually changed.
+pub fn apply_fixes(results: &[FileLintResult], root: &Path) -> FixResult {
     let by_file = collect_fixable_warnings(results);
+    let real_root = std::fs::canonicalize(root).ok();
 
     let mut total_applied = 0usize;
     let mut total_failed = 0usize;
     let mut files_modified = 0usize;
+    let mut files_skipped = 0usize;
 
+    let mut by_file: Vec<_> = by_file.into_iter().collect();
+    by_file.sort_by_key(|(path, _)| *path);
     for (file_path, warnings) in &by_file {
-        let source = match std::fs::read_to_string(file_path) {
+        let inside = real_root.as_ref().and_then(|real_root| {
+            std::fs::canonicalize(file_path)
+                .ok()
+                .filter(|real| real.starts_with(real_root))
+                .map(|real| (real, real_root))
+        });
+        let Some((real, real_root)) = inside else {
+            eprintln!(
+                "  not fixing {}: it resolves outside {}",
+                escape_controls(&file_path.display().to_string()),
+                escape_controls(&root.display().to_string())
+            );
+            files_skipped += 1;
+            continue;
+        };
+        let source = match std::fs::read_to_string(&real) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("  cannot read {}: {e}", file_path.display());
+                eprintln!(
+                    "  cannot read {}: {e}",
+                    escape_controls(&file_path.display().to_string())
+                );
                 total_failed += warnings.len();
                 continue;
             }
@@ -58,8 +88,16 @@ pub fn apply_fixes(results: &[FileLintResult]) -> FixResult {
         total_failed += outcome.failed;
 
         if outcome.fixed_source != source {
-            if let Err(e) = std::fs::write(file_path, &outcome.fixed_source) {
-                eprintln!("  cannot write {}: {e}", file_path.display());
+            let beneath = if real_root.is_file() {
+                real_root.parent().unwrap_or(real_root)
+            } else {
+                real_root.as_path()
+            };
+            if let Err(e) = crate::fsutil::write_beneath(&real, &outcome.fixed_source, beneath) {
+                eprintln!(
+                    "  cannot write {}: {e}",
+                    escape_controls(&file_path.display().to_string())
+                );
                 total_failed += outcome.applied;
             } else {
                 total_applied += outcome.applied;
@@ -72,5 +110,6 @@ pub fn apply_fixes(results: &[FileLintResult]) -> FixResult {
         applied: total_applied,
         failed: total_failed,
         files_modified,
+        files_skipped,
     }
 }

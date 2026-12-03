@@ -119,6 +119,7 @@ fn parse_meta<T: std::str::FromStr>(
 mod tests {
     use super::*;
     use crate::tools::handler;
+    use rsigma_convert::reverse::MAX_REVERSE_QUERY_LEN;
 
     fn input(query: &str) -> ReverseInput {
         ReverseInput {
@@ -169,6 +170,26 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_query_reports_error_envelope() {
+        let mcp = handler();
+        let deep = format!("{}a:1{}", "(".repeat(30_000), ")".repeat(30_000));
+        for query in [deep, format!("{}a:1", "NOT ".repeat(16_000))] {
+            let v = mcp.run_reverse_convert(input(&query)).unwrap();
+            assert_eq!(v["ok"], false, "envelope: {v}");
+            assert!(
+                v["error"].as_str().unwrap().contains("maximum depth"),
+                "{v}"
+            );
+        }
+        let v = mcp
+            .run_reverse_convert(input(&"x".repeat(MAX_REVERSE_QUERY_LEN + 1)))
+            .unwrap();
+        assert_eq!(v["ok"], false, "envelope: {v}");
+        let v = mcp.run_reverse_convert(input("EventID:1")).unwrap();
+        assert_eq!(v["ok"], true, "envelope: {v}");
+    }
+
+    #[test]
     fn unknown_dialect_is_an_input_error() {
         let mut i = input("EventID:1");
         i.dialect = Some("spl".into());
@@ -182,5 +203,26 @@ mod tests {
         i.level = Some("bogus".into());
         let err = handler().run_reverse_convert(i).unwrap_err();
         assert!(format!("{err:?}").contains("invalid level"));
+    }
+
+    #[test]
+    fn reverse_convert_long_field_returns_error_envelope() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let query = format!("{}:value", "f".repeat(2000));
+            let _ = done.send(handler().run_reverse_convert(input(&query)));
+        });
+        let v = result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("finishes within five seconds")
+            .unwrap();
+        assert_eq!(v["ok"], false, "envelope: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("longer than 256 bytes"),
+            "{v}"
+        );
     }
 }

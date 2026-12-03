@@ -4,11 +4,11 @@ description: "Every Prometheus metric the RSigma daemon exposes on /metrics: eva
 
 # Prometheus Metrics
 
-The `engine daemon` exposes Prometheus metrics on `GET /metrics` on the same `--api-addr` as the REST API. The full definition catalogue under `--all-features` (which is how the prebuilt release archives and the GHCR Docker image are built) is {{ rsigma.metrics.names }} metric names: {{ rsigma.metrics.always }} are always registered, and the OTLP ({{ rsigma.metrics.otlp }}), TLS ({{ rsigma.metrics.tls }}), and STIX source ({{ rsigma.metrics.stix }}) families are feature-gated on `daemon-otlp`, `daemon-tls`, and `stix-source` respectively. The runtime exposes the ones that have ever fired in a given process. The three field-observer surfaces always render their `# HELP`/`# TYPE` lines (and stay at zero unless `--observe-fields` was passed); the others follow the lazy-registration pattern documented per section below.
+The `engine daemon` exposes Prometheus metrics on `GET /metrics` on the same `--api-addr` as the REST API. The full definition catalogue under `--all-features` (which is how the prebuilt release archives and the GHCR Docker image are built) is {{ rsigma.metrics.names }} metric names: {{ rsigma.metrics.always }} are always registered, and the OTLP ({{ rsigma.metrics.otlp }}), TLS ({{ rsigma.metrics.tls }}), and STIX source ({{ rsigma.metrics.stix }}) families are feature-gated on `daemon-otlp`, `daemon-tls`, and `stix-source` respectively. The runtime exposes the ones that have ever fired in a given process. The five field-observer surfaces always render their `# HELP`/`# TYPE` lines (and stay at zero unless `--observe-fields` was passed); the others follow the lazy-registration pattern documented per section below.
 
 The exact source of truth is the [`daemon/metrics`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-cli/src/daemon/metrics.rs) module.
 
-## Engine core (32 metrics)
+## Engine core (40 metrics)
 
 These always show up. They cover ingest, matches, queue depth, back-pressure, reloads, and resource usage.
 
@@ -21,9 +21,16 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_detection_rules_loaded` | gauge | none | Number of detection rules currently loaded. |
 | `rsigma_correlation_rules_loaded` | gauge | none | Number of correlation rules currently loaded. |
 | `rsigma_rule_parse_errors` | gauge | none | Rule documents that failed to parse and were left out of the currently loaded rule set. A refused reload leaves it unchanged. {{ added "0.26.0" }} |
-| `rsigma_correlation_state_entries` | gauge | none | Active entries in the correlation state. Watch versus the `max_state_entries` cap (default 100000). |
+| `rsigma_runtime_placeholder_budget_exceeded_total` | counter | none | Rule evaluations, one per rule and event, in which a runtime placeholder or `fieldref` comparison of the rule or of one of its filters ran out of `--runtime-placeholder-budget`. It keeps counting across reloads. See [Runtime placeholder budget](modifiers.md#runtime-placeholder-budget). {{ added "unreleased" }} |
+| `rsigma_eval_undecided_total` | counter | `rule` | Detections fired with `"evaluation": "undecided_budget"`, by rule title: the budget left the rule's condition, or a filter's, undecided, so the rule fired rather than staying silent. See [Runtime placeholder budget](modifiers.md#runtime-placeholder-budget). {{ added "unreleased" }} |
+| `rsigma_runtime_placeholder_rules` | gauge | none | Loaded rules that fill `expand` placeholders from event fields at match time, whatever `--runtime-placeholders` is set to. A refused reload leaves it unchanged. {{ added "unreleased" }} |
+| `rsigma_cross_rule_ac_unindexed_fields` | gauge | none | Fields the cross-rule Aho-Corasick prefilter (`--cross-rule-ac`) left without an automaton in the current rule set, because a field had more than 100,000 distinct substring patterns or its automaton failed to build. Rules matching on such a field are always evaluated, so this only means the prefilter is doing less work. Zero without `--cross-rule-ac`. Refreshed on every scrape. {{ added "unreleased" }} |
+| `rsigma_correlation_state_entries` | gauge | none | Active entries in the correlation state. Watch versus the `max_state_entries` cap (default 100000). Pending absence groups (`rsigma_correlation_absence_pending`) are included here but do not count toward that cap. {{ added "unreleased" }} |
+| `rsigma_correlation_state_evictions_total` | counter | none | Correlation windows dropped because the state store hit `max_state_entries`: the stalest entries down to 90% of the cap. Pending absence groups are never dropped. A rising count means correlations can miss matches whose windows were dropped; raise the cap or shorten the windows. {{ added "unreleased" }} |
+| `rsigma_correlation_window_truncated_total` | counter | none | Entries dropped from inside a correlation window because the group reached its per-group entry cap (`max_group_entries` or `rsigma.max_group_entries`): distinct values for `value_count`, seconds with hits for the temporal types, and events otherwise. The aggregate of a truncated group can fall short, and a warning naming the correlation is logged at most once a minute of event time. {{ added "unreleased" }} |
+| `rsigma_correlation_future_events_skipped_total` | counter | none | Events that fed a correlation but were skipped for it because their timestamp was further ahead of the wall clock than `max_future_skew`. A rising count points at a source with a skewed clock or a timezone parsed wrong. {{ added "unreleased" }} |
 | `rsigma_reloads_total` | counter | none | Total reload attempts (file watcher, SIGHUP, `POST /api/v1/reload`). |
-| `rsigma_reloads_failed_total` | counter | none | Reload attempts that were refused, for example a compile error, every rule failing to parse, or any parse error under `--strict-rules`. The previous rules stay active. |
+| `rsigma_reloads_failed_total` | counter | none | Reload attempts that were refused, for example a compile error, every rule failing to parse, any parse error under `--strict-rules`, or a rule with runtime placeholders under `--runtime-placeholders reject`. The previous rules stay active. {{ added "unreleased" }} |
 | `rsigma_ruleset_rules_loaded` | gauge | `ruleset`, `kind` | Rules loaded per named ruleset, split into detection and correlation counts. Stays absent unless the daemon runs named rulesets. {{ added "0.28.0" }} |
 | `rsigma_ruleset_matches_total` | counter | `ruleset`, `kind` | Matches produced per named ruleset, split into detection and correlation. Stays absent unless the daemon runs named rulesets. {{ added "0.28.0" }} |
 | `rsigma_ruleset_events_skipped_total` | counter | `ruleset` | Events kept away from a named ruleset by its `when` schema binding. Stays absent unless the daemon runs named rulesets. {{ added "0.28.0" }} |
@@ -33,10 +40,17 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_api_auth_failures_total` | counter | `reason` (`unauthorized`, `forbidden`) | API requests rejected by [bearer-token authentication](http-api.md#authentication): `unauthorized` is a missing or unrecognized token, `forbidden` a recognized token without the required permission. Each label value surfaces after its first rejection. Stays absent while authentication is disabled. |
 | `rsigma_audit_records_total` | counter | none | Control-plane API calls recorded in the [audit trail](http-api-state.md#audit-trail). Stays absent when audit is disabled (no `--state-db`). |
 | `rsigma_audit_write_errors_total` | counter | none | Audit trail SQLite insert or optional sink emission failures. |
+| `rsigma_audit_evicted_total` | counter | `reason` (`max_age`, `max_entries`) | Audit trail rows removed by retention: `max_age` for rows past the age limit, `max_entries` for rows past their principal's share of the row cap. Both label values are present from the first scrape. {{ added "unreleased" }} |
+| `rsigma_audit_rate_limited_total` | counter | none | Audited API writes refused with `429` by the per-token `daemon.api.audit.rate_limit`. {{ added "unreleased" }} |
+| `rsigma_audit_sink_dropped_total` | counter | none | Audit lines not sent to `daemon.api.audit.sink` because its queue was full. The state database still keeps them. {{ added "unreleased" }} |
 | `rsigma_uptime_seconds` | gauge | none | Daemon uptime in seconds. |
 | `rsigma_input_queue_depth` | gauge | none | Events currently buffered in the source→engine channel. Tracked for every input, including the HTTP and OTLP push receivers. |
 | `rsigma_output_queue_depth` | gauge | none | Results currently buffered in the engine→sink channel. |
 | `rsigma_back_pressure_events_total` | counter | none | Times a source was blocked on a full event channel, for every input including OTLP. {{ added "0.28.0" }} The matching `Input channel full, backpressure applied` warning is logged at most once every 10 seconds with a `suppressed` count. {{ added "0.28.0" }} |
+| `rsigma_input_dropped_total` | counter | `source` (`stdin`, `unix`, `nats`), `reason` (`too_long`, `blank`) | Input records a source dropped: a line or NATS message over 1 MiB (`too_long`), or an empty NATS message, which is acked (`blank`). See [Line input](../cli/engine/daemon.md#line-input). Registered unconditionally. {{ added "unreleased" }} |
+| `rsigma_input_invalid_utf8_total` | counter | `source` (`stdin`, `unix`, `nats`, `http`) | Input records that were not valid UTF-8 and were evaluated with the invalid bytes replaced by `U+FFFD`. `http` is `POST /api/v1/events`. Registered unconditionally. {{ added "unreleased" }} |
+| `rsigma_input_duplicate_fields_total` | counter | `format` (`logfmt`, `cef`, `syslog`) | Repeated keys dropped from decoded key-value events, which keep the first value of each key: a logfmt key or CEF extension that appeared before in the line, a CEF extension named after a header field, or a repeated syslog structured-data parameter. Registered unconditionally. {{ added "unreleased" }} |
+| `rsigma_input_source_failed_total` | counter | `source` (`stdin`) | Times an input source stopped on a read error instead of at the end of its input. The daemon then reports not ready and exits `4`. Registered unconditionally. {{ added "unreleased" }} |
 | `rsigma_event_processing_seconds` | histogram | none | Per-event processing latency. |
 | `rsigma_batch_phase_duration_seconds` | histogram | `phase` (`parse`, `decode_merge`, `observe`, `evaluate`, `result_merge`, `dispatch`) | Wall-clock duration of each batch-processing phase. `parse` is the parallel format parse; `decode_merge` is the ordered post-parse merge and optional event filter; `observe` covers field/schema observers and decoded taps; `evaluate` is engine detection/correlation; `result_merge` is per-line result assembly and counters; `dispatch` is the daemon's post-batch ack/sink enqueue loop. Compare `_sum` deltas over the same interval to rank serial share without inferring it from throughput. |
 | `rsigma_pipeline_latency_seconds` | histogram | none | Latency from event dequeue to dispatch, before enrichment and sink delivery. {{ added "0.28.0" }} |
@@ -45,11 +59,24 @@ These always show up. They cover ingest, matches, queue depth, back-pressure, re
 | `rsigma_dlq_write_failures_total` | counter | none | Dead-letter queue entries the `--dlq` sink failed to write. Each one is a lost event that was already acked. {{ added "0.25.0" }} |
 | `rsigma_sink_queue_depth` | gauge | `sink` | Results buffered in each sink's delivery queue. |
 | `rsigma_sink_retries_total` | counter | `sink` | Sink delivery retries after a retryable failure. Retries are counted per result: when a whole NATS or OTLP batch fails, each result in it is retried separately, with its own backoff, and counts its own retry. {{ added "0.28.0" }} |
-| `rsigma_sink_dropped_total` | counter | `sink` | Results dropped because a lossy sink's queue was full (`?on_full=drop`). |
-| `rsigma_sink_delivery_failures_total` | counter | `sink` | Sink deliveries that exhausted retries and were routed to the DLQ. |
+| `rsigma_sink_dropped_total` | counter | `sink` | Results dropped because a lossy sink's queue was full (`?on_full=drop`). Results and incidents outside a sink's scope (its tenant, a webhook's `kind` and `scope`) are never queued, so they never count here. {{ added "unreleased" }} |
+| `rsigma_sink_delivery_failures_total` | counter | `sink` | Sink deliveries that failed for good (retries exhausted or a permanent error) and were routed to the DLQ. A webhook counts each result it parks on its own. {{ added "unreleased" }} |
 | `rsigma_sink_otlp_rejected_records_total` | counter | `sink` (`otlp`) | Log records an OTLP collector accepted the request for but rejected in a partial success. They are not retried. {{ added "0.28.0" }} |
 | `rsigma_webhook_requests_total` | counter | `webhook_id`, `outcome` (`success`, `permanent_failure`, `rate_limited_wait`) | Webhook requests by outcome. `rate_limited_wait` counts token-bucket waits and can co-occur with a later `success` or `permanent_failure` on the same attempt. Queue depth, retries, drops, and DLQ routing are read from the shared per-sink series above, keyed by `sink=<webhook id>` (one-to-one with `webhook_id`). |
 | `rsigma_webhook_request_duration_seconds` | histogram | `webhook_id` | Per-webhook HTTP request latency. |
+
+## Absence correlations (6 metrics)
+
+Exposed unconditionally. The pending gauge and the `reason` label sets of the refused and evicted counters are pre-registered so they appear on the first scrape; the other counters surface after their first increment. See [Missing events and silent entities](../guide/correlations.md#missing-events-and-silent-entities).
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `rsigma_correlation_absence_pending` | gauge | none | Absence groups with a pending obligation or an armed deadman, which is the quantity `--max-absence-entries` bounds. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_fired_total` | counter | none | Absence obligations and deadmen that fired without cancellation, including alerts that suppression then dropped. Emitted alerts also count in `rsigma_correlation_matches_total` and `rsigma_correlation_matches_by_rule_total`. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_cancelled_total` | counter | none | Absence obligations cancelled by a negated hit. A deadman slide is not a cancellation, and an obligation never opened because of the pre-check is not counted. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_refused_total` | counter | `reason` (`global_cap`, `tenant_quota`, `group_cap`) | Absence hits refused because the global absence cap, a tenant's state quota, or the group's pending cap was reached. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_evicted_total` | counter | `reason` (`global_cap`) | Pending absence groups dropped at the global absence cap to make room for a group whose next deadline is sooner. The group that would fire last goes first. {{ added "unreleased" }} |
+| `rsigma_correlation_absence_late_negatives_total` | counter | none | Negated hits that arrived after their obligation fired, and late deadman heartbeats. A rising count is how to size `rsigma.absence_grace`. {{ added "unreleased" }} |
 
 ## Per-rule labels (2 metrics)
 
@@ -64,35 +91,41 @@ These counters carry labels that identify which rule fired. They surface on `/me
 
 These two families feed the silence and noisy signals of [`rule hygiene`](../cli/rule/hygiene.md) (and the production-volume column of [`rule scorecard`](../cli/rule/scorecard.md)): pass a saved scrape or a live endpoint as `--metrics` and they join per-rule by `rule_title`.
 
-## Dynamic sources (11 metrics)
+## Dynamic sources (13 metrics)
 
 Exposed when one or more dynamic sources are configured. The labelled counters surface after the first resolve attempt for the relevant source; `source_cache_hits_total` and `source_resolve_seconds` are global (no `source_id` label).
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_source_resolves_total` | counter | `source_id`, `source_type` (`file`, `http`, `command`, `nats`, `watchlist`, `taxii`) | Total dynamic source resolution attempts. Counts every attempt, successful or not. |
-| `rsigma_source_resolve_errors_total` | counter | `source_id`, `error_kind` (`Fetch`, `Parse`, `Extract`, `Timeout`, `ResourceLimit`) | Failed dynamic source resolutions. |
+| `rsigma_source_resolve_errors_total` | counter | `source_id`, `error_kind` (`Fetch`, `Parse`, `Extract`, `Timeout`, `ResourceLimit`, `Panic`) | Failed dynamic source resolutions. `Panic` counts a resolver that panicked; the panic fails only that source. {{ added "unreleased" }} |
 | `rsigma_source_resolve_seconds` | histogram | none | Dynamic source resolution latency. Aggregated across all sources. |
 | `rsigma_source_cache_hits_total` | counter | none | Times cached source data was served on resolution failure. Aggregated across all sources. |
 | `rsigma_source_last_resolved_timestamp` | gauge | `source_id` | Unix timestamp of the last successful resolution per source. Alert on staleness. |
 | `rsigma_source_rebuilds_total` | counter | `result` (`success`, `error`) | Rule rebuilds triggered by a changed pipeline source value. {{ added "0.28.0" }} |
 | `rsigma_watchlist_indicators` | gauge | `source_id` | Current unexpired indicators in a watchlist. One series per declared watchlist, starting at 0. {{ added "0.28.0" }} |
 | `rsigma_watchlist_changes_total` | counter | `source_id`, `op` (`add`, `update`, `remove`, `expire`) | Watchlist indicator changes. {{ added "0.28.0" }} |
+| `rsigma_watchlist_refresh_pending` | gauge | `source_id` | 1 while a watchlist change has not reached the source cache that rule rebuilds and `lookup` enrichers read, 0 otherwise. One series per declared watchlist, starting at 0. {{ added "unreleased" }} |
+| `rsigma_watchlist_refresh_delay_seconds` | histogram | `source_id` | Time from a watchlist change to the source cache holding it, measured from the oldest change a refresh applies. {{ added "unreleased" }} |
 | `rsigma_stix_source_indicators` | gauge | `source_id` | Active indicators in a STIX source after lifecycle and the cap. An indicator that emits nothing is not included. Requires `stix-source`. One series per declared STIX source, starting at 0. {{ added "0.28.0" }} |
 | `rsigma_stix_source_objects_total` | counter | `source_id` | STIX objects received while resolving a STIX source. Requires `stix-source`. {{ added "0.28.0" }} |
 | `rsigma_stix_source_skipped_total` | counter | `source_id`, `reason` (`revoked`, `expired`, `not_yet_valid`, `low_confidence`, `pattern_type`, `unsupported_pattern`, `unmapped_observable`, `invalid_pattern`, `over_limit`) | Indicators or observables left out of a STIX source value on that resolve. An id that stays out is not counted again on later polls. Requires `stix-source`. Each reason is registered at 0. {{ added "0.28.0" }} |
 
-The `error_kind` values come from `rsigma_runtime::sources::SourceErrorKind`. `Fetch` covers HTTP, file, command, NATS connect-or-read, and TAXII poll failures (per-protocol details land in the `error_message` log field, not the label). `ResourceLimit` covers the 10 MiB body cap, 30 s command exec cap, and similar.
+The `error_kind` values come from `rsigma_runtime::sources::SourceErrorKind`. `Fetch` covers HTTP, file, command, NATS connect-or-read, and TAXII poll failures (per-protocol details land in the `error_message` log field, not the label). `ResourceLimit` covers the 10 MiB body cap, 30 s command exec cap, and similar. `Timeout` also covers a TAXII poll that reaches `poll_timeout` without moving its cursor.
 
 ## Enrichment (13 metrics)
 
-Exposed when the daemon is built with `daemon` and `--enrichers` is passed. Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, and all three DNS query `result` values are pre-registered at startup, so all thirteen families render with their `# HELP` and `# TYPE` lines and zeroed counters on the first scrape, even before any event has fired. Filtered (kind- or scope-mismatched) enricher calls do not increment any counter, so cardinality stays bounded by the number of configured enrichers.
+Exposed when the daemon is built with `daemon` and `--enrichers` is passed. Every `(enricher_id, kind, status)` triple, every HTTP-cache `enricher_id` row, every MMDB hit and miss `enricher_id` row, both MMDB reload `result` values, every DNS cache hit and miss `enricher_id` row, all three DNS query `result` values, and every short-circuit, circuit-breaker, and shed `enricher_id` row are pre-registered at startup, so all seventeen families render with their `# HELP` and `# TYPE` lines and zeroed counters on the first scrape, even before any event has fired. Filtered (kind- or scope-mismatched) enricher calls do not increment any counter, so cardinality stays bounded by the number of configured enrichers.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `rsigma_enrichment_total` | counter | `enricher_id`, `kind` (`detection`, `correlation`), `status` (`success`, `skip`, `error`, `timeout`, `miss`, `drop`) | Per-call outcome counter. `kind` is the enricher's declared kind (the YAML `kind:` field), not a per-result discriminator. A miss (the lookup found no data for its key) reports `miss` when it is skipped or injected as `null`, and `drop` when it drops the result; a miss covered by `default` reports `success`. {{ added "0.28.0" }} |
+| `rsigma_enrichment_total` | counter | `enricher_id`, `kind` (`detection`, `correlation`), `status` (`success`, `skip`, `error`, `timeout`, `miss`, `drop`, `skipped`, `shed`) | Per-call outcome counter. `kind` is the enricher's declared kind (the YAML `kind:` field), not a per-result discriminator. A miss (the lookup found no data for its key) reports `miss` when it is skipped or injected as `null`, and `drop` when it drops the result; a miss covered by `default` reports `success`. {{ added "0.28.0" }} `skipped` is a call the enricher's open circuit breaker did not make (`drop` when `on_breaker_open: drop` drops the detection), and `shed` a call that got no free slot in time. {{ added "unreleased" }} |
 | `rsigma_enrichment_duration_seconds` | histogram | `enricher_id`, `kind` | Per-enricher latency. Buckets target both fast `template` calls and slower `http`/`command` invocations. |
-| `rsigma_enrichment_queue_depth` | gauge | none | Pending enrichment calls (sum across both kinds). Watch this versus `max_concurrent_enrichments`. |
+| `rsigma_enrichment_queue_depth` | gauge | none | Pending enrichment calls, including calls waiting for one of the `max_concurrent_enrichments` or `max_concurrent_per_enricher` slots (sum across both kinds). Watch this versus `max_concurrent_enrichments`. |
+| `rsigma_enrichment_short_circuits_total` | counter | `enricher_id` | Enricher calls skipped because the same request was already in flight (the detection took that call's outcome), timed out or failed to fetch within `failure_cache_ttl`, or the enricher's circuit breaker was open. A rising rate with `status="timeout"` in `rsigma_enrichment_total` points at a dead upstream. {{ added "unreleased" }} |
+| `rsigma_enrichment_circuit_open` | gauge | `enricher_id` | `1` while the enricher's circuit breaker is open and its calls are skipped (`status="skipped"`), `0` when closed. Set when at least 20 of the last 100 calls within `circuit_breaker.window` are in and at least `circuit_breaker.failures` of them, and half of them, are upstream failures or slow successes, as [each enricher type counts them](../guide/enrichers.md#call-health-and-the-breaker-window); cleared by a probe after `circuit_breaker.cooldown` that is neither, which for `dns` is a query for the root zone's `NS` records rather than a detection's call. {{ added "unreleased" }} |
+| `rsigma_enrichment_circuit_opens_total` | counter | `enricher_id` | Times the enricher's circuit breaker opened, including a failed probe that kept it open. {{ added "unreleased" }} |
+| `rsigma_enrichment_shed_total` | counter | `enricher_id` | Detections delivered without the enricher, with `"shed"` for it in `enrichment_status`, because its call got no free slot within `queue_timeout` or the sink could not start enriching the batch in time. A rising rate means the enrichers cannot keep up with the detection rate. {{ added "unreleased" }} |
 | `rsigma_enrichment_http_cache_hits_total` | counter | `enricher_id` | HTTP enricher response-cache hits. Mandatory signal for any rate-limited API recipe. |
 | `rsigma_enrichment_http_cache_misses_total` | counter | `enricher_id` | HTTP enricher response-cache misses. |
 | `rsigma_enrichment_http_cache_expirations_total` | counter | `enricher_id` | HTTP enricher response-cache entries evicted on expiry. |
@@ -110,30 +143,33 @@ DNS counters are per query, not per enrichment call: an `IP` lookup counts two q
 
 The `kind` label is carried even though `enricher_id` typically already encodes it (`asset_lookup_det` vs `asset_lookup_corr`), so dashboards can compute `sum by (kind)` without depending on a naming convention.
 
-## Alert pipeline (13 metrics)
+## Alert pipeline (16 metrics)
 
-Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_dedup_results_total`, `rsigma_incidents_emitted_total`, and `rsigma_incident_overmerge_total`, plus the `rsigma_dedup_store_entries`, `rsigma_incidents_open`, `rsigma_silences_active`, and `rsigma_inhibit_sources_active` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--alert-pipeline` is passed or any event fires. The `rsigma_inhibited_total{rule}` series appears once a rule first inhibits. See the [Alert Pipeline](../guide/alert-pipeline.md) guide.
+Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_dedup_results_total`, `rsigma_incidents_emitted_total`, `rsigma_incident_overmerge_total`, and `rsigma_alert_identity_incomplete_total`, plus the `rsigma_dedup_store_entries`, `rsigma_incidents_open`, `rsigma_silences_active`, and `rsigma_inhibit_sources_active` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--alert-pipeline` is passed or any event fires. The `rsigma_inhibited_total{rule}` series appears once a rule first inhibits. See the [Alert Pipeline](../guide/alert-pipeline.md) guide.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_dedup_results_total` | counter | `action` (`emitted`, `folded`, `repeat`, `resolved`) | Dedup outcomes: first fires emitted, duplicates folded, repeat re-emits, and resolved records. |
 | `rsigma_dedup_store_entries` | gauge | none | Active dedup alerts currently tracked. |
 | `rsigma_dedup_evictions_total` | counter | none | Active alerts evicted after resolving. |
+| `rsigma_alert_pipeline_cap_refused_total` | counter | `store` (`active_alerts`, `incidents`) | Results that passed through without opening a new dedup alert (`dedup.max_active_alerts` full) or a new incident (`group.caps.max_open_incidents` full). They are still delivered, un-deduplicated or without an `incident_id`. Both series are registered at startup. {{ added "unreleased" }} |
 | `rsigma_dedup_summaries_emitted_total` | counter | none | Dedup summary records emitted (repeat re-emits plus resolved records). |
 | `rsigma_incidents_open` | gauge | none | Open incidents currently tracked by the grouping stage. |
 | `rsigma_incidents_emitted_total` | counter | `trigger` (`group_wait`, `group_interval`, `repeat`, `resolved`) | Incident emissions by trigger. |
 | `rsigma_incident_results_total` | counter | none | Total incident records emitted. |
 | `rsigma_incident_overmerge_total` | counter | `guard` (`stop_value`, `cardinality_ceiling`) | Entity-graph guard hits that suppressed a join. |
+| `rsigma_alert_identity_incomplete_total` | counter | `stage` (`dedup`, `group`, `risk`) | Results whose dedup fingerprint, `group_by` key, or risk-object selectors read the `enrichment.<path>` of an enricher listed in their `enrichment_status`. Such a dedup or group identity also holds the result's content digest, so the result folds only with an identical one, and such a risk-object selector yields no entity. {{ added "unreleased" }} |
 | `rsigma_silenced_total` | counter | none | Results muted by an active silence. |
 | `rsigma_silences_active` | gauge | none | Currently-active silences. |
 | `rsigma_inhibited_total` | counter | `rule` | Results muted by an inhibition rule, by rule name. |
 | `rsigma_inhibit_sources_active` | gauge | none | Currently-active inhibition sources. |
 | `rsigma_inhibit_sources_refused_total` | counter | `rule` | Results that would have opened a new inhibition source but were not tracked because `max_inhibit_sources` or the tenant's `daemon.tenancy.quotas.inhibition_sources` was reached, by rule name. Appears once a source is first refused. {{ added "0.25.0" }} |
 | `rsigma_alert_pipeline_duration_seconds` | histogram | none | Alert-pipeline stage duration in seconds. |
+| `rsigma_alert_pipeline_restore_skipped_total` | counter | `kind` (`dedup`, `incident`, `silence`, `inhibit_source`), `reason` (`unreadable`, `over_limit`) | Alert-pipeline snapshot entries left out on restore: `unreadable` for an entry that does not parse, `over_limit` for a silence over the API's size, regex, or count limits. The rest of the snapshot still restores. Every series is registered at startup. {{ added "unreleased" }} |
 
-## Risk-based alerting (9 metrics)
+## Risk-based alerting (10 metrics)
 
-Exposed when the daemon is built with `daemon`. The fixed label set on `rsigma_risk_annotations_total` and `rsigma_risk_incidents_emitted_total`, plus the `rsigma_risk_entities_open` and `rsigma_risk_state_entries` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--risk` is passed or any event fires. See the [Risk-Based Alerting](../guide/risk-based-alerting.md) guide.
+Exposed when the daemon is built with `daemon`. The fixed label sets on `rsigma_risk_annotations_total`, `rsigma_risk_evictions_total`, and `rsigma_risk_incidents_emitted_total`, plus the `rsigma_risk_entities_open` and `rsigma_risk_state_entries` gauges, are pre-registered at startup, so they render with their `# HELP` and `# TYPE` lines and zeroed series on the first scrape, even before `--risk` is passed or any event fires. See the [Risk-Based Alerting](../guide/risk-based-alerting.md) guide.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
@@ -141,21 +177,23 @@ Exposed when the daemon is built with `daemon`. The fixed label set on `rsigma_r
 | `rsigma_risk_annotation_score` | histogram | none | Distribution of the per-detection resolved risk score. |
 | `rsigma_risk_objects_total` | counter | none | Risk objects extracted from firing detections. |
 | `rsigma_risk_entities_open` | gauge | none | Entities currently tracked by the risk accumulator. |
-| `rsigma_risk_state_entries` | gauge | none | Risk contributions currently retained across all entities. |
-| `rsigma_risk_evictions_total` | counter | none | Entities dropped from the accumulator (store full or aged out). |
+| `rsigma_risk_state_entries` | gauge | none | Sample contributions currently kept across all entities for embedding in incidents (at most `max_results_per_incident` per entity). |
+| `rsigma_risk_evictions_total` | counter | `reason` (`aged`, `cap`) | Entities dropped from the accumulator: `aged` when an entity's whole window elapsed, `cap` when a tracked entity was reclaimed to make room for a new one under `max_open_entities`. The `reason` label and both series are registered at startup. {{ added "unreleased" }} |
 | `rsigma_risk_incidents_emitted_total` | counter | `trigger` (`score`, `tactic_count`) | Risk incidents emitted by trigger. |
 | `rsigma_risk_incident_results_total` | counter | none | Total risk incident records emitted. |
 | `rsigma_risk_layer_duration_seconds` | histogram | none | Risk-layer stage duration in seconds. |
+| `rsigma_state_restore_skipped_total` | counter | `kind` (`risk_entity`, `risk_sample`) | Risk snapshot entries left out on restore because they do not parse: `risk_entity` for a whole entity, `risk_sample` for one sample contribution of an entity that otherwise restores with its window aggregates. The rest of the snapshot still restores. Both series are registered at startup. {{ added "unreleased" }} |
 
-## OTLP (3 metrics)
+## OTLP (4 metrics)
 
 Exposed when the daemon is built with `daemon-otlp` and an OTLP receiver is active. The labelled counters surface after the first request of that kind.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_otlp_requests_total` | counter | `transport` (`http`, `grpc`), `encoding` (`json`, `protobuf`) | OTLP export requests received. Gzip is decompressed before the encoding label is recorded. |
-| `rsigma_otlp_log_records_total` | counter | none | Log records ingested via OTLP. |
-| `rsigma_otlp_errors_total` | counter | `transport`, `reason` (`unsupported_content_type`, `decompression`, `body_too_large`, `decode`, `channel_closed`) | OTLP request errors. |
+| `rsigma_otlp_log_records_total` | counter | none | Log records ingested via OTLP and forwarded to the engine. |
+| `rsigma_otlp_rejected_log_records_total` | counter | `transport` (`http`, `grpc`), `reason` (`too_large`, `over_budget`) | Log records rejected by the [OTLP request limits](../guide/otlp-integration.md#request-limits) and reported to the agent as a partial success: a record whose flattened event passes 1 MiB (`too_large`), or a record past the 64 MiB of events one request may produce (`over_budget`). Registered with the receiver. {{ added "unreleased" }} |
+| `rsigma_otlp_errors_total` | counter | `transport`, `reason` (`unsupported_content_type`, `decompression`, `body_too_large`, `body_read`, `receive_timeout`, `too_many_records`, `too_many_elements`, `decode`, `channel_closed`, `busy`) | OTLP request errors. `too_many_records` is a request with more log records than `--otlp-max-records`, refused before it is decoded or from the decoded request. {{ added "unreleased" }} `busy` is a request refused with HTTP `503` or gRPC `UNAVAILABLE` because the receive budget, its peer's share of it, a decode slot, the decoded-bytes budget, or one of the 16 request slots stayed taken for 2 seconds. {{ added "unreleased" }} `receive_timeout` is a body that took longer than 30 seconds to arrive (HTTP `408`, gRPC `DEADLINE_EXCEEDED`), and `too_many_elements` a request with more than 200,000 repeated elements, refused before it is decoded or from the decoded request. See [OTLP request limits](../guide/otlp-integration.md#request-limits). {{ added "unreleased" }} |
 
 ## TLS (2 metrics)
 
@@ -164,17 +202,20 @@ Exposed when the daemon is built with `daemon-tls`. Both metrics render with the
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_tls_certificate_expiry_seconds` | gauge | none | Seconds until the active TLS server certificate's `not_after`. Signed: negative once expired. Updated at startup and after every successful SIGHUP-triggered reload. |
-| `rsigma_tls_active_connections` | gauge | none | Currently active TLS-terminated connections on the API listener. Decrements on connection close (including handshake failure). |
+| `rsigma_tls_active_connections` | gauge | none | Currently active TLS-terminated connections on the API listener. Counts connections whose handshake completed; decrements on connection close. |
+| `rsigma_tls_handshake_failures_total` | counter | `reason` (`timeout`, `error`) | TLS handshakes on the API listener that did not complete within `--tls-handshake-timeout` or failed. A burst of `timeout` means clients are connecting without speaking TLS. {{ added "unreleased" }} |
 
-## Field observability (3 metrics)
+## Field observability (5 metrics)
 
-Exposed unconditionally; values stay at zero unless the daemon was started with `--observe-fields`. All three refresh on every `/metrics` scrape and after every successful `/api/v1/fields/*` call. See [HTTP API: Field observability](http-api-observability.md#field-observability) for the matching endpoints.
+Exposed unconditionally; values stay at zero unless the daemon was started with `--observe-fields`. All five refresh on every `/metrics` scrape and after every successful `/api/v1/fields/*` call. See [HTTP API: Field observability](http-api-observability.md#field-observability) for the matching endpoints.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `rsigma_fields_observed_total` | counter | none | Total events scanned by the opt-in field observer. Advances regardless of whether the event had structured fields. |
 | `rsigma_fields_observer_unique_keys` | gauge | none | Distinct field names currently tracked. Saturates at `--observe-fields-max-keys` (default `10000`). |
 | `rsigma_fields_observer_overflow_dropped_total` | counter | none | New-key insert attempts dropped because the observer was at capacity. A persistent positive rate signals that `--observe-fields-max-keys` is too low for the deployment. |
+| `rsigma_fields_observer_oversized_keys_total` | counter | none | Field paths the observer skipped for being longer than 512 bytes. A nested object whose own path is too long counts once for everything under it. {{ added "unreleased" }} |
+| `rsigma_fields_observer_truncated_events_total` | counter | none | Events whose field walk stopped at the per-event cap of 4,096 paths or 256 KiB of paths before it had seen every field. {{ added "unreleased" }} |
 
 ## Schema observability (4 metrics)
 
@@ -187,7 +228,7 @@ Exposed unconditionally; values stay at zero unless the daemon was started with 
 | `rsigma_events_ambiguous_schema_total` | counter | none | Events where two different-name signatures tied at the winning specificity, so the name tie-break decided routing. Resolve by giving one signature a distinguishing predicate or a higher specificity. |
 | `rsigma_unknown_schema_clusters` | gauge | none | Distinct clusters of unrecognized event shapes that schema discovery would propose a signature for. Zero unless the daemon was started with `--discover-schemas`; drives the [`GET /api/v1/schemas/suggestions`](http-api-observability.md#get-apiv1schemassuggestions) endpoint. |
 
-## Logsource-aware evaluation (4 metrics)
+## Logsource-aware evaluation (5 metrics)
 
 Exposed unconditionally; values stay at zero unless the daemon was started with `--logsource-routing`. All refresh on every `/metrics` scrape. See [Logsource-Aware Evaluation](../guide/logsource-routing.md).
 
@@ -195,6 +236,7 @@ Exposed unconditionally; values stay at zero unless the daemon was started with 
 |--------|------|--------|-------------|
 | `rsigma_rules_pruned_by_logsource_total` | counter | none | Rules skipped because their product conflicts with the event's logsource, counting both the always-evaluated rules the index's product partitioning omits and the candidate rules the residual check drops during evaluation. The scaling signal: it rises with the conflicting fraction of a mixed-product ruleset. |
 | `rsigma_events_without_logsource_total` | counter | none | Events with no extractable logsource, evaluated against every rule (fail-open). A high rate means events are not carrying a logsource tag and no static override or field map is set. |
+| `rsigma_events_ambiguous_logsource_total` | counter | none | Events whose winning schema tied at its specificity with a schema implying a different logsource, so they were evaluated without the schema-derived logsource (fail-open). Needs schema routing as well. A steady rate means two signatures need a distinguishing predicate or different specificities. {{ added "unreleased" }} |
 | `rsigma_schema_rules_eligible` | gauge | `schema` | Rules a schema's events evaluate after logsource pruning. Set when both schema routing and logsource routing are active; refreshed on scrape and reload. |
 | `rsigma_schema_rules_pruned` | gauge | `schema` | Rules pruned for a schema by its implied logsource. The higher this is relative to eligible, the less of the ruleset that schema exercises. |
 
@@ -218,7 +260,7 @@ Exposed unconditionally; values stay at zero unless the tail is enabled (`daemon
 | `rsigma_tail_active_sessions` | gauge | none | Currently active tail sessions. Bounded by `daemon.tail.max_sessions`. |
 | `rsigma_tail_detections_dropped_total` | counter | none | Detections dropped from a tail because a session buffer was full. A positive rate means a tail client could not keep up. |
 
-## Triage feedback loop (4 metrics)
+## Triage feedback loop (5 metrics)
 
 Exposed when the triage feedback loop is enabled (`daemon.dispositions.enabled: true` or `--enable-dispositions`). The ingest counters pre-register their fixed label sets so they render with zeroed series on the first scrape; `rsigma_rule_false_positive_ratio` is absent for a rule until it reaches `daemon.dispositions.min_sample`. See the [Triage Feedback Loop](../guide/triage-feedback.md) guide and [HTTP API: Dispositions](http-api-state.md#dispositions).
 
@@ -227,9 +269,10 @@ Exposed when the triage feedback loop is enabled (`daemon.dispositions.enabled: 
 | `rsigma_rule_false_positive_ratio` | gauge | `rule_title` | Per-rule false-positive ratio over the rolling window. Absent until the rule reaches `min_sample` dispositions. With tenancy enabled, the ratio sums the rule's dispositions across tenants; per-tenant ratios are in `GET /api/v1/dispositions`. {{ added "0.28.0" }} |
 | `rsigma_dispositions_total` | counter | `rule_title`, `verdict` | Analyst dispositions counted, by rule and verdict (`true_positive`, `false_positive`, `benign_true_positive`). |
 | `rsigma_disposition_ingest_total` | counter | `source`, `result` | Ingest outcomes by source (`api`, `file`, `http`, `nats`) and result (`accepted`, `duplicate`, `rejected`). |
-| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). |
+| `rsigma_disposition_ingest_errors_total` | counter | `reason` | Ingest errors by reason (`parse`, `validation`). `unknown_rule` counts a record whose `rule_id` is not a loaded rule, `rule_cap` one refused at its tenant's `daemon.dispositions.max_rules`, `rule_cap_total` one refused at `daemon.dispositions.max_rules_total`, and `batch_size` a request over 1000 records. {{ added "unreleased" }} |
+| `rsigma_disposition_tracked_rules` | gauge | none | Rules the disposition store counts across all tenants, against `daemon.dispositions.max_rules_total`; each tenant counts at most `daemon.dispositions.max_rules`. {{ added "unreleased" }} |
 
-## Verdict-driven capture (7 metrics)
+## Verdict-driven capture (8 metrics)
 
 {{ added "0.22.0" }}
 
@@ -244,6 +287,7 @@ Exposed when capture is compiled into the daemon. Counters pre-register their fi
 | `rsigma_capture_events_dropped_total` | counter | `reason` | Event drops (`event_too_large`, `incident_event_cap`, `incident_byte_cap`, `global_byte_cap`, `unsupported_result_kind`). |
 | `rsigma_capture_spool_jobs_total` | counter | `result` | Disposition-bundle outcomes (`queued`, `written`, `exists`, `miss`, `queue_full`, `io_error`). |
 | `rsigma_capture_spool_evictions_total` | counter | `reason` | Completed-bundle evictions from the disk budget (`budget`). |
+| `rsigma_capture_spool_bytes` | gauge | none | Bytes of completed bundles in the spool, every tenant's directory included, against `daemon.capture.max_spool_bytes`. {{ added "unreleased" }} |
 
 ## Scrape configuration
 

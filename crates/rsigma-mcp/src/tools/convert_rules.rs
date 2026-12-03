@@ -19,9 +19,10 @@ use rmcp::{
 };
 use rsigma_convert::convert_collection;
 use rsigma_convert::sigma_cli::{
-    DelegateError, SigmaCli, build_convert_args, classify_output, install_hint,
+    DelegateError, SigmaCli, build_convert_args, classify_output, emit_collection, install_hint,
+    review_delegated_rules, without_rules,
 };
-use rsigma_parser::{SigmaCollection, emit_correlation_yaml, emit_filter_yaml, emit_rule_yaml};
+use rsigma_parser::{SigmaCollection, parse_sigma_yaml};
 use serde_json::{Value, json};
 
 use super::RsigmaMcp;
@@ -182,7 +183,7 @@ impl RsigmaMcp {
         // Stage the rule input: inline YAML goes to a temp file owned for the
         // duration of the call; a path is confined to --rules-dir when set.
         let mut _tempdir: Option<tempfile::TempDir> = None;
-        let rule_path = match (
+        let mut rule_path = match (
             input.yaml.as_deref(),
             input.path.as_deref(),
             input.ruleset.as_deref(),
@@ -209,15 +210,57 @@ impl RsigmaMcp {
             (None, Some(p), None) => self.delegated_input_path(p)?,
             (None, None, Some(name)) => {
                 let (collection, _) = self.resolve_ruleset(name)?;
-                let dir = tempfile::TempDir::new()
-                    .map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
-                let path = dir.path().join("rules.yml");
-                std::fs::write(&path, emit_collection(&collection))
-                    .map_err(|e| invalid(format!("cannot stage ruleset '{name}': {e}")))?;
+                let (dir, path) = stage_collection(&collection, &format!("ruleset '{name}'"))?;
                 _tempdir = Some(dir);
                 path
             }
         };
+
+        // rsigma's own review of the rules: placeholders pySigma cannot fill
+        // without a pipeline, and fieldref semantics that may differ.
+        let collection = match (input.yaml.as_deref(), input.ruleset.as_deref()) {
+            (Some(yaml), _) => parse_sigma_yaml(yaml).ok(),
+            (_, Some(name)) => self.resolve_ruleset(name).ok().map(|(c, _)| c),
+            _ => self
+                .load_collection(None, Some(&rule_path.to_string_lossy()), None)
+                .ok()
+                .map(|(c, _)| c),
+        };
+        let review = collection
+            .as_ref()
+            .map(|c| review_delegated_rules(c, &input.target, !input.pipelines.is_empty()))
+            .unwrap_or_default();
+        let mut rule_warnings: Vec<Value> = review
+            .warnings
+            .iter()
+            .map(|(title, warning)| json!({ "rule_title": title, "warning": warning }))
+            .collect();
+        if !review.unresolved.is_empty() {
+            let errors: Vec<Value> = review
+                .unresolved
+                .iter()
+                .map(|(title, e)| json!({ "rule_title": title, "error": e.to_string() }))
+                .collect();
+            if !input.skip_unsupported {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "rules have expand placeholders that no pipeline resolves",
+                    "errors": errors,
+                    "rule_warnings": rule_warnings,
+                }));
+            }
+            for (title, e) in &review.unresolved {
+                rule_warnings.push(json!({
+                    "rule_title": title,
+                    "warning": format!("skipped: {e}"),
+                }));
+            }
+            let titles: Vec<&str> = review.unresolved.iter().map(|(t, _)| t.as_str()).collect();
+            let kept = without_rules(collection.as_ref().expect("reviewed"), &titles);
+            let (dir, path) = stage_collection(&kept, "rules")?;
+            _tempdir = Some(dir);
+            rule_path = path;
+        }
 
         // Pipelines: a bare identifier with no matching file under the root is
         // passed through verbatim as a sigma-cli pipeline name; anything else
@@ -329,6 +372,7 @@ impl RsigmaMcp {
                     // sigma-cli stderr on a zero exit (skipped-rule notes,
                     // deprecation warnings).
                     "warnings": conversion.stderr,
+                    "rule_warnings": rule_warnings,
                 })
             }
             Err(DelegateError::NonZero { code, stderr, .. }) => json!({
@@ -370,19 +414,20 @@ impl RsigmaMcp {
     }
 }
 
-/// Emit a resolved collection as one multi-document YAML stream.
-fn emit_collection(collection: &SigmaCollection) -> String {
-    let mut documents = Vec::new();
-    for rule in &collection.rules {
-        documents.push(emit_rule_yaml(rule));
-    }
-    for correlation in &collection.correlations {
-        documents.push(emit_correlation_yaml(correlation));
-    }
-    for filter in &collection.filters {
-        documents.push(emit_filter_yaml(filter));
-    }
-    documents.join("---\n")
+/// Write `collection` as `rules.yml` in a new temporary directory for
+/// sigma-cli. A document whose emitted YAML would read back differently fails
+/// the conversion; `what` names the input in the error.
+fn stage_collection(
+    collection: &SigmaCollection,
+    what: &str,
+) -> Result<(tempfile::TempDir, PathBuf), McpError> {
+    let yaml =
+        emit_collection(collection).map_err(|e| invalid(format!("cannot stage {what}: {e}")))?;
+    let dir =
+        tempfile::TempDir::new().map_err(|e| invalid(format!("cannot create temp dir: {e}")))?;
+    let path = dir.path().join("rules.yml");
+    std::fs::write(&path, yaml).map_err(|e| invalid(format!("cannot stage {what}: {e}")))?;
+    Ok((dir, path))
 }
 
 /// Whether a pipeline spec is a bare sigma-cli pipeline name rather than a
@@ -578,6 +623,67 @@ mod tests {
         );
         assert!(v["raw"].as_str().unwrap().contains("index=main whoami"));
         assert!(v["warnings"].as_str().unwrap().contains("skipped one"));
+    }
+
+    #[test]
+    fn delegation_rejects_unresolved_placeholders_without_pipelines() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_sigma(dir.path(), "q", "", 0, 0);
+        let cli = SigmaCli::from_program(&program, true);
+        let rules = "title: Placeholder\nlogsource: {category: test}\ndetection:\n  sel:\n    F|contains|expand: '%x%'\n  condition: sel\n---\ntitle: Plain\nlogsource: {category: test}\ndetection:\n  sel:\n    F: x\n  condition: sel\n";
+        let mut input = convert_input("splunk");
+        input.yaml = Some(rules.to_string());
+        let v =
+            block_on(delegating_handler(None).delegate_convert(&cli, input, TEST_TIMEOUT)).unwrap();
+        assert_eq!(v["ok"], false, "envelope: {v}");
+        let errors = v["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["rule_title"], "Placeholder");
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unresolved placeholder(s) %x%"),
+            "envelope: {v}"
+        );
+
+        let mut input = convert_input("splunk");
+        input.yaml = Some(rules.to_string());
+        input.skip_unsupported = true;
+        let v =
+            block_on(delegating_handler(None).delegate_convert(&cli, input, TEST_TIMEOUT)).unwrap();
+        assert_eq!(v["ok"], true, "envelope: {v}");
+        let warnings = v["rule_warnings"].as_array().unwrap();
+        assert!(
+            warnings[0]["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("skipped: unresolved"),
+            "envelope: {v}"
+        );
+    }
+
+    #[test]
+    fn delegation_warns_about_fieldref() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = fake_sigma(dir.path(), "q", "", 0, 0);
+        let cli = SigmaCli::from_program(&program, true);
+        let mut input = convert_input("splunk");
+        input.yaml = Some(
+            "title: Same\nlogsource: {category: test}\ndetection:\n  sel:\n    A|fieldref: B\n  condition: sel\n"
+                .to_string(),
+        );
+        let v =
+            block_on(delegating_handler(None).delegate_convert(&cli, input, TEST_TIMEOUT)).unwrap();
+        assert_eq!(v["ok"], true, "envelope: {v}");
+        assert_eq!(v["rule_warnings"][0]["rule_title"], "Same");
+        assert!(
+            v["rule_warnings"][0]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("the splunk backend's own field comparison applies"),
+            "envelope: {v}"
+        );
     }
 
     #[test]
@@ -812,5 +918,28 @@ mod tests {
         let raw = v["raw"].as_str().unwrap();
         assert!(raw.contains("title: Whoami Execution"), "{raw}");
         assert!(raw.contains("level: critical"), "{raw}");
+    }
+
+    #[test]
+    fn mcp_convert_rejects_bad_emitted_doc() {
+        let mut collection = parse_sigma_yaml(VALID_RULE).unwrap();
+        stage_collection(&collection, "rules").expect("a parsed rule stages");
+        let tag = |name: &str, value| {
+            yaml_serde::Value::Tagged(Box::new(yaml_serde::value::TaggedValue {
+                tag: yaml_serde::value::Tag::new(name),
+                value,
+            }))
+        };
+        collection.rules[0].custom_attributes.insert(
+            "double".to_string(),
+            tag("a", tag("b", yaml_serde::Value::String("v".into()))),
+        );
+        let error = stage_collection(&collection, "ruleset 'base'").unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("cannot stage ruleset 'base': detection 'Whoami Execution' "),
+            "{error:?}"
+        );
     }
 }

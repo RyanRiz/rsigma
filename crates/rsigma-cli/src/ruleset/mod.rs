@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use rsigma_parser::SigmaCollection;
-use rsigma_parser::ruleset::{ResolveOptions, ResolvedRuleset, RulesetSpec, resolve_ruleset};
+use rsigma_parser::ruleset::{ResolvedRuleset, RulesetSpec, resolve_ruleset};
 
 use crate::config;
 use crate::exit_code;
-use crate::output::OutputCtx;
+use crate::output::{OutputCtx, ProjectOutput};
 
 /// Read the merged `rulesets` section from the configuration layers.
 pub(crate) fn load_specs(config: Option<&Path>) -> BTreeMap<String, RulesetSpec> {
@@ -22,7 +22,22 @@ pub(crate) fn load_specs(config: Option<&Path>) -> BTreeMap<String, RulesetSpec>
 /// Look up one named ruleset, exiting with a configuration error when the
 /// name is unknown.
 pub(crate) fn load_named(name: &str, config: Option<&Path>) -> (String, RulesetSpec) {
-    let specs = load_specs(config);
+    let (name, spec, _) = load_named_with_origin(name, config);
+    (name, spec)
+}
+
+/// Like [`load_named`], also returning the project a project config file
+/// defined the ruleset in, which its `output` must stay inside.
+pub(crate) fn load_named_with_origin(
+    name: &str,
+    config: Option<&Path>,
+) -> (String, RulesetSpec, Option<ProjectOutput>) {
+    let base = config::load_and_merge(config);
+    let project = ProjectOutput::from_origin(
+        base.origin.rulesets.get(name).cloned(),
+        base.global.as_ref(),
+    );
+    let specs = base.rulesets.unwrap_or_default();
     let Some(spec) = specs.get(name) else {
         let defined: Vec<&str> = specs.keys().map(String::as_str).collect();
         if defined.is_empty() {
@@ -49,7 +64,7 @@ pub(crate) fn load_named(name: &str, config: Option<&Path>) -> (String, RulesetS
         }
         process::exit(exit_code::CONFIG_ERROR);
     };
-    (name.to_string(), spec.clone())
+    (name.to_string(), spec.clone(), project)
 }
 
 /// Resolve one named ruleset, exiting with a configuration error when the
@@ -61,7 +76,7 @@ pub(crate) fn resolve_named(name: &str, config: Option<&Path>, ctx: &OutputCtx) 
 
 /// Resolve a spec and exit 3 on failure, printing diagnostics and warnings.
 pub(crate) fn resolve_or_exit(name: &str, spec: &RulesetSpec, ctx: &OutputCtx) -> ResolvedRuleset {
-    match resolve_ruleset(name, spec, &ResolveOptions::default()) {
+    match resolve_ruleset(name, spec, &crate::resolve_options()) {
         Ok(resolved) => {
             crate::report_load_diagnostics(&resolved.collection);
             if !ctx.quiet {

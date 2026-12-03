@@ -33,6 +33,20 @@ Highest precedence first:
 
 Some commands keep a legacy human default when the selector is unset (for example `rule fields`, `rule lint`, `rule validate`, `backend targets`). Passing `--output-format` always overrides that default.
 
+## Control characters
+
+Event and rule data can hold characters a terminal acts on instead of showing: ANSI escape sequences, carriage returns and line feeds, the other C0 and C1 controls, DEL, the Unicode line and paragraph separators (U+2028, U+2029), and the bidirectional formatting controls that reorder how a line reads. {{ added "unreleased" }}
+
+| Format | How these characters are written |
+|--------|----------------------------------|
+| `table` | Always as visible escapes (`\n`, `\r`, `\t`, `\x1b`, `\u{2028}`, ...), so each record takes exactly one row, also in an `-o/--output` file. |
+| `csv`, `tsv` | Verbatim, quoted where the format needs it, when stdout is piped or redirected and in an `-o/--output` file, so a spreadsheet or parser gets the exact value. When stdout is a terminal, as visible escapes, like `table`. |
+| `json`, `ndjson` | JSON already escapes the C0 controls. When stdout is a terminal, the C1 controls, DEL, the separators, and the bidirectional controls are also written as `\uXXXX` escapes, which parse to the same value. Piped output is unchanged. |
+
+The human views of `rule lint` and `engine explain` write rule and event text with the same visible escapes. So do the per-rule reason lines of the `rule scorecard` table, and the file paths in `rule lint` headers, verbose `OK` lines, and `--fix` messages. {{ added "unreleased" }}
+
+`engine tap` writes the fixture unchanged to a file or pipe. When stdout is a terminal and `-o/--output` is unset, a JSON line gets the same `\uXXXX` escapes as `json`, with any control whitespace between its tokens written as a space, and any other line (from a `--stage raw` capture) gets visible escapes. {{ added "unreleased" }}
+
 ## Color
 
 ```text
@@ -86,7 +100,7 @@ warning: `--output-format csv` is not supported by `rule reverse`; falling back 
 
 | Command | Implicit default | Notes |
 |---------|------------------|-------|
-| `engine eval` | Pretty JSON on TTY; NDJSON when piped | `table`/`csv`/`tsv` project `LEVEL | RULE | TYPE | DETAIL`. In ruleset mode the projection gains a leading `RULESET` column and JSON/NDJSON results carry `ruleset`. {{ added "0.28.0" }} `--finding-format ocsf` emits one OCSF class-2004 finding per match. {{ added "0.28.0" }} `--pretty` still forces pretty JSON for backwards compatibility. |
+| `engine eval` | Pretty JSON on TTY; NDJSON when piped | `table`/`csv`/`tsv` project `LEVEL \| RULE \| TYPE \| DETAIL`. In ruleset mode the projection gains a leading `RULESET` column and JSON/NDJSON results carry `ruleset`. {{ added "0.28.0" }} `--finding-format ocsf` emits one OCSF class-2004 finding per match. {{ added "0.28.0" }} `--pretty` still forces pretty JSON for backwards compatibility. |
 | `engine explain` | Human table/tree | Explicit selector overrides. |
 | `engine classify` | TTY-aware json/ndjson | Full five-format support. |
 | `engine discover-schemas` | TTY-aware json/ndjson | Full five-format support. |

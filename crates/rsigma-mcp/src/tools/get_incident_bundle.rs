@@ -38,16 +38,18 @@ impl RsigmaMcp {
         input: GetIncidentBundleInput,
     ) -> Result<Value, McpError> {
         let id = validate_incident_id(&input.id)?;
-        let path = match input.format.as_deref() {
-            None | Some("json") => format!("/api/v1/incidents/{id}/bundle"),
-            Some("markdown") => format!("/api/v1/incidents/{id}/bundle?format=markdown"),
+        let query: &[(&str, &str)] = match input.format.as_deref() {
+            None | Some("json") => &[],
+            Some("markdown") => &[("format", "markdown")],
             Some(other) => {
                 return Err(invalid(format!(
                     "unknown bundle format '{other}'; expected json or markdown"
                 )));
             }
         };
-        Ok(self.daemon_get(&path).await)
+        Ok(self
+            .daemon_get(&["api", "v1", "incidents", id, "bundle"], query)
+            .await)
     }
 }
 
@@ -71,7 +73,8 @@ mod tests {
     async fn bundle(Path(id): Path<String>, Query(query): Query<BundleQuery>) -> Response {
         match query.format.as_deref() {
             None | Some("json") => {
-                axum::Json(json!({ "incident_id": id, "rules": [], "risk": [] })).into_response()
+                crate::test_json::Json(json!({ "incident_id": id, "rules": [], "risk": [] }))
+                    .into_response()
             }
             Some("markdown") => (
                 [(CONTENT_TYPE, "text/markdown")],
@@ -80,7 +83,7 @@ mod tests {
                 .into_response(),
             Some(other) => (
                 axum::http::StatusCode::BAD_REQUEST,
-                axum::Json(json!({
+                crate::test_json::Json(json!({
                     "error": format!("unknown bundle format `{other}`"),
                     "hint": "supported formats are `json` and `markdown`"
                 })),

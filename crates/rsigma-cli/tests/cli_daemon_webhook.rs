@@ -8,7 +8,7 @@
 
 #![cfg(feature = "daemon")]
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 
@@ -266,6 +266,173 @@ fn webhook_scope_filter_skips_out_of_scope() {
 }
 
 #[test]
+fn webhook_header_from_event_data_cannot_add_a_header() {
+    let rt = rt();
+    let server = mock_server(&rt, 200);
+    let cfg = r#"
+webhooks:
+  - id: slack
+    kind: detection
+    url: __URL__/hook
+    headers:
+      X-Command: "${detection.fields.CommandLine}"
+    body: '{"text":"${detection.rule.title}"}'
+"#;
+    let webhook = temp_file(".yml", &cfg.replace("__URL__", &server.uri()));
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &["--webhook", webhook.path().to_str().unwrap()],
+    );
+
+    let event = r#"{"CommandLine":"run malware.exe\r\nX-Injected: 1"}"#;
+    let (status, _) = http_post(&daemon.url("/api/v1/events"), event);
+    assert_eq!(status, 200);
+
+    let req = poll_until(Duration::from_secs(5), || {
+        rt.block_on(server.received_requests())
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+    })
+    .expect("the alert must still be delivered");
+    assert!(req.headers.get("x-injected").is_none(), "{:?}", req.headers);
+    assert_eq!(
+        req.headers.get("x-command").and_then(|v| v.to_str().ok()),
+        Some("run malware.exe  X-Injected: 1"),
+    );
+}
+
+#[test]
+fn webhook_rejection_of_one_result_does_not_drop_the_next() {
+    use wiremock::matchers::body_string_contains;
+
+    let rt = rt();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("Rejected Rule"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&s)
+            .await;
+        s
+    });
+    let webhook = temp_file(".yml", &WEBHOOK_CFG.replace("__URL__", &server.uri()));
+    let rules = format!(
+        "{}\n---\n{}",
+        SIMPLE_RULE
+            .replace("Test Rule", "Rejected Rule")
+            .replace("000000000001", "000000000002"),
+        SIMPLE_RULE
+    );
+    let rule = temp_file(".yml", &rules);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+    );
+
+    let (status, _) = http_post(&daemon.url("/api/v1/events"), MATCHING_EVENT);
+    assert_eq!(status, 200);
+
+    let dlq_line = poll_until(Duration::from_secs(10), || {
+        let s = std::fs::read_to_string(dlq.path()).unwrap_or_default();
+        s.contains("HTTP 400").then_some(s)
+    })
+    .expect("the rejected result is parked on the DLQ");
+    assert_eq!(dlq_line.lines().count(), 1, "{dlq_line}");
+    assert!(dlq_line.contains("Rejected Rule"), "{dlq_line}");
+    assert!(
+        !dlq_line.contains("\\\"Test Rule\\\""),
+        "only the rejected result is parked: {dlq_line}"
+    );
+
+    let titles = poll_until(Duration::from_secs(5), || {
+        let titles: Vec<String> = rt
+            .block_on(server.received_requests())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|req| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+                body["text"].as_str().map(str::to_string)
+            })
+            .collect();
+        (titles.len() == 2).then_some(titles)
+    })
+    .expect("both results reach the endpoint once");
+    assert!(titles[0].starts_with("Rejected Rule"), "{titles:?}");
+    assert!(titles[1].starts_with("Test Rule"), "{titles:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(request_count(&rt, &server), 2, "nothing is sent twice");
+}
+
+#[test]
+fn webhook_queue_full_drop_is_logged_and_recorded_on_the_dlq() {
+    let rt = rt();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .mount(&s)
+            .await;
+        s
+    });
+    let cfg = format!(
+        "{}    queue_size: 1\n",
+        WEBHOOK_CFG.replace("__URL__", &server.uri())
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+    );
+
+    for _ in 0..4 {
+        let (status, _) = http_post(&daemon.url("/api/v1/events"), MATCHING_EVENT);
+        assert_eq!(status, 200);
+    }
+
+    let dropped = poll_until(Duration::from_secs(10), || {
+        let s = std::fs::read_to_string(dlq.path()).unwrap_or_default();
+        s.contains("queue full").then_some(s)
+    })
+    .expect("a queue-full drop leaves a DLQ record");
+    assert!(dropped.contains("sink slack queue full"), "{dropped}");
+    assert!(dropped.contains("Test Rule"), "{dropped}");
+
+    let warning = poll_until(Duration::from_secs(5), || {
+        daemon
+            .stderr_lines()
+            .into_iter()
+            .find(|l| l.contains("Sink queue full"))
+    })
+    .expect("a queue-full drop is logged");
+    let warning: serde_json::Value = serde_json::from_str(&warning).unwrap();
+    assert_eq!(warning["level"], "WARN");
+    assert_eq!(warning["fields"]["sink"], "slack");
+    assert_eq!(warning["fields"]["rule_id"], common::SIMPLE_RULE_ID);
+    assert_eq!(warning["fields"]["level"], "high");
+}
+
+#[test]
 fn webhook_env_header_is_interpolated() {
     let rt = rt();
     let server = mock_server(&rt, 200);
@@ -474,4 +641,103 @@ fn delivery_failures_without_dlq_log_one_rate_limited_warning() {
             .is_some_and(|e| e.contains("sink delivery failure")),
         "{warning}"
     );
+}
+
+/// The secret a webhook URL takes from the environment in the transport
+/// failure tests.
+const URL_SECRET: &str = "UrlSecretMarker7f3a";
+
+/// A port nothing listens on.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// Deliver one detection to `url` (a webhook URL template), with one retry
+/// and every log level enabled, and return the DLQ contents and the daemon's
+/// log once the delivery has been parked.
+fn failed_delivery_record(url: &str) -> (String, Vec<String>) {
+    let cfg = format!(
+        r#"
+webhooks:
+  - id: leaky
+    kind: detection
+    url: {url}
+    body: '{{"text":"${{detection.rule.title}}"}}'
+    retry:
+      attempts: 2
+      backoff: 50ms
+      max_backoff: 100ms
+"#
+    );
+    let webhook = temp_file(".yml", &cfg);
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dlq = temp_file(".ndjson", "");
+    let dlq_spec = format!("file://{}", dlq.path().display());
+    let daemon = DaemonProcess::spawn_http_with_args_env(
+        rule.path().to_str().unwrap(),
+        &[
+            "--webhook",
+            webhook.path().to_str().unwrap(),
+            "--dlq",
+            &dlq_spec,
+        ],
+        &[
+            ("RSIGMA_TEST_WEBHOOK_URL_SECRET", URL_SECRET),
+            ("RUST_LOG", "trace"),
+        ],
+    );
+    let (status, _) = http_post(&daemon.url("/api/v1/events"), MATCHING_EVENT);
+    assert_eq!(status, 200);
+    let parked = poll_until(Duration::from_secs(15), || {
+        let s = std::fs::read_to_string(dlq.path()).unwrap_or_default();
+        s.contains("webhook leaky").then_some(s)
+    })
+    .expect("the failed delivery never reached the DLQ");
+    (parked, daemon.stderr_lines())
+}
+
+fn assert_secret_absent(parked: &str, logs: &[String]) {
+    assert!(!parked.contains(URL_SECRET), "DLQ leaked the URL: {parked}");
+    let leaked: Vec<&String> = logs.iter().filter(|l| l.contains(URL_SECRET)).collect();
+    assert!(leaked.is_empty(), "logs leaked the URL: {leaked:#?}");
+}
+
+#[test]
+fn webhook_transport_failure_never_shows_the_rendered_url() {
+    let url = format!(
+        "http://127.0.0.1:{}/hook/${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}?token=${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}",
+        closed_port()
+    );
+    let (parked, logs) = failed_delivery_record(&url);
+    assert!(parked.contains("connection failed"), "{parked}");
+    assert_secret_absent(&parked, &logs);
+}
+
+#[test]
+fn webhook_redirect_failures_never_show_a_url() {
+    let rt = rt();
+    let closed = closed_port();
+    for location in [
+        format!("http://127.0.0.1:{closed}/next/{URL_SECRET}?again={URL_SECRET}"),
+        format!("http://[{URL_SECRET}"),
+    ] {
+        let server = rt.block_on(async {
+            let s = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(307).insert_header("location", location.as_str()),
+                )
+                .mount(&s)
+                .await;
+            s
+        });
+        let url = format!("{}/hook/${{RSIGMA_TEST_WEBHOOK_URL_SECRET}}", server.uri());
+        let (parked, logs) = failed_delivery_record(&url);
+        assert!(
+            parked.contains("redirect") || parked.contains("connection failed"),
+            "{parked}"
+        );
+        assert_secret_absent(&parked, &logs);
+    }
 }

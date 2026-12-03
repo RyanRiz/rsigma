@@ -64,6 +64,7 @@ fn make_file_source(path: &str) -> DynamicSource {
         required: true,
         timeout: None,
         default: None,
+        wildcards: false,
     }
 }
 
@@ -82,6 +83,7 @@ fn make_file_source_with_extract(path: &str, extract: ExtractExpr) -> DynamicSou
         required: true,
         timeout: None,
         default: None,
+        wildcards: false,
     }
 }
 
@@ -94,6 +96,7 @@ fn make_pipeline_with_vars(n_vars: usize, _values_per_var: usize) -> Pipeline {
         name: "bench-pipeline".to_string(),
         priority: 10,
         vars,
+        apply_modifiers: Default::default(),
         transformations: vec![],
         finalizers: vec![],
         source_refs: vec![],
@@ -428,6 +431,7 @@ transformations:
         on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
         required: true,
         default: None,
+        wildcards: false,
     };
 
     // Rule using the placeholder

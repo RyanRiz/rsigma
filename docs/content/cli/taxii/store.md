@@ -6,7 +6,7 @@ description: "Reference for rsigma taxii store: import a local STIX 2.1 bundle J
 
 {{ added "0.23.0" }}
 
-Import a local STIX 2.1 bundle JSON file into an on-disk store ([`FsStore`](../../library/rstix.md#rstix-graph-marking-store)).
+Import a local [STIX 2.1](https://oasis-open.github.io/cti-documentation/stix/intro) bundle JSON file into an on-disk store ([`FsStore`](../../library/rstix.md#rstix-graph-marking-store)).
 
 Requires the `taxii-sync` Cargo feature (included in prebuilt release binaries and the GHCR image built with `--all-features`).
 
@@ -23,6 +23,10 @@ Use `--bundle -` to read bundle JSON from stdin.
 `taxii store` parses a STIX bundle from disk (or stdin) and imports it with [`FsStore::import_bundle`](../../library/rstix.md#rstix-graph-marking-store). Validation uses the same `Validator::producer_strict()` profile as [`taxii sync`](sync.md): per-object validation before import, with the References phase skipped (appropriate for large bundles where refs resolve after the full import).
 
 Re-running against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
+
+{{ added "unreleased" }} The store keeps at most 1,000 versions of an object, dropping the oldest, and never replaces a stored marking definition with a different one under the same id (STIX marking definitions are not versioned). The summary counts the versions dropped in `versions_dropped` and the marking definitions refused in `marking_conflicts`, and stderr names each refused one in a `warning: kept the stored marking definition <id>` line.
+
+Each object is stored as the bundle has it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "unreleased" }}
 
 Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, and development without a TAXII server. For network ingest, use [`taxii sync`](sync.md).
 
@@ -47,6 +51,8 @@ Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, an
 ## Output
 
 Structured summary via the global [`--output-format`](../index.md#global-flags) flag (`json`, `ndjson`, `table`, `csv`, `tsv`). Validation rejections are listed on stderr when progress output is enabled.
+
+The store is opened with the `--allow-custom` setting the command writes with. A file under `objects/` that cannot be read or parsed with that setting is skipped with a `warning: skipped store file <path>: <reason>` line on stderr, and the rest of the store still loads. A custom object in a store opened without `--allow-custom` is skipped this way and stays on disk. An object whose stored form would not load back is refused before anything is written, and the command exits `3`. {{ added "unreleased" }}
 
 ## Exit codes
 

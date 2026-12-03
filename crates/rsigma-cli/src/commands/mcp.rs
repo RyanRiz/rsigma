@@ -26,12 +26,18 @@ pub(crate) enum McpCommands {
 #[derive(Args, Debug)]
 pub(crate) struct McpServeArgs {
     /// Path to a YAML config file. Overrides config-file discovery
-    /// (./rsigma.yaml, .rsigmarc, ~/.config/rsigma/config.yaml,
-    /// /etc/rsigma/config.yaml). Unlike a discovered project file, it may set
+    /// (./rsigma.yaml, .rsigmarc, ~/.config/rsigma/config.yaml, the system
+    /// config). Unlike a discovered project file, it may set
     /// the security-sensitive `mcp.*` keys. CLI flags still take precedence
     /// over config-file values.
     #[arg(long = "config", value_name = "PATH")]
     pub config: Option<PathBuf>,
+
+    /// Start even when config discovery skipped the system or user config
+    /// file because another account could have written it. Without this
+    /// flag the server refuses to run without the operator's own settings.
+    #[arg(long = "allow-skipped-config")]
+    pub allow_skipped_config: bool,
 
     /// Lint config file (`.rsigma-lint.yml`) applied by the `lint_rules` tool.
     /// When omitted, lint defaults are used.
@@ -106,10 +112,36 @@ pub(crate) struct McpServeArgs {
 
     /// Accept this `Host` header value (a host name or `host:port`) on the HTTP
     /// transport, in addition to `localhost`, `127.0.0.1`, `::1`, and a
-    /// specific bind IP. Repeatable. Without it, a non-loopback bind with
-    /// `--auth-token` accepts any host.
+    /// specific bind IP. Repeatable. `*` accepts every host and needs
+    /// `--auth-token`. Without it, a non-loopback bind with `--auth-token`
+    /// accepts any host. Requests whose `Origin` names another site are
+    /// refused either way.
     #[arg(long = "allowed-host", value_name = "HOST")]
     pub allowed_hosts: Vec<String>,
+
+    /// Open HTTP connections served at once. Further clients wait until a
+    /// connection closes.
+    #[arg(
+        long = "max-connections",
+        value_name = "N",
+        default_value_t = rsigma_mcp::ServeLimits::default().max_connections,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub max_connections: usize,
+
+    /// How long the HTTP transport waits for a client's first bytes, each
+    /// request head, and each chunk of a request body (e.g. `30s`).
+    #[arg(long = "read-timeout", value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+    pub read_timeout: std::time::Duration,
+
+    /// How long a client may take to complete the TLS handshake (e.g. `10s`).
+    #[arg(
+        long = "tls-handshake-timeout",
+        value_name = "DURATION",
+        default_value = "10s",
+        value_parser = parse_duration
+    )]
+    pub tls_handshake_timeout: std::time::Duration,
 
     /// Allow binding plaintext HTTP on a non-loopback address without TLS.
     #[arg(long = "allow-plaintext")]
@@ -135,17 +167,31 @@ pub(crate) fn dispatch_mcp(cmd: McpCommands, ctx: crate::output::OutputCtx) {
     }
 }
 
+/// What `mcp serve` takes from the config files besides its flags.
+struct McpConfigExtras {
+    rulesets: std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
+    /// The project directory, when the lint config came from a project
+    /// config file.
+    lint_config_root: Option<PathBuf>,
+}
+
 /// Overlay the `mcp` config section (defaults < file < env) onto any flag the
-/// operator did not set explicitly, and return the declared rulesets. The MCP
-/// HTTP auth token and the daemon token are intentionally excluded: secrets
-/// stay flag/env-only.
-fn apply_mcp_config(
-    args: &mut McpServeArgs,
-) -> std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec> {
+/// operator did not set explicitly, and return the declared rulesets and
+/// where a project lint config came from. The MCP HTTP auth token and the
+/// daemon token are intentionally excluded: secrets stay flag/env-only.
+fn apply_mcp_config(args: &mut McpServeArgs) -> McpConfigExtras {
     let base = crate::config::load_and_merge(args.config.as_deref());
-    let rulesets = base.rulesets.clone().unwrap_or_default();
+    crate::config::refuse_skipped_operator_config(
+        args.config.as_deref(),
+        args.allow_skipped_config,
+        "mcp serve",
+    );
+    let mut extras = McpConfigExtras {
+        rulesets: base.rulesets.clone().unwrap_or_default(),
+        lint_config_root: None,
+    };
     let Some(mcp) = base.mcp else {
-        return rulesets;
+        return extras;
     };
     if args.http.is_none()
         && let Some(addr) = mcp.http_addr
@@ -158,8 +204,9 @@ fn apply_mcp_config(
             }
         }
     }
-    if args.lint_config.is_none() {
+    if args.lint_config.is_none() && mcp.lint_config.is_some() {
         args.lint_config = mcp.lint_config;
+        extras.lint_config_root = base.origin.mcp_lint_config;
     }
     if args.rules_dir.is_none() {
         args.rules_dir = mcp.rules_dir;
@@ -187,13 +234,13 @@ fn apply_mcp_config(
     {
         args.allow_operate_writes = allow;
     }
-    rulesets
+    extras
 }
 
 /// Run the MCP server. Builds a multi-thread tokio runtime (same pattern as the
 /// daemon) and serves over stdio or, when `--http` is set, Streamable HTTP.
 pub(crate) fn cmd_mcp_serve(mut args: McpServeArgs) {
-    let rulesets = apply_mcp_config(&mut args);
+    let extras = apply_mcp_config(&mut args);
 
     match path_confinement(&args) {
         Confinement::Confined | Confinement::UnconfinedAllowed => {}
@@ -229,7 +276,7 @@ pub(crate) fn cmd_mcp_serve(mut args: McpServeArgs) {
         None => LintConfig::default(),
     };
 
-    let handler = match build_handler(&args, lint_config, rulesets) {
+    let handler = match build_handler(&args, lint_config, extras) {
         Ok(handler) => handler,
         Err(e) => {
             eprintln!("{e}");
@@ -285,15 +332,21 @@ fn path_confinement(args: &McpServeArgs) -> Confinement {
 fn build_handler(
     args: &McpServeArgs,
     lint_config: LintConfig,
-    rulesets: std::collections::BTreeMap<String, rsigma_parser::ruleset::RulesetSpec>,
+    extras: McpConfigExtras,
 ) -> Result<rsigma_mcp::RsigmaMcp, String> {
+    let McpConfigExtras {
+        rulesets,
+        lint_config_root,
+    } = extras;
     let Some(url) = args.daemon_url.clone() else {
         return Ok(rsigma_mcp::RsigmaMcp::new(
             args.rules_dir.clone(),
             lint_config,
             args.allow_sigma_cli,
         )
-        .with_rulesets(rulesets));
+        .with_rulesets(rulesets)
+        .with_lint_config_root(lint_config_root)
+        .with_follow_external_links(crate::follow_external_links()));
     };
     let ca_pem = match &args.daemon_ca {
         Some(path) => Some(
@@ -313,7 +366,12 @@ fn build_handler(
         },
         args.allow_operate_writes,
     )
-    .map(|handler| handler.with_rulesets(rulesets))
+    .map(|handler| {
+        handler
+            .with_rulesets(rulesets)
+            .with_lint_config_root(lint_config_root)
+            .with_follow_external_links(crate::follow_external_links())
+    })
     .map_err(|e| format!("invalid daemon client configuration: {e}"))
 }
 
@@ -328,7 +386,8 @@ async fn serve_http_transport(
 
     let mut options = rsigma_mcp::HttpOptions::default();
     options.auth_token = args.auth_token.clone();
-    options.allowed_hosts = allowed_hosts(addr, args);
+    options.allowed_hosts = allowed_hosts(addr, args).map_err(|e| anyhow::anyhow!(e))?;
+    options.limits = rsigma_mcp::ServeLimits::new(args.max_connections, args.read_timeout);
     if !addr.ip().is_loopback() {
         match &options.allowed_hosts {
             rsigma_mcp::AllowedHosts::Any => eprintln!(
@@ -345,12 +404,14 @@ async fn serve_http_transport(
     }
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Report the bound address, so a `:0` bind prints the port it was given.
+    let local = listener.local_addr()?;
 
     if tls_requested {
-        return serve_http_tls(handler, listener, options, addr, args).await;
+        return serve_http_tls(handler, listener, options, local, args).await;
     }
 
-    eprintln!("MCP Streamable HTTP server listening on http://{addr}/mcp");
+    eprintln!("MCP Streamable HTTP server listening on http://{local}/mcp");
     rsigma_mcp::serve_http_with(handler, listener, options).await
 }
 
@@ -386,21 +447,31 @@ fn enforce_auth_policy(addr: SocketAddr, args: &McpServeArgs) -> Result<(), Stri
 /// guarded by a token accepts any host unless `--allowed-host` narrows it;
 /// otherwise the loopback names, a specific bind IP, and every
 /// `--allowed-host` are accepted.
-fn allowed_hosts(addr: SocketAddr, args: &McpServeArgs) -> rsigma_mcp::AllowedHosts {
-    if args.allowed_hosts.is_empty() && !addr.ip().is_loopback() && args.auth_token.is_some() {
-        return rsigma_mcp::AllowedHosts::Any;
+fn allowed_hosts(
+    addr: SocketAddr,
+    args: &McpServeArgs,
+) -> Result<rsigma_mcp::AllowedHosts, String> {
+    let guard = rsigma_runtime::http_guard::guard_for_listener(
+        addr,
+        &args.allowed_hosts,
+        args.auth_token.is_some(),
+    )
+    .map_err(|e| format!("invalid --allowed-host: {e}"))?;
+    Ok(match guard.hosts() {
+        Some(_) => rsigma_mcp::AllowedHosts::List(rsigma_runtime::http_guard::default_hosts(
+            addr.ip(),
+            &args.allowed_hosts,
+        )),
+        None => rsigma_mcp::AllowedHosts::Any,
+    })
+}
+
+fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
+    match humantime::parse_duration(value) {
+        Ok(d) if !d.is_zero() => Ok(d),
+        Ok(_) => Err("must be greater than zero".to_string()),
+        Err(e) => Err(e.to_string()),
     }
-    let mut hosts: Vec<String> = rsigma_mcp::LOOPBACK_HOSTS
-        .iter()
-        .map(|host| host.to_string())
-        .collect();
-    if !addr.ip().is_unspecified() {
-        hosts.push(addr.ip().to_string());
-    }
-    hosts.extend(args.allowed_hosts.iter().cloned());
-    let mut seen = std::collections::HashSet::new();
-    hosts.retain(|host| seen.insert(host.clone()));
-    rsigma_mcp::AllowedHosts::List(hosts)
 }
 
 /// TLS path: only available when the `daemon-tls` feature is compiled. Reuses
@@ -413,9 +484,7 @@ async fn serve_http_tls(
     addr: SocketAddr,
     args: &McpServeArgs,
 ) -> anyhow::Result<()> {
-    use std::sync::Arc;
-
-    use crate::daemon::tls::{RustlsListener, TlsCliConfig, TlsState};
+    use crate::daemon::tls::{RustlsListener, TlsCliConfig, TlsListenerMetrics, TlsState};
 
     let cli = TlsCliConfig {
         cert_path: args.tls_cert.clone().expect("tls_cert present"),
@@ -426,19 +495,18 @@ async fn serve_http_tls(
     };
     let tls_state = TlsState::from_paths(cli).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let gauge = Arc::new(
-        prometheus::IntGauge::new(
-            "rsigma_mcp_tls_active_connections",
-            "Active TLS connections to the MCP HTTP server",
-        )
-        .expect("valid gauge"),
-    );
-    let tls_listener = RustlsListener::new(listener, tls_state.config, gauge);
+    let tls_listener = RustlsListener::new(
+        listener,
+        tls_state.config,
+        TlsListenerMetrics::unregistered("rsigma_mcp"),
+        args.tls_handshake_timeout,
+    )?;
 
     eprintln!("MCP Streamable HTTP server listening on https://{addr}/mcp");
 
+    let limits = options.limits;
     let router = rsigma_mcp::http_router_with(handler, options);
-    axum::serve(tls_listener, router).await?;
+    rsigma_runtime::http_server::serve(tls_listener, router, limits, std::future::pending()).await;
     Ok(())
 }
 
@@ -484,7 +552,7 @@ mod tests {
     }
 
     fn hosts(addr: &str, argv: &[&str]) -> rsigma_mcp::AllowedHosts {
-        allowed_hosts(addr.parse().unwrap(), &parse(argv))
+        allowed_hosts(addr.parse().unwrap(), &parse(argv)).unwrap()
     }
 
     fn list(hosts: &[&str]) -> rsigma_mcp::AllowedHosts {
@@ -554,6 +622,29 @@ mod tests {
             hosts("0.0.0.0:9100", &["--allow-unauthenticated"]),
             list(&["localhost", "127.0.0.1", "::1"])
         );
+    }
+
+    #[test]
+    fn wildcard_host_needs_a_token() {
+        assert_eq!(
+            hosts(
+                "127.0.0.1:9100",
+                &["--auth-token", "t", "--allowed-host", "*"]
+            ),
+            rsigma_mcp::AllowedHosts::Any
+        );
+        let err = allowed_hosts(
+            "0.0.0.0:9100".parse().unwrap(),
+            &parse(&["--allowed-host", "*"]),
+        )
+        .unwrap_err();
+        assert!(err.contains("needs authentication"), "{err}");
+        let err = allowed_hosts(
+            "127.0.0.1:9100".parse().unwrap(),
+            &parse(&["--allowed-host", "bad host"]),
+        )
+        .unwrap_err();
+        assert!(err.contains("bad host"), "{err}");
     }
 
     #[test]

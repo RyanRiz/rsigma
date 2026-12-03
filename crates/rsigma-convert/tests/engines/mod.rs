@@ -10,6 +10,15 @@
 //! a confirmed defect. Those engines must still fail the case; once a fix
 //! makes it pass, the test fails until the entry is removed.
 //!
+//! A case may list `unrepresentable`: engine labels mapped to the reason the
+//! case's events cannot exist in that engine's data model. Those engines skip
+//! the case.
+//!
+//! Events come from `events:`, one map per event, or from `events_json:`, one
+//! JSON object per line, which engines receive as written and eval parses
+//! with [`rsigma_eval::event::parse_json`]. YAML rounds number literals, so
+//! cases about how numbers are read use `events_json:`.
+//!
 //! Engine tests are `#[ignore]`d so the workspace test run never needs Docker
 //! or Go; the per-engine CI workflows run them with `--ignored`. When they do
 //! run, a missing engine prerequisite is a hard failure, never a skip.
@@ -33,7 +42,7 @@ use serde_json::Value;
 /// report which events matched.
 pub const IDX_FIELD: &str = "rsigma_idx";
 
-/// Labels usable in `known_failures`.
+/// Labels usable in `known_failures`, `unsupported`, and `unrepresentable`.
 pub const ENGINE_LABELS: &[&str] = &[
     "eval",
     "postgres-jsonb",
@@ -51,13 +60,20 @@ pub struct Case {
     pub rule_yaml: String,
     /// Processing pipeline applied before any engine pipeline, and in eval.
     pub pipeline_yaml: Option<String>,
+    /// The pipeline as pySigma receives it. pySigma always applies modifiers
+    /// before its transformations and rejects the `apply_modifiers` key.
+    pub reference_pipeline_yaml: Option<String>,
     pub logsource_category: Option<String>,
     pub events: Vec<Value>,
+    /// The `events_json` lines, when the case gives its events that way.
+    pub event_texts: Option<Vec<String>>,
     pub matches: Vec<usize>,
     /// Engines that must reject the rule at conversion time.
     pub unsupported: Vec<String>,
     /// Engine label to the exact outcome of a confirmed defect.
     pub known_failures: BTreeMap<String, KnownFailure>,
+    /// Engine label to the reason the events cannot exist in that engine.
+    pub unrepresentable: BTreeMap<String, String>,
 }
 
 impl Case {
@@ -67,6 +83,10 @@ impl Case {
 
     pub fn known_failure(&self, engine: &str) -> Option<&KnownFailure> {
         self.known_failures.get(engine)
+    }
+
+    pub fn is_unrepresentable(&self, engine: &str) -> bool {
+        self.unrepresentable.contains_key(engine)
     }
 
     pub fn pipeline(&self) -> Option<Pipeline> {
@@ -89,6 +109,39 @@ impl Case {
             })
             .collect()
     }
+
+    /// Events as JSON text with [`IDX_FIELD`] added. `events_json` lines
+    /// keep their text, so their numbers reach the engine as written.
+    pub fn indexed_event_texts(&self) -> Vec<String> {
+        match &self.event_texts {
+            Some(texts) => texts
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let body = text
+                        .trim()
+                        .strip_prefix('{')
+                        .expect("events_json lines are objects");
+                    let sep = if body.trim_start().starts_with('}') {
+                        ""
+                    } else {
+                        ","
+                    };
+                    format!("{{\"{IDX_FIELD}\":{i}{sep}{body}")
+                })
+                .collect(),
+            None => self.indexed_events().iter().map(Value::to_string).collect(),
+        }
+    }
+}
+
+/// The cases an engine can hold: every case without an `unrepresentable`
+/// entry for `engine`.
+pub fn representable(cases: Vec<Case>, engine: &str) -> Vec<Case> {
+    cases
+        .into_iter()
+        .filter(|c| !c.is_unrepresentable(engine))
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +159,11 @@ pub enum KnownFailure {
         actual: Vec<String>,
         reference: Vec<String>,
     },
+    ReferenceError {
+        reason: String,
+        actual: Vec<String>,
+        contains: String,
+    },
 }
 
 impl KnownFailure {
@@ -113,7 +171,8 @@ impl KnownFailure {
         match self {
             Self::MatchMismatch { reason, .. }
             | Self::EngineError { reason, .. }
-            | Self::OutputDifference { reason, .. } => reason,
+            | Self::OutputDifference { reason, .. }
+            | Self::ReferenceError { reason, .. } => reason,
         }
     }
 
@@ -138,6 +197,12 @@ impl KnownFailure {
                     reference: got_reference,
                 },
             ) => actual == got && reference == got_reference,
+            (
+                Self::ReferenceError {
+                    actual, contains, ..
+                },
+                Problem::ReferenceRejected { actual: got, error },
+            ) => actual == got && error.contains(contains),
             _ => false,
         }
     }
@@ -174,9 +239,31 @@ fn load_case(path: &Path) -> Case {
         .and_then(|l| l.get("category"))
         .and_then(|c| c.as_str())
         .map(str::to_string);
-    let events: Vec<Value> = match serde_json::to_value(get("events")).unwrap() {
-        Value::Array(a) => a,
-        _ => panic!("{name}: `events` must be a list"),
+    let (events, event_texts) = match (doc.get("events"), doc.get("events_json")) {
+        (Some(events), None) => match serde_json::to_value(events).unwrap() {
+            Value::Array(a) => (a, None),
+            _ => panic!("{name}: `events` must be a list"),
+        },
+        (None, Some(lines)) => {
+            let lines: Vec<String> = lines
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: `events_json` must be a string"))
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            let events = lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    rsigma_eval::event::parse_json(l)
+                        .unwrap_or_else(|e| panic!("{name}: events_json line {i}: {e}"))
+                })
+                .collect();
+            (events, Some(lines))
+        }
+        (Some(_), Some(_)) => panic!("{name}: `events` and `events_json` are mutually exclusive"),
+        (None, None) => panic!("{name}: missing `events` or `events_json`"),
     };
     for (i, e) in events.iter().enumerate() {
         assert!(e.is_object(), "{name}: event {i} must be a map");
@@ -186,7 +273,7 @@ fn load_case(path: &Path) -> Case {
     for m in &matches {
         assert!(*m < events.len(), "{name}: match index {m} out of range");
     }
-    let unsupported = doc
+    let unsupported: Vec<String> = doc
         .get("unsupported")
         .map(|u| serde_json::from_value(serde_json::to_value(u).unwrap()).unwrap())
         .unwrap_or_default();
@@ -202,10 +289,40 @@ fn load_case(path: &Path) -> Case {
             known_failures.insert(label.to_string(), parse_known_failure(&name, label, value));
         }
     }
-    for label in known_failures.keys() {
+    let mut unrepresentable = BTreeMap::new();
+    if let Some(entries) = doc.get("unrepresentable") {
+        for (label, reason) in entries
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{name}: `unrepresentable` must be a map"))
+        {
+            let label = label
+                .as_str()
+                .unwrap_or_else(|| panic!("{name}: unrepresentable labels must be strings"));
+            let reason = reason
+                .as_str()
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or_else(|| {
+                    panic!("{name}: `{label}` needs a reason it is unrepresentable")
+                });
+            unrepresentable.insert(label.to_string(), reason.to_string());
+        }
+    }
+    for (key, labels) in [
+        ("known_failures", known_failures.keys().collect::<Vec<_>>()),
+        ("unsupported", unsupported.iter().collect()),
+        ("unrepresentable", unrepresentable.keys().collect()),
+    ] {
+        for label in labels {
+            assert!(
+                ENGINE_LABELS.contains(&label.as_str()),
+                "{name}: unknown engine label `{label}` in {key}"
+            );
+        }
+    }
+    for label in unrepresentable.keys() {
         assert!(
-            ENGINE_LABELS.contains(&label.as_str()),
-            "{name}: unknown engine label `{label}` in known_failures"
+            !known_failures.contains_key(label) && !unsupported.contains(label),
+            "{name}: `{label}` is unrepresentable, so it cannot also be unsupported or a known failure"
         );
     }
     Case {
@@ -214,11 +331,20 @@ fn load_case(path: &Path) -> Case {
         pipeline_yaml: doc
             .get("pipeline")
             .map(|p| yaml_serde::to_string(p).unwrap()),
+        reference_pipeline_yaml: doc.get("pipeline").map(|p| {
+            let mut p = p.clone();
+            if let Some(mapping) = p.as_mapping_mut() {
+                mapping.remove("apply_modifiers");
+            }
+            yaml_serde::to_string(&p).unwrap()
+        }),
         logsource_category,
         events,
+        event_texts,
         matches,
         unsupported,
         known_failures,
+        unrepresentable,
         name,
     }
 }
@@ -251,26 +377,48 @@ fn parse_known_failure(name: &str, label: &str, value: &yaml_serde::Value) -> Kn
             reason,
             contains: required_str("contains"),
         },
-        "output-difference" => {
+        kind @ ("output-difference" | "reference-error") => {
             let queries = |key: &str| {
                 serde_json::from_value(
-                    serde_json::to_value(value.get(key).unwrap_or_else(|| {
-                        panic!("{name}: `{label}` output difference needs `{key}`")
-                    }))
+                    serde_json::to_value(
+                        value
+                            .get(key)
+                            .unwrap_or_else(|| panic!("{name}: `{label}` {kind} needs `{key}`")),
+                    )
                     .unwrap(),
                 )
-                .unwrap_or_else(|e| {
-                    panic!("{name}: `{label}` output difference has invalid `{key}`: {e}")
-                })
+                .unwrap_or_else(|e| panic!("{name}: `{label}` {kind} has invalid `{key}`: {e}"))
             };
-            KnownFailure::OutputDifference {
-                reason,
-                actual: queries("actual"),
-                reference: queries("reference"),
+            if kind == "reference-error" {
+                KnownFailure::ReferenceError {
+                    reason,
+                    actual: queries("actual"),
+                    contains: required_str("contains"),
+                }
+            } else {
+                KnownFailure::OutputDifference {
+                    reason,
+                    actual: queries("actual"),
+                    reference: queries("reference"),
+                }
             }
         }
         kind => panic!("{name}: `{label}` has unknown known-failure type `{kind}`"),
     }
+}
+
+/// Parse a case's rule, failing on any parse diagnostic: a rule the parser
+/// drops would leave nothing to convert or evaluate.
+fn parse_case(case: &Case) -> rsigma_parser::SigmaCollection {
+    let collection = parse_sigma_yaml(&case.rule_yaml)
+        .unwrap_or_else(|e| panic!("{}: rule does not parse: {e}", case.name));
+    assert!(
+        collection.diagnostics.is_empty(),
+        "{}: rule has parse diagnostics: {:?}",
+        case.name,
+        collection.diagnostics
+    );
+    collection
 }
 
 /// Convert a case's rule. `Err` carries the conversion error text.
@@ -280,8 +428,7 @@ pub fn convert(
     pipelines: &[Pipeline],
     format: &str,
 ) -> Result<Vec<String>, String> {
-    let collection = parse_sigma_yaml(&case.rule_yaml)
-        .unwrap_or_else(|e| panic!("{}: rule does not parse: {e}", case.name));
+    let collection = parse_case(case);
     let mut all_pipelines: Vec<Pipeline> = case.pipeline().into_iter().collect();
     all_pipelines.extend_from_slice(pipelines);
     let output = convert_collection(backend, &collection, &all_pipelines, format)
@@ -298,7 +445,7 @@ pub fn convert(
 
 /// Indices of the case events rsigma's own evaluator matches.
 pub fn eval_matches(case: &Case) -> Vec<usize> {
-    let collection = parse_sigma_yaml(&case.rule_yaml).unwrap();
+    let collection = parse_case(case);
     let mut engine = match case.pipeline() {
         Some(pipeline) => Engine::new_with_pipeline(pipeline),
         None => Engine::new(),
@@ -407,6 +554,11 @@ fn outcome_problem(engine: &str, case: &Case, result: &Result<Outcome, String>) 
 pub fn check_problems(engine: &str, problems: &[(&Case, Option<Problem>)]) -> Vec<String> {
     let mut failures = Vec::new();
     for (case, problem) in problems {
+        assert!(
+            !case.is_unrepresentable(engine),
+            "{}: {engine} cannot hold the case's events, so it must not run it",
+            case.name
+        );
         match (problem, case.known_failure(engine)) {
             (Some(problem), None) => {
                 failures.push(format!("  {}: {}", case.name, problem.describe()));

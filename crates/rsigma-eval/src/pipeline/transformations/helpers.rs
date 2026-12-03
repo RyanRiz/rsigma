@@ -8,6 +8,7 @@ use rsigma_parser::{
 };
 
 use super::super::conditions::{ConditionSet, DetectionItemCondition, FieldNameCondition};
+use super::super::sources::push_sigma_text;
 use super::super::state::PipelineState;
 use crate::error::{EvalError, Result};
 
@@ -25,6 +26,12 @@ use crate::error::{EvalError, Result};
 /// in the hot path permanently. We reject expansions above this threshold at
 /// load time instead of silently ballooning memory and CPU.
 const MAX_FIELD_MAPPING_COMBINATIONS: usize = 4096;
+
+/// Max branches the one-to-many expansions of one field-name transformation
+/// can produce across all the `AllOf`s of one rule, so a rule with many
+/// selections cannot multiply [`MAX_FIELD_MAPPING_COMBINATIONS`] by their
+/// number.
+const MAX_FIELD_MAPPING_BRANCHES_PER_RULE: usize = 16_384;
 
 /// Apply a field-name-rewriting closure to every detection in `rule`.
 ///
@@ -56,6 +63,7 @@ where
         &mut renames,
     );
     let rule_title = rule.title.clone();
+    let mut branches = 0usize;
     for detection in rule.detection.named.values_mut() {
         transform_detection_fields(
             detection,
@@ -65,6 +73,7 @@ where
             &transform_fn,
             &rule_title,
             &mut renames,
+            &mut branches,
         )?;
     }
     state.track_field_renames(renames);
@@ -102,6 +111,7 @@ where
     renamed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transform_detection_fields<F>(
     detection: &mut Detection,
     state: &PipelineState,
@@ -110,6 +120,7 @@ fn transform_detection_fields<F>(
     transform_fn: &F,
     rule_title: &str,
     renames: &mut Vec<FieldRename>,
+    branches: &mut usize,
 ) -> Result<()>
 where
     F: Fn(&str) -> Option<Vec<String>>,
@@ -211,6 +222,15 @@ where
                          reduce the number of one-to-many alternatives or split the AllOf"
                     )));
                 }
+                *branches = branches.saturating_add(total);
+                if *branches > MAX_FIELD_MAPPING_BRANCHES_PER_RULE {
+                    return Err(EvalError::Pipeline(format!(
+                        "field name mapping cartesian expansion would produce more than \
+                         {MAX_FIELD_MAPPING_BRANCHES_PER_RULE} branches across the rule \
+                         (rule: {rule_title}); reduce the number of one-to-many alternatives \
+                         or split the rule"
+                    )));
+                }
                 let combinations = cartesian_product(alternatives);
                 *detection =
                     Detection::AnyOf(combinations.into_iter().map(Detection::AllOf).collect());
@@ -226,6 +246,7 @@ where
                     transform_fn,
                     rule_title,
                     renames,
+                    branches,
                 )?;
             }
         }
@@ -238,6 +259,7 @@ where
                 transform_fn,
                 rule_title,
                 renames,
+                branches,
             )?;
         }
         Detection::And(subs) => {
@@ -250,6 +272,7 @@ where
                     transform_fn,
                     rule_title,
                     renames,
+                    branches,
                 )?;
             }
         }
@@ -263,6 +286,7 @@ where
                     transform_fn,
                     rule_title,
                     renames,
+                    branches,
                 )?;
             }
         }
@@ -438,28 +462,42 @@ pub(super) struct AddedCondition<'a> {
     pub(super) template: bool,
 }
 
+/// Parse an `add_condition` key such as `IpAddress|cidr` into its field name
+/// and modifier chain, the way a rule's detection keys are parsed.
+pub(crate) fn parse_condition_field(key: &str) -> Result<FieldSpec> {
+    rsigma_parser::parse_field_spec(key)
+        .map_err(|e| EvalError::Pipeline(format!("add_condition: invalid field '{key}': {e}")))
+}
+
 pub(super) fn add_conditions(rule: &mut SigmaRule, added: &AddedCondition<'_>) -> Result<()> {
     let logsource = rule.logsource.clone();
     let mut items: Vec<DetectionItem> = added
         .conditions
         .iter()
-        .map(|(field, values)| DetectionItem {
-            field: FieldSpec::new(Some(field.clone()), Vec::new()),
-            values: if added.template {
+        .map(|(key, values)| {
+            let field = parse_condition_field(key)?;
+            let raw = field.has_modifier(Modifier::Re);
+            let values = if added.template {
                 values
                     .iter()
                     .map(|value| match value {
-                        SigmaValue::String(s) => SigmaValue::String(SigmaString::new(
-                            &substitute_logsource_template(&s.original, &logsource),
-                        )),
+                        SigmaValue::String(s) => {
+                            let text = substitute_logsource_template(&s.original, &logsource);
+                            if raw {
+                                SigmaValue::from_raw_string(&text)
+                            } else {
+                                SigmaValue::String(SigmaString::new(&text))
+                            }
+                        }
                         other => other.clone(),
                     })
                     .collect()
             } else {
                 values.clone()
-            },
+            };
+            Ok(DetectionItem { field, values })
         })
-        .collect();
+        .collect::<Result<_>>()?;
 
     // Field-to-field equalities lower through the `fieldref` modifier so the
     // value is treated as another field name (`field = other_field`), not a
@@ -496,23 +534,12 @@ pub(super) fn add_conditions(rule: &mut SigmaRule, added: &AddedCondition<'_>) -
         cond_ref
     };
 
-    rule.detection.conditions = rule
-        .detection
-        .conditions
-        .iter()
-        .map(|existing| {
-            // `prepend` puts the added condition first (`new AND
-            // existing`) so left-to-right short-circuiting engines
-            // evaluate the cheap discriminator before the rule body;
-            // the default appends (`existing AND new`).
-            let parts = if added.prepend {
-                vec![cond_expr.clone(), existing.clone()]
-            } else {
-                vec![existing.clone(), cond_expr.clone()]
-            };
-            ConditionExpr::And(parts)
-        })
-        .collect();
+    // `prepend` puts the added condition first (`new AND existing`) so
+    // left-to-right short-circuiting engines evaluate the cheap discriminator
+    // before the rule body; the default appends (`existing AND new`).
+    for existing in &mut rule.detection.conditions {
+        crate::condition::add_and_operand(existing, &cond_expr, added.prepend);
+    }
     Ok(())
 }
 
@@ -619,7 +646,14 @@ fn replace_strings_in_detection(
     match detection {
         Detection::AllOf(items) => {
             for item in items.iter_mut() {
-                if item_conditions_match(item, state, detection_conditions, field_name_conditions) {
+                if holds_strings(item)
+                    && item_conditions_match(
+                        item,
+                        state,
+                        detection_conditions,
+                        field_name_conditions,
+                    )
+                {
                     replace_strings_in_values(&mut item.values, re, replace);
                 }
             }
@@ -715,7 +749,7 @@ fn replace_strings_in_values(values: &mut [SigmaValue], re: &Regex, replace: &St
 }
 
 /// Join adjacent plain parts so a rebuilt string has the canonical shape.
-fn merge_plain_parts(parts: Vec<StringPart>) -> Vec<StringPart> {
+pub(in crate::pipeline) fn merge_plain_parts(parts: Vec<StringPart>) -> Vec<StringPart> {
     let mut merged: Vec<StringPart> = Vec::with_capacity(parts.len());
     for part in parts {
         match (merged.last_mut(), part) {
@@ -728,7 +762,7 @@ fn merge_plain_parts(parts: Vec<StringPart>) -> Vec<StringPart> {
 }
 
 /// Reconstruct the `original` string from parts, re-escaping wildcards.
-fn parts_to_original(parts: &[StringPart]) -> String {
+pub(in crate::pipeline) fn parts_to_original(parts: &[StringPart]) -> String {
     let mut out = String::new();
     for part in parts {
         match part {
@@ -778,8 +812,9 @@ pub(super) fn expand_placeholders_in_rule(
     expansion: &PlaceholderExpansion<'_>,
 ) -> Result<()> {
     let rule_title = rule.title.clone();
+    let mut produced = 0usize;
     for detection in rule.detection.named.values_mut() {
-        expand_placeholders_in_detection(detection, expansion, &rule_title)?;
+        expand_placeholders_in_detection(detection, expansion, &rule_title, &mut produced)?;
     }
     Ok(())
 }
@@ -788,12 +823,18 @@ fn expand_placeholders_in_detection(
     detection: &mut Detection,
     expansion: &PlaceholderExpansion<'_>,
     rule_title: &str,
+    produced: &mut usize,
 ) -> Result<()> {
     match detection {
         Detection::AllOf(items) => {
             for item in items.iter_mut() {
                 if item.field.modifiers.contains(&Modifier::Expand) {
-                    expand_placeholders_in_values(&mut item.values, expansion, rule_title)?;
+                    expand_placeholders_in_values(
+                        &mut item.values,
+                        expansion,
+                        rule_title,
+                        produced,
+                    )?;
                     // An authored empty list is a null check. A placeholder
                     // that expanded to no values must match nothing instead,
                     // or an empty feed would fire on events missing the field.
@@ -806,15 +847,15 @@ fn expand_placeholders_in_detection(
         }
         Detection::AnyOf(subs) | Detection::And(subs) => {
             for sub in subs.iter_mut() {
-                expand_placeholders_in_detection(sub, expansion, rule_title)?;
+                expand_placeholders_in_detection(sub, expansion, rule_title, produced)?;
             }
         }
         Detection::ArrayMatch { body, .. } => {
-            expand_placeholders_in_detection(body.as_mut(), expansion, rule_title)?;
+            expand_placeholders_in_detection(body.as_mut(), expansion, rule_title, produced)?;
         }
         Detection::Conditional { named, .. } => {
             for sub in named.values_mut() {
-                expand_placeholders_in_detection(sub, expansion, rule_title)?;
+                expand_placeholders_in_detection(sub, expansion, rule_title, produced)?;
             }
         }
         Detection::Keywords(_) => {}
@@ -826,17 +867,22 @@ fn expand_placeholders_in_values(
     values: &mut Vec<SigmaValue>,
     expansion: &PlaceholderExpansion<'_>,
     rule_title: &str,
+    produced: &mut usize,
 ) -> Result<()> {
     let mut expanded_values = Vec::new();
     for value in values.drain(..) {
         if let SigmaValue::String(ref s) = value
             && s.original.contains('%')
         {
-            expanded_values.extend(expand_placeholder_string(
-                &s.original,
-                expansion,
-                rule_title,
-            )?);
+            let expanded = expand_placeholder_string(&s.original, expansion, rule_title)?;
+            *produced = produced.saturating_add(expanded.len());
+            if *produced > MAX_PLACEHOLDER_VALUES_PER_RULE {
+                return Err(EvalError::Pipeline(format!(
+                    "placeholder expansion would produce more than \
+                     {MAX_PLACEHOLDER_VALUES_PER_RULE} values across the rule (rule: {rule_title})"
+                )));
+            }
+            expanded_values.extend(expanded);
             continue;
         }
         expanded_values.push(value);
@@ -919,12 +965,19 @@ fn escape_bare_percent(text: &str) -> String {
 
 pub const MAX_PLACEHOLDER_COMBINATIONS: usize = 4096;
 
+/// Max values placeholder expansion may produce across all the values of one
+/// rule, so a rule with many placeholder values cannot multiply
+/// [`MAX_PLACEHOLDER_COMBINATIONS`] by their number.
+pub const MAX_PLACEHOLDER_VALUES_PER_RULE: usize = 65_536;
+
 /// Substitute the placeholders in the raw source text `s` that `expansion`
 /// handles, producing the Cartesian product of multi-value variables.
 ///
 /// Substituted text is never scanned for further placeholders, and literal
 /// text keeps its escapes: every `%` that is not part of a placeholder, in the
-/// literal text or in a variable value, is written as `\%`.
+/// literal text or in a variable value, is written as `\%`. Each piece is
+/// joined with [`push_sigma_text`], so a value ending in a backslash does not
+/// escape the text after it.
 fn expand_placeholder_string(
     s: &str,
     expansion: &PlaceholderExpansion<'_>,
@@ -938,15 +991,14 @@ fn expand_placeholder_string(
             Segment::Literal(text) => {
                 let text = escape_bare_percent(text);
                 for combination in &mut combinations {
-                    combination.push_str(&text);
+                    push_sigma_text(combination, &text);
                 }
                 continue;
             }
             Segment::Placeholder(name) if !expansion.handles(name) => {
+                let placeholder = format!("%{name}%");
                 for combination in &mut combinations {
-                    combination.push('%');
-                    combination.push_str(name);
-                    combination.push('%');
+                    push_sigma_text(combination, &placeholder);
                 }
                 continue;
             }
@@ -972,9 +1024,12 @@ fn expand_placeholder_string(
         combinations = combinations
             .iter()
             .flat_map(|prefix| {
-                replacements
-                    .iter()
-                    .map(move |replacement| format!("{prefix}{replacement}"))
+                replacements.iter().map(move |replacement| {
+                    let mut combined = String::with_capacity(prefix.len() + replacement.len() + 1);
+                    combined.push_str(prefix);
+                    push_sigma_text(&mut combined, replacement);
+                    combined
+                })
             })
             .collect();
     }
@@ -1201,17 +1256,36 @@ fn hash_value_group(
             hashes.valid_hash_algos.join(", ")
         )));
     }
-    Ok(Detection::AnyOf(
-        by_field
-            .into_iter()
-            .map(|(field, values)| {
-                Detection::AllOf(vec![DetectionItem {
-                    field: FieldSpec::new(Some(field), Vec::new()),
-                    values,
-                }])
-            })
-            .collect(),
-    ))
+    // The item is an OR over its values, an AND under `all`, and `neq`
+    // negates it, so by De Morgan the per-field items keep `all` and `neq`
+    // and are joined with AND when exactly one of the two is set.
+    let all = item.field.has_modifier(Modifier::All);
+    let neq = item.field.has_modifier(Modifier::Neq);
+    let cased = item.field.has_modifier(Modifier::Cased);
+    let parts = by_field
+        .into_iter()
+        .map(|(field, values)| {
+            let mut modifiers = Vec::new();
+            if all && values.len() > 1 {
+                modifiers.push(Modifier::All);
+            }
+            if cased {
+                modifiers.push(Modifier::Cased);
+            }
+            if neq {
+                modifiers.push(Modifier::Neq);
+            }
+            Detection::AllOf(vec![DetectionItem {
+                field: FieldSpec::new(Some(field), modifiers),
+                values,
+            }])
+        })
+        .collect();
+    Ok(if all != neq {
+        Detection::And(parts)
+    } else {
+        Detection::AnyOf(parts)
+    })
 }
 
 /// The text of a Sigma string with wildcards written as `*` and `?`.
@@ -1258,7 +1332,14 @@ fn map_strings_in_detection(
     match detection {
         Detection::AllOf(items) => {
             for item in items.iter_mut() {
-                if item_conditions_match(item, state, detection_conditions, field_name_conditions) {
+                if holds_strings(item)
+                    && item_conditions_match(
+                        item,
+                        state,
+                        detection_conditions,
+                        field_name_conditions,
+                    )
+                {
                     map_string_expand_values(&mut item.values, mapping);
                 }
             }
@@ -1439,7 +1520,8 @@ pub(super) fn convert_detection_item_types(
     detection_conditions: &[&ConditionSet<DetectionItemCondition>],
     field_name_conditions: &[&ConditionSet<FieldNameCondition>],
     target_type: &str,
-) {
+) -> Result<()> {
+    let rule_title = rule.title.clone();
     for detection in rule.detection.named.values_mut() {
         convert_types_in_detection(
             detection,
@@ -1447,8 +1529,10 @@ pub(super) fn convert_detection_item_types(
             detection_conditions,
             field_name_conditions,
             target_type,
-        );
+            &rule_title,
+        )?;
     }
+    Ok(())
 }
 
 fn convert_types_in_detection(
@@ -1457,18 +1541,31 @@ fn convert_types_in_detection(
     detection_conditions: &[&ConditionSet<DetectionItemCondition>],
     field_name_conditions: &[&ConditionSet<FieldNameCondition>],
     target_type: &str,
-) {
+    rule_title: &str,
+) -> Result<()> {
     match detection {
         Detection::AllOf(items) => {
             for item in items.iter_mut() {
-                if item_conditions_match(item, state, detection_conditions, field_name_conditions) {
+                if converts_values(item)
+                    && item_conditions_match(
+                        item,
+                        state,
+                        detection_conditions,
+                        field_name_conditions,
+                    )
+                {
                     for val in item.values.iter_mut() {
-                        *val = convert_value(val, target_type);
+                        *val = convert_value(val, target_type).ok_or_else(|| {
+                            EvalError::Pipeline(format!(
+                                "convert_type: value '{val}' can't be converted to \
+                                 {target_type} (rule: {rule_title})"
+                            ))
+                        })?;
                     }
                 }
             }
         }
-        Detection::AnyOf(subs) => {
+        Detection::AnyOf(subs) | Detection::And(subs) => {
             for sub in subs.iter_mut() {
                 convert_types_in_detection(
                     sub,
@@ -1476,7 +1573,8 @@ fn convert_types_in_detection(
                     detection_conditions,
                     field_name_conditions,
                     target_type,
-                );
+                    rule_title,
+                )?;
             }
         }
         Detection::ArrayMatch { body, .. } => {
@@ -1486,18 +1584,8 @@ fn convert_types_in_detection(
                 detection_conditions,
                 field_name_conditions,
                 target_type,
-            );
-        }
-        Detection::And(subs) => {
-            for sub in subs.iter_mut() {
-                convert_types_in_detection(
-                    sub,
-                    state,
-                    detection_conditions,
-                    field_name_conditions,
-                    target_type,
-                );
-            }
+                rule_title,
+            )?;
         }
         Detection::Conditional { named, .. } => {
             for sub in named.values_mut() {
@@ -1507,60 +1595,73 @@ fn convert_types_in_detection(
                     detection_conditions,
                     field_name_conditions,
                     target_type,
-                );
+                    rule_title,
+                )?;
             }
         }
         Detection::Keywords(_) => {}
     }
+    Ok(())
 }
 
-fn convert_value(val: &SigmaValue, target: &str) -> SigmaValue {
-    match target {
-        "str" | "string" => match val {
-            SigmaValue::String(_) => val.clone(),
-            SigmaValue::Integer(n) => SigmaValue::String(SigmaString::new(&n.to_string())),
-            SigmaValue::Float(f) => SigmaValue::String(SigmaString::new(&f.to_string())),
-            SigmaValue::Bool(b) => SigmaValue::String(SigmaString::new(&b.to_string())),
-            SigmaValue::Null => SigmaValue::String(SigmaString::new("null")),
+/// Whether `convert_type` applies to the item's values. A `re`, `cidr`,
+/// `fieldref`, or `exists` value is a regular expression, a network, a field
+/// name, or a presence check rather than a string or number, and pySigma's
+/// `convert_type` leaves those alone.
+fn converts_values(item: &DetectionItem) -> bool {
+    !item.field.modifiers.iter().any(|m| {
+        matches!(
+            m,
+            Modifier::Re | Modifier::Cidr | Modifier::FieldRef | Modifier::Exists
+        )
+    })
+}
+
+/// Parse a string as pySigma's `SigmaNumber` does: an integer when it is one,
+/// otherwise a finite float.
+pub(crate) fn parse_number(text: &str) -> Option<SigmaValue> {
+    let trimmed = text.trim();
+    if let Ok(int) = trimmed.parse::<i64>() {
+        Some(SigmaValue::Integer(int))
+    } else {
+        trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|float| float.is_finite())
+            .map(SigmaValue::Float)
+    }
+}
+
+/// Convert one value to `target`, or `None` when it has no such
+/// representation. A null check stays a null check for every target but `str`.
+fn convert_value(val: &SigmaValue, target: &str) -> Option<SigmaValue> {
+    let text = |s: &SigmaString| s.as_plain().unwrap_or_else(|| s.original.clone());
+    match (target, val) {
+        (_, SigmaValue::Null) if !matches!(target, "str" | "string") => Some(val.clone()),
+        ("str" | "string", SigmaValue::String(_)) => Some(val.clone()),
+        ("str" | "string", other) => Some(SigmaValue::String(SigmaString::new(&match other {
+            SigmaValue::Null => "null".to_string(),
+            other => other.to_string(),
+        }))),
+        ("num", SigmaValue::Integer(_) | SigmaValue::Float(_)) => Some(val.clone()),
+        ("num", SigmaValue::String(s)) => parse_number(&text(s)),
+        ("int" | "integer", SigmaValue::String(s)) => text(s).parse().ok().map(SigmaValue::Integer),
+        ("int" | "integer", SigmaValue::Integer(_)) => Some(val.clone()),
+        ("int" | "integer", SigmaValue::Float(f)) => Some(SigmaValue::Integer(*f as i64)),
+        ("int" | "integer", SigmaValue::Bool(b)) => Some(SigmaValue::Integer(i64::from(*b))),
+        ("float", SigmaValue::String(s)) => text(s).parse().ok().map(SigmaValue::Float),
+        ("float", SigmaValue::Float(_)) => Some(val.clone()),
+        ("float", SigmaValue::Integer(n)) => Some(SigmaValue::Float(*n as f64)),
+        ("float", SigmaValue::Bool(b)) => Some(SigmaValue::Float(if *b { 1.0 } else { 0.0 })),
+        ("bool" | "boolean", SigmaValue::String(s)) => match text(s).to_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(SigmaValue::Bool(true)),
+            "false" | "0" | "no" => Some(SigmaValue::Bool(false)),
+            _ => None,
         },
-        "int" | "integer" => match val {
-            SigmaValue::String(s) => {
-                let plain = s.as_plain().unwrap_or_else(|| s.original.clone());
-                plain
-                    .parse::<i64>()
-                    .map(SigmaValue::Integer)
-                    .unwrap_or_else(|_| val.clone())
-            }
-            SigmaValue::Float(f) => SigmaValue::Integer(*f as i64),
-            SigmaValue::Bool(b) => SigmaValue::Integer(if *b { 1 } else { 0 }),
-            _ => val.clone(),
-        },
-        "float" => match val {
-            SigmaValue::String(s) => {
-                let plain = s.as_plain().unwrap_or_else(|| s.original.clone());
-                plain
-                    .parse::<f64>()
-                    .map(SigmaValue::Float)
-                    .unwrap_or_else(|_| val.clone())
-            }
-            SigmaValue::Integer(n) => SigmaValue::Float(*n as f64),
-            SigmaValue::Bool(b) => SigmaValue::Float(if *b { 1.0 } else { 0.0 }),
-            _ => val.clone(),
-        },
-        "bool" | "boolean" => match val {
-            SigmaValue::String(s) => {
-                let plain = s.as_plain().unwrap_or_else(|| s.original.clone());
-                match plain.to_lowercase().as_str() {
-                    "true" | "1" | "yes" => SigmaValue::Bool(true),
-                    "false" | "0" | "no" => SigmaValue::Bool(false),
-                    _ => val.clone(),
-                }
-            }
-            SigmaValue::Integer(n) => SigmaValue::Bool(*n != 0),
-            SigmaValue::Float(f) => SigmaValue::Bool(*f != 0.0),
-            _ => val.clone(),
-        },
-        _ => val.clone(),
+        ("bool" | "boolean", SigmaValue::Bool(_)) => Some(val.clone()),
+        ("bool" | "boolean", SigmaValue::Integer(n)) => Some(SigmaValue::Bool(*n != 0)),
+        ("bool" | "boolean", SigmaValue::Float(f)) => Some(SigmaValue::Bool(*f != 0.0)),
+        _ => None,
     }
 }
 
@@ -1596,7 +1697,14 @@ fn apply_case_in_detection(
     match detection {
         Detection::AllOf(items) => {
             for item in items.iter_mut() {
-                if item_conditions_match(item, state, detection_conditions, field_name_conditions) {
+                if holds_strings(item)
+                    && item_conditions_match(
+                        item,
+                        state,
+                        detection_conditions,
+                        field_name_conditions,
+                    )
+                {
                     for val in item.values.iter_mut() {
                         apply_case_to_value(val, case_type);
                     }
@@ -1670,6 +1778,19 @@ fn apply_case_to_value(val: &mut SigmaValue, case_type: &str) {
 // =============================================================================
 // Shared helper: check if a detection item matches both sets of conditions
 // =============================================================================
+
+/// Whether the item's values are strings to the string value transformations
+/// (`replace_string`, `map_string`, `case`). A `re` value is a regular
+/// expression, a `cidr` value a network, and a `fieldref` value a field name,
+/// so rewriting them as text changes what they mean; pySigma's string value
+/// transformations skip them too.
+fn holds_strings(item: &DetectionItem) -> bool {
+    !item
+        .field
+        .modifiers
+        .iter()
+        .any(|m| matches!(m, Modifier::Re | Modifier::Cidr | Modifier::FieldRef))
+}
 
 /// pySigma's `match_detection_item`: the detection-item conditions and the
 /// field-name conditions evaluated over the item's field name or any of its

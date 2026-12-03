@@ -488,7 +488,9 @@ impl MmdbDatabase {
 ///         matched_selections: vec!["selection".to_string()],
 ///         matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!("192.0.2.10"))],
 ///         event: None,
+///         evaluation: None,
 ///     }),
+///     enrichment_status: Default::default(),
 /// };
 /// enricher.enrich(&mut result).await.unwrap();
 /// assert_eq!(result.header.enrichments.unwrap()["geo"]["country"], "US");
@@ -584,6 +586,9 @@ impl Enricher for MmdbEnricher {
     fn on_error(&self) -> OnError {
         self.on_error
     }
+    fn calls_out(&self) -> bool {
+        false
+    }
     fn on_miss(&self) -> OnError {
         self.on_miss
     }
@@ -673,7 +678,9 @@ mod tests {
                 matched_selections: vec!["sel".into()],
                 matched_fields: vec![FieldMatch::new(field, value)],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 

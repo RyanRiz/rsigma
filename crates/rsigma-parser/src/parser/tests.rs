@@ -418,6 +418,145 @@ rsigma.window: session
 }
 
 #[test]
+fn test_correlation_window_in_custom_attributes_block() {
+    let yaml = r#"
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-1
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        gte: 3
+custom_attributes:
+    rsigma.window: session
+    rsigma.gap: 1m
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    let corr = &collection.correlations[0];
+    assert_eq!(corr.window, WindowMode::Session);
+    assert_eq!(corr.gap.as_ref().unwrap().seconds, 60);
+}
+
+#[test]
+fn test_correlation_window_block_overrides_top_level() {
+    // The block wins over a top-level key, as for every custom attribute.
+    let yaml = r#"
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-1
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        gte: 3
+rsigma.window: sliding
+custom_attributes:
+    rsigma.window: tumbling
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert_eq!(collection.correlations[0].window, WindowMode::Tumbling);
+}
+
+#[test]
+fn test_correlation_window_block_errors_match_top_level() {
+    for (attrs, needle) in [
+        ("    rsigma.window: 5\n", "must be a string"),
+        ("    rsigma.window: hopping\n", "Unknown window mode"),
+        ("    rsigma.window: session\n", "requires a gap"),
+        ("    rsigma.gap: 5m\n", "only valid with window: session"),
+    ] {
+        let yaml = format!(
+            "title: Corr\ncorrelation:\n    type: event_count\n    rules:\n        - base-1\n    group-by:\n        - User\n    timespan: 1h\n    condition:\n        gte: 3\ncustom_attributes:\n{attrs}"
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        assert!(collection.correlations.is_empty(), "{attrs}");
+        assert!(
+            collection
+                .diagnostics
+                .iter()
+                .any(|e| e.message.contains(needle)),
+            "{attrs}: {:?}",
+            collection.diagnostics
+        );
+    }
+}
+
+#[test]
+fn test_apply_window_attributes_follows_changed_attributes() {
+    let yaml = r#"
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-1
+    group-by:
+        - User
+    timespan: 1h
+    window: session
+    gap: 5m
+    condition:
+        gte: 3
+"#;
+    let mut corr = parse_sigma_yaml(yaml).unwrap().correlations.remove(0);
+
+    // Switching a session rule away from session drops the gap.
+    corr.custom_attributes.insert(
+        "rsigma.window".into(),
+        yaml_serde::Value::String("tumbling".into()),
+    );
+    corr.apply_window_attributes().unwrap();
+    assert_eq!(corr.window, WindowMode::Tumbling);
+    assert!(corr.gap.is_none());
+
+    // The emitted rule parses back to the same window.
+    let emitted = crate::emit_correlation_yaml(&corr);
+    let reparsed = parse_sigma_yaml(&emitted).unwrap();
+    assert_eq!(
+        reparsed.correlations[0].window,
+        WindowMode::Tumbling,
+        "{emitted}"
+    );
+    assert!(reparsed.correlations[0].gap.is_none(), "{emitted}");
+
+    // Back to session, with a gap from the attributes.
+    corr.custom_attributes.insert(
+        "rsigma.window".into(),
+        yaml_serde::Value::String("session".into()),
+    );
+    corr.custom_attributes
+        .insert("rsigma.gap".into(), yaml_serde::Value::String("2m".into()));
+    corr.apply_window_attributes().unwrap();
+    assert_eq!(corr.window, WindowMode::Session);
+    assert_eq!(corr.gap.as_ref().unwrap().seconds, 120);
+}
+
+#[test]
+fn test_apply_window_attributes_without_attributes_is_a_no_op() {
+    let yaml = r#"
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - base-1
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        gte: 3
+"#;
+    let mut corr = parse_sigma_yaml(yaml).unwrap().correlations.remove(0);
+    corr.gap = Some(crate::Timespan::parse("5m").unwrap());
+    corr.apply_window_attributes().unwrap();
+    assert_eq!(corr.window, WindowMode::Sliding);
+    assert!(corr.gap.is_some());
+}
+
+#[test]
 fn test_parse_correlation_rule_custom_attributes() {
     let yaml = r#"
 title: Login
@@ -2145,6 +2284,146 @@ fn array_unknown_quantifier_is_error() {
     );
 }
 
+/// Parse a `sigma-version: 3` rule with `detection_body` and return the
+/// diagnostics it produced.
+fn array_rule_diagnostics(detection_body: &str) -> Vec<String> {
+    let yaml = format!(
+        "title: T\nsigma-version: 3\nlogsource:\n    category: test\ndetection:\n{detection_body}    condition: selection\n"
+    );
+    let collection = parse_sigma_yaml(&yaml).unwrap();
+    collection
+        .diagnostics
+        .iter()
+        .map(|d| d.message.clone())
+        .collect()
+}
+
+fn is_scope_error(diagnostics: &[String]) -> bool {
+    diagnostics
+        .iter()
+        .any(|m| m.contains("array quantifier scopes"))
+}
+
+fn quantified_key(scopes: usize) -> String {
+    (0..scopes).map(|i| format!("a{i}[any].")).collect()
+}
+
+/// `depth` nested `aN[any]:` block keys under `selection`, around `inner`.
+fn nested_array_blocks(depth: usize, inner: &str) -> String {
+    let mut body = String::from("    selection:\n");
+    for level in 0..depth {
+        body.push_str(&format!("{}a{level}[any]:\n", "    ".repeat(level + 2)));
+    }
+    body.push_str(&format!("{}{inner}\n", "    ".repeat(depth + 2)));
+    body
+}
+
+#[test]
+fn array_quantifiers_in_one_key_are_capped() {
+    let at_limit = format!("    selection:\n        {}x: 1\n", quantified_key(8));
+    assert!(array_rule_diagnostics(&at_limit).is_empty());
+
+    let over = format!("    selection:\n        {}x: 1\n", quantified_key(9));
+    assert!(is_scope_error(&array_rule_diagnostics(&over)));
+}
+
+#[test]
+fn nested_array_blocks_count_toward_the_cap() {
+    assert!(array_rule_diagnostics(&nested_array_blocks(8, "x: 1")).is_empty());
+    assert!(is_scope_error(&array_rule_diagnostics(
+        &nested_array_blocks(9, "x: 1")
+    )));
+
+    // Quantifiers in a key inside a block body add to the enclosing blocks.
+    let inner = format!("{}x: 1", quantified_key(2));
+    assert!(array_rule_diagnostics(&nested_array_blocks(6, &inner)).is_empty());
+    assert!(is_scope_error(&array_rule_diagnostics(
+        &nested_array_blocks(7, &inner)
+    )));
+}
+
+#[test]
+fn inherited_array_prefixes_count_toward_the_cap() {
+    // `a0[any]...a6[any]: {b[any]: 1}` expands `b[any]` under the remaining
+    // six quantified segments, so the leaf sits inside eight scopes.
+    let key = quantified_key(7);
+    let at_limit = format!(
+        "    selection:\n        {}:\n            b[any]: 1\n",
+        key.trim_end_matches('.')
+    );
+    assert!(array_rule_diagnostics(&at_limit).is_empty());
+
+    let over = format!(
+        "    selection:\n        {}:\n            b[any].c[any]: 1\n",
+        key.trim_end_matches('.')
+    );
+    assert!(is_scope_error(&array_rule_diagnostics(&over)));
+}
+
+#[test]
+fn thousands_of_array_quantifiers_fail_without_overflow() {
+    // YAML caps implicit keys at 1024 characters, so a longer key is explicit.
+    let body = format!(
+        "    selection:\n        ? {}x\n        : 1\n",
+        quantified_key(5_000)
+    );
+    let diagnostics = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || array_rule_diagnostics(&body))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(is_scope_error(&diagnostics), "{diagnostics:?}");
+}
+
+#[test]
+fn chained_array_quantifiers_nest_in_key_order() {
+    let det = parse_selection("    selection:\n        a[0].b[any].c.d[all].e|contains: x\n");
+    let Detection::ArrayMatch {
+        field,
+        quantifier: ArrayQuantifier::Any,
+        body,
+    } = det
+    else {
+        panic!("expected an outer any block, got {det:?}");
+    };
+    assert_eq!(field, "a[0].b");
+    let Detection::ArrayMatch {
+        field,
+        quantifier: ArrayQuantifier::All,
+        body,
+    } = *body
+    else {
+        panic!("expected an inner all block, got {body:?}");
+    };
+    assert_eq!(field, "c.d");
+    let Detection::AllOf(items) = *body else {
+        panic!("expected a leaf item, got {body:?}");
+    };
+    assert_eq!(items[0].field.name.as_deref(), Some("e"));
+    assert_eq!(items[0].field.modifiers, vec![Modifier::Contains]);
+}
+
+#[test]
+fn chained_array_quantifier_with_map_value_opens_a_block_per_key() {
+    let det = parse_selection(
+        "    selection:\n        a[any].b[any]:\n            x: 1\n            y: 2\n",
+    );
+    let Detection::ArrayMatch { field, body, .. } = det else {
+        panic!("expected an outer block, got {det:?}");
+    };
+    assert_eq!(field, "a");
+    let Detection::And(parts) = *body else {
+        panic!("expected one inner block per key, got {body:?}");
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(
+        parts
+            .iter()
+            .all(|p| matches!(p, Detection::ArrayMatch { field, .. } if field == "b"))
+    );
+}
+
 #[test]
 fn array_positional_index_scalar_is_plain_field() {
     // `args[0]: x` is a plain item whose field path keeps the index marker.
@@ -2594,4 +2873,158 @@ detection:
         .expect("clean collection should round-trip through into_result");
     assert_eq!(promoted.rules.len(), 1);
     assert!(!promoted.has_errors());
+}
+
+#[test]
+fn correlation_condition_rules_are_derived_in_first_appearance_order() {
+    let yaml = r#"
+title: Derived
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 5m
+    condition: b and not a or c
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(
+        collection.diagnostics.is_empty(),
+        "{:?}",
+        collection.diagnostics
+    );
+    assert_eq!(collection.correlations[0].rules, ["b", "a", "c"]);
+}
+
+#[test]
+fn correlation_condition_duplicate_identifiers_are_deduplicated() {
+    let yaml = r#"
+title: Duplicate
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 5m
+    condition: a and a
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert_eq!(collection.correlations[0].rules, ["a"]);
+}
+
+#[test]
+fn correlation_explicit_empty_rules_is_kept() {
+    let yaml = r#"
+title: Empty
+correlation:
+    type: event_count
+    rules: []
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 1
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(collection.correlations[0].rules.is_empty());
+
+    let yaml = r#"
+title: Empty
+correlation:
+    type: temporal
+    rules: []
+    group-by: [User]
+    timespan: 5m
+    condition: a and not b
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(collection.correlations.is_empty());
+    assert!(
+        collection.diagnostics.iter().any(|d| d
+            .message
+            .contains("condition references 'a', which is not in correlation.rules")),
+        "{:?}",
+        collection.diagnostics
+    );
+}
+
+#[test]
+fn correlation_selector_does_not_hide_an_undefined_identifier() {
+    let yaml = r#"
+title: Selector
+correlation:
+    type: temporal
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition: b and 1 of a*
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(collection.correlations.is_empty());
+    assert!(
+        collection.diagnostics.iter().any(|d| d
+            .message
+            .contains("condition references 'b', which is not in correlation.rules")),
+        "{:?}",
+        collection.diagnostics
+    );
+}
+
+#[test]
+fn correlation_selector_condition_without_rules_is_an_error() {
+    let yaml = r#"
+title: Selector
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 5m
+    condition: 1 of login_*
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(collection.correlations.is_empty());
+    assert!(
+        collection.diagnostics.iter().any(|d| d
+            .message
+            .contains("rules is required when the condition uses a selector")),
+        "{:?}",
+        collection.diagnostics
+    );
+}
+
+#[test]
+fn correlation_condition_identifier_must_be_listed_in_rules() {
+    for condition in ["a and b", "a and not b"] {
+        let yaml = format!(
+            r#"
+title: Missing
+correlation:
+    type: temporal
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition: {condition}
+"#
+        );
+        let collection = parse_sigma_yaml(&yaml).unwrap();
+        assert!(collection.correlations.is_empty(), "{condition}");
+        assert!(
+            collection.diagnostics.iter().any(|d| d
+                .message
+                .contains("condition references 'b', which is not in correlation.rules")),
+            "{condition}: {:?}",
+            collection.diagnostics
+        );
+    }
+}
+
+#[test]
+fn correlation_threshold_condition_is_unaffected() {
+    let yaml = r#"
+title: Threshold
+correlation:
+    type: event_count
+    rules: [a]
+    group-by: [User]
+    timespan: 5m
+    condition:
+        gte: 3
+"#;
+    let collection = parse_sigma_yaml(yaml).unwrap();
+    assert!(collection.diagnostics.is_empty());
+    assert_eq!(collection.correlations[0].rules, ["a"]);
 }

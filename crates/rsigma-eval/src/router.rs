@@ -22,6 +22,9 @@
 //! configuration), so there is no separate code path for "routing off".
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rsigma_parser::{LogSource, SigmaCollection, SigmaRule};
 
@@ -162,31 +165,216 @@ fn resolve_event_logsource<E: Event, L: ExtractLogSource<E>>(
     ls
 }
 
+/// An event's schema and the logsource it implies for pruning.
+struct Classified<'a> {
+    schema: Option<String>,
+    /// The schema's implied logsource, or `None` when the classification is
+    /// ambiguous.
+    implied: Option<&'a LogSource>,
+    /// The winning signature tied at its specificity with a different-name
+    /// signature that implies a different logsource, so the name tie-break
+    /// cannot tell which platform the event came from.
+    ambiguous: bool,
+}
+
+/// Classify an event and, when `check_ties` is set, look up the logsource its
+/// schema implies.
+///
+/// Only logsource pruning and partition fallbacks act on the implied
+/// logsource and on ties, so both are skipped without `check_ties`. An
+/// ambiguous classification implies no logsource (fail open), so only the
+/// event's own fields can prune rules.
+fn classify_for_routing<'a, E: Event>(
+    classifier: &SchemaClassifier,
+    plan: &'a RoutingPlan,
+    event: &E,
+    check_ties: bool,
+) -> Classified<'a> {
+    if !check_ties {
+        return Classified {
+            schema: classifier.classify(event).map(|m| m.name),
+            implied: None,
+            ambiguous: false,
+        };
+    }
+    let Some((winner, mut ties)) = classifier.winner_and_ties(event) else {
+        return Classified {
+            schema: None,
+            implied: None,
+            ambiguous: false,
+        };
+    };
+    let implied = plan.schema_logsource(&winner.name);
+    let ambiguous = ties.any(|tie| plan.schema_logsource(&tie.name) != implied);
+    Classified {
+        schema: Some(winner.name.clone()),
+        implied: if ambiguous { None } else { implied },
+        ambiguous,
+    }
+}
+
+/// The rules per-schema partitioning left out of one pipeline-set's engine,
+/// for events that may still need them.
+///
+/// With the full rule set, an event is checked against every rule its
+/// resolved logsource does not rule out. A partitioned set only holds the
+/// rules for its schemas' products, so an event whose resolved product falls
+/// outside them (an explicit `product` field that contradicts the schema, or
+/// no product at all because the classification is ambiguous) is also
+/// evaluated against the removed rules. Without logsource routing only an
+/// ambiguous event needs them. The removed rules' engine is compiled on the
+/// first event that needs it, so a deployment that never sees such an event
+/// pays only for one shared copy of the parsed rules.
+struct PartitionFallback {
+    /// The whole parsed collection, shared by every set's fallback.
+    collection: Arc<SigmaCollection>,
+    /// Lowercased products the set's own engine keeps.
+    kept_products: HashSet<String>,
+    pipelines: Vec<Pipeline>,
+    /// Settings for the engine when it is compiled; kept in step with the
+    /// router's per-schema engines by the router's setters.
+    settings: EngineSettings,
+    engine: OnceLock<Engine>,
+}
+
+/// Per-engine settings the router applies to every per-schema engine.
+#[derive(Debug, Clone, Copy)]
+struct EngineSettings {
+    include_event: bool,
+    match_detail: MatchDetailLevel,
+    bloom_prefilter: bool,
+    bloom_max_bytes: Option<usize>,
+    runtime_placeholder_budget: u64,
+    #[cfg(feature = "daachorse-index")]
+    cross_rule_ac: bool,
+}
+
+impl EngineSettings {
+    fn apply(&self, engine: &mut Engine) {
+        engine.set_include_event(self.include_event);
+        engine.set_match_detail(self.match_detail);
+        if let Some(budget) = self.bloom_max_bytes {
+            engine.set_bloom_max_bytes(budget);
+        }
+        engine.set_bloom_prefilter(self.bloom_prefilter);
+        engine.set_runtime_placeholder_budget(self.runtime_placeholder_budget);
+        #[cfg(feature = "daachorse-index")]
+        engine.set_cross_rule_ac(self.cross_rule_ac);
+    }
+}
+
+impl PartitionFallback {
+    /// Whether the set's own engine holds every rule an event with resolved
+    /// product `product` can match.
+    fn covers(&self, product: Option<&str>) -> bool {
+        product.is_some_and(|p| self.kept_products.contains(&p.to_ascii_lowercase()))
+    }
+
+    fn engine(&self) -> &Engine {
+        self.engine.get_or_init(|| self.build_engine())
+    }
+
+    /// Runtime placeholder rules among the rules this fallback compiles,
+    /// without caching an engine that was not needed yet.
+    fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        match self.engine.get() {
+            Some(engine) => engine.rules_with_runtime_placeholders(),
+            None => self.build_engine().rules_with_runtime_placeholders(),
+        }
+    }
+
+    fn build_engine(&self) -> Engine {
+        {
+            let mut engine = Engine::new();
+            self.settings.apply(&mut engine);
+            for pipeline in &self.pipelines {
+                engine.add_pipeline(pipeline.clone());
+            }
+            let errors = engine.add_collection_rules_where(&self.collection, |r| {
+                !rule_product_kept(r, &self.kept_products)
+            });
+            for (idx, error) in errors {
+                log::warn!(
+                    "schema routing: rule '{}' left out by partitioning failed to compile: {error}",
+                    self.collection.rules[idx].title
+                );
+            }
+            engine
+        }
+    }
+}
+
+/// Shared, read-only routing state for one event.
+struct RouteCtx<'a, L> {
+    classifier: &'a SchemaClassifier,
+    plan: &'a RoutingPlan,
+    engines: &'a [Engine],
+    fallbacks: &'a [Option<PartitionFallback>],
+    extractor: Option<&'a L>,
+    ambiguous: &'a AtomicU64,
+    /// Whether logsource pruning or a partition fallback acts on ties.
+    check_ties: bool,
+}
+
+impl<L> RouteCtx<'_, L> {
+    /// Classify `event`, counting an ambiguous classification when it changes
+    /// what logsource pruning does.
+    fn classify<E: Event>(&self, event: &E) -> Classified<'_> {
+        let classified = classify_for_routing(self.classifier, self.plan, event, self.check_ties);
+        if classified.ambiguous && self.extractor.is_some() {
+            self.ambiguous.fetch_add(1, Ordering::Relaxed);
+        }
+        classified
+    }
+
+    /// Evaluate `event` on set `set`, adding the partition fallback's rules
+    /// when the set's own engine may lack a rule the event can match.
+    fn evaluate<E: Event>(
+        &self,
+        set: usize,
+        classified: &Classified<'_>,
+        event: &E,
+    ) -> Vec<IdentifiedEvaluation>
+    where
+        L: ExtractLogSource<E>,
+    {
+        let fallback = self.fallbacks.get(set).and_then(Option::as_ref);
+        match self.extractor {
+            Some(ex) => {
+                let ls = resolve_event_logsource(ex, classified.implied, event);
+                let mut detections = self.engines[set].evaluate_pruned_identified(event, &ls);
+                if let Some(fallback) = fallback
+                    && !fallback.covers(ls.product.as_deref())
+                {
+                    detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls));
+                }
+                detections
+            }
+            None => {
+                let mut detections = self.engines[set].evaluate_identified(event);
+                if classified.ambiguous
+                    && let Some(fallback) = fallback
+                {
+                    detections.extend(fallback.engine().evaluate_identified(event));
+                }
+                detections
+            }
+        }
+    }
+}
+
 /// Stateless detection for one event: classify, decide, evaluate. Borrows only
 /// shared state so it can run in parallel across a batch. When a logsource
 /// extractor is configured, the event's logsource is resolved (explicit fields
 /// plus the schema's implied logsource) and fed into conflict-based pruning.
-fn detect_one<E: Event, L: ExtractLogSource<E>>(
-    classifier: &SchemaClassifier,
-    plan: &RoutingPlan,
-    engines: &[Engine],
-    extractor: Option<&L>,
-    event: &E,
-) -> Routed1 {
-    let schema = classifier.classify(event).map(|m| m.name);
-    match plan.decide(schema.as_deref()) {
+fn detect_one<E: Event, L: ExtractLogSource<E>>(ctx: &RouteCtx<'_, L>, event: &E) -> Routed1 {
+    let classified = ctx.classify(event);
+    match ctx.plan.decide(classified.schema.as_deref()) {
         RouteDecision::Drop | RouteDecision::Error => Routed1::Skip,
-        RouteDecision::Evaluate { set, .. } => {
-            let detections = match extractor {
-                Some(ex) => {
-                    let implied = schema.as_deref().and_then(|s| plan.schema_logsource(s));
-                    let ls = resolve_event_logsource(ex, implied, event);
-                    engines[set].evaluate_pruned_identified(event, &ls)
-                }
-                None => engines[set].evaluate_identified(event),
-            };
-            Routed1::Eval { set, detections }
-        }
+        RouteDecision::Evaluate { set, .. } => Routed1::Eval {
+            set,
+            detections: ctx.evaluate(set, &classified, event),
+        },
     }
 }
 
@@ -210,6 +398,15 @@ pub struct SchemaRouter<L = LogSourceExtractor> {
     /// pruning. Resolution happens per event in the router (extractor value
     /// plus the schema's implied logsource), so it is not set on the engines.
     logsource_extractor: Option<L>,
+    /// Events whose schema implied no logsource because the classification
+    /// tied between schemas implying different ones. Surfaced via
+    /// [`SchemaRouter::logsource_ambiguous_total`].
+    logsource_ambiguous: AtomicU64,
+    /// Per pipeline-set (index = set index): the rules partitioning removed,
+    /// for events whose resolved product the set does not cover. `None` for
+    /// unpartitioned sets, and without logsource routing also for sets whose
+    /// schemas cannot win a tie against a schema implying another logsource.
+    fallbacks: Vec<Option<PartitionFallback>>,
 }
 
 impl SchemaRouter {
@@ -293,8 +490,25 @@ impl<L> SchemaRouter<L> {
             vec![None; pipeline_sets.len()]
         };
 
+        // Sets an ambiguous event can land on: a schema routed there can win
+        // a tie against a schema that implies a different logsource.
+        let routes = plan.routes();
+        let can_win_ambiguous_tie = |set_idx: usize| {
+            routes
+                .iter()
+                .filter(|(set, _)| *set == set_idx)
+                .any(|(_, schema)| {
+                    let implied = plan.schema_logsource(schema);
+                    classifier
+                        .tie_peers(schema)
+                        .any(|peer| plan.schema_logsource(peer) != implied)
+                })
+        };
+
+        let mut shared_collection: Option<Arc<SigmaCollection>> = None;
         let mut engines = Vec::with_capacity(pipeline_sets.len());
         let mut field_maps = Vec::with_capacity(pipeline_sets.len());
+        let mut fallbacks = Vec::with_capacity(pipeline_sets.len());
         for (idx, set) in pipeline_sets.iter().enumerate() {
             let mut engine = Engine::new();
             engine.set_include_event(include_event);
@@ -308,15 +522,40 @@ impl<L> SchemaRouter<L> {
                 .get(idx)
                 .and_then(|o| o.as_ref())
                 .filter(|_| !set.iter().any(pipeline_changes_product));
+            let mut fallback = None;
             match partitioned {
                 Some(products) => {
                     let mut filtered = collection.clone();
                     filtered.rules.retain(|r| rule_product_kept(r, products));
                     engine.add_collection(&filtered)?;
+                    let removes_rules = filtered.rules.len() < collection.rules.len();
+                    if removes_rules
+                        && (logsource_extractor.is_some() || can_win_ambiguous_tie(idx))
+                    {
+                        let shared =
+                            shared_collection.get_or_insert_with(|| Arc::new(collection.clone()));
+                        fallback = Some(PartitionFallback {
+                            collection: Arc::clone(shared),
+                            kept_products: products.clone(),
+                            pipelines: set.clone(),
+                            settings: EngineSettings {
+                                include_event,
+                                match_detail,
+                                bloom_prefilter: false,
+                                bloom_max_bytes: None,
+                                runtime_placeholder_budget:
+                                    crate::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+                                #[cfg(feature = "daachorse-index")]
+                                cross_rule_ac: false,
+                            },
+                            engine: OnceLock::new(),
+                        });
+                    }
                 }
                 None => engine.add_collection(collection)?,
             }
             engines.push(engine);
+            fallbacks.push(fallback);
             field_maps.push(collect_field_map(set));
         }
 
@@ -340,7 +579,22 @@ impl<L> SchemaRouter<L> {
             field_maps,
             correlation,
             logsource_extractor,
+            logsource_ambiguous: AtomicU64::new(0),
+            fallbacks,
         })
+    }
+
+    fn route_ctx(&self) -> RouteCtx<'_, L> {
+        RouteCtx {
+            classifier: &self.classifier,
+            plan: &self.plan,
+            engines: &self.engines,
+            fallbacks: &self.fallbacks,
+            extractor: self.logsource_extractor.as_ref(),
+            ambiguous: &self.logsource_ambiguous,
+            check_ties: self.logsource_extractor.is_some()
+                || self.fallbacks.iter().any(Option::is_some),
+        }
     }
 
     /// Set global `include_event` on every per-schema engine and the shared
@@ -349,8 +603,75 @@ impl<L> SchemaRouter<L> {
         for engine in &mut self.engines {
             engine.set_include_event(include);
         }
+        self.update_fallbacks(|settings| settings.include_event = include);
         if let Some(correlation) = &mut self.correlation {
             correlation.set_include_event(include);
+        }
+    }
+
+    /// Enable or disable bloom pre-filtering on every per-schema engine (see
+    /// [`Engine::set_bloom_prefilter`]). Off by default.
+    pub fn set_bloom_prefilter(&mut self, enabled: bool) {
+        for engine in &mut self.engines {
+            engine.set_bloom_prefilter(enabled);
+        }
+        self.update_fallbacks(|settings| settings.bloom_prefilter = enabled);
+    }
+
+    /// Set the runtime placeholder budget of every per-schema engine (see
+    /// [`Engine::set_runtime_placeholder_budget`]).
+    pub fn set_runtime_placeholder_budget(&mut self, steps: u64) {
+        for engine in &mut self.engines {
+            engine.set_runtime_placeholder_budget(steps);
+        }
+        self.update_fallbacks(|settings| settings.runtime_placeholder_budget = steps);
+    }
+
+    /// Set the bloom memory budget of every per-schema engine (see
+    /// [`Engine::set_bloom_max_bytes`]).
+    pub fn set_bloom_max_bytes(&mut self, max_bytes: usize) {
+        for engine in &mut self.engines {
+            engine.set_bloom_max_bytes(max_bytes);
+        }
+        self.update_fallbacks(|settings| settings.bloom_max_bytes = Some(max_bytes));
+    }
+
+    /// Enable or disable the cross-rule Aho-Corasick pre-filter on every
+    /// per-schema engine (see [`Engine::set_cross_rule_ac`]). Off by default.
+    /// Available behind the `daachorse-index` Cargo feature.
+    #[cfg(feature = "daachorse-index")]
+    pub fn set_cross_rule_ac(&mut self, enabled: bool) {
+        for engine in &mut self.engines {
+            engine.set_cross_rule_ac(enabled);
+        }
+        self.update_fallbacks(|settings| settings.cross_rule_ac = enabled);
+    }
+
+    /// Fields the cross-rule AC index left without an automaton, summed over
+    /// every per-schema engine (see [`Engine::cross_rule_ac_unindexed_fields`]).
+    /// Available behind the `daachorse-index` Cargo feature.
+    #[cfg(feature = "daachorse-index")]
+    pub fn cross_rule_ac_unindexed_fields(&self) -> usize {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        self.engines
+            .iter()
+            .chain(fallbacks)
+            .map(Engine::cross_rule_ac_unindexed_fields)
+            .sum()
+    }
+
+    /// Change the settings partition fallbacks compile with, and apply them
+    /// to any fallback engine already compiled.
+    fn update_fallbacks(&mut self, change: impl Fn(&mut EngineSettings)) {
+        for fallback in self.fallbacks.iter_mut().flatten() {
+            change(&mut fallback.settings);
+            if let Some(engine) = fallback.engine.get_mut() {
+                fallback.settings.apply(engine);
+            }
         }
     }
 
@@ -362,6 +683,24 @@ impl<L> SchemaRouter<L> {
     /// Whether this router has a correlation store.
     pub fn has_correlations(&self) -> bool {
         self.correlation.is_some()
+    }
+
+    /// The rules that fill `expand` placeholders from event fields at match
+    /// time in any per-schema engine, merged across pipeline sets. A rule
+    /// whose placeholders one set resolves and another does not is listed
+    /// with the placeholders some set leaves.
+    pub fn rules_with_runtime_placeholders(&self) -> Vec<crate::RuntimePlaceholderRule> {
+        crate::RuntimePlaceholderRule::merge(
+            self.engines
+                .iter()
+                .map(|engine| engine.rules_with_runtime_placeholders())
+                .chain(
+                    self.fallbacks
+                        .iter()
+                        .flatten()
+                        .map(|fallback| fallback.rules_with_runtime_placeholders()),
+                ),
+        )
     }
 
     /// Number of detection rules (same across every per-schema engine, unless
@@ -382,10 +721,47 @@ impl<L> SchemaRouter<L> {
     /// Total rule candidates pruned by logsource across every per-schema
     /// engine (each event routes to exactly one engine).
     pub fn logsource_pruned_total(&self) -> u64 {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
         self.engines
             .iter()
+            .chain(fallbacks)
             .map(Engine::logsource_pruned_total)
             .sum()
+    }
+
+    /// Runtime placeholder matches that ran out of budget across every
+    /// per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_total(&self) -> u64 {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        self.engines
+            .iter()
+            .chain(fallbacks)
+            .map(Engine::runtime_placeholder_budget_exceeded_total)
+            .sum()
+    }
+
+    /// The rules whose runtime placeholder matches ran out of budget, across
+    /// every per-schema engine.
+    pub fn runtime_placeholder_budget_exceeded_rules(&self) -> Vec<crate::BudgetRunOut> {
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .flatten()
+            .filter_map(|f| f.engine.get());
+        crate::BudgetRunOut::merge(
+            self.engines
+                .iter()
+                .chain(fallbacks)
+                .map(Engine::runtime_placeholder_budget_exceeded_rules),
+        )
     }
 
     /// Total evaluate calls with no extractable event logsource (fail-open)
@@ -395,6 +771,16 @@ impl<L> SchemaRouter<L> {
             .iter()
             .map(Engine::logsource_absent_total)
             .sum()
+    }
+
+    /// Total events evaluated without their schema's implied logsource
+    /// because the winning signature tied, at the same specificity, with a
+    /// different-name signature implying a different logsource. Those events
+    /// are pruned only by their own logsource fields, so every rule their
+    /// fields do not rule out is evaluated. Zero unless logsource routing is
+    /// enabled (an extractor is set).
+    pub fn logsource_ambiguous_total(&self) -> u64 {
+        self.logsource_ambiguous.load(Ordering::Relaxed)
     }
 
     /// Static per-schema pruning summary: for each schema with an implied
@@ -501,12 +887,102 @@ impl<L> SchemaRouter<L> {
             .map_or(0, |c| c.take_tenant_quota_evictions())
     }
 
+    /// Entries evicted because the correlation store hit `max_state_entries`
+    /// since the previous call, draining the counter.
+    pub fn take_cap_evictions(&mut self) -> u64 {
+        self.correlation
+            .as_mut()
+            .map_or(0, |c| c.take_cap_evictions())
+    }
+
+    /// In-window correlation entries dropped by a per-group entry cap since
+    /// the previous call, draining the counter.
+    pub fn take_window_truncations(&mut self) -> u64 {
+        self.correlation
+            .as_mut()
+            .map_or(0, |c| c.take_window_truncations())
+    }
+
     /// Events skipped by `require_tenant` since the previous call, draining the
     /// counter.
     pub fn take_untenanted_skipped(&mut self) -> u64 {
         self.correlation
             .as_mut()
             .map_or(0, |c| c.take_untenanted_skipped())
+    }
+
+    /// Events skipped for a future timestamp since the previous call,
+    /// draining the counter.
+    pub fn take_future_skipped(&mut self) -> u64 {
+        self.correlation
+            .as_mut()
+            .map_or(0, |c| c.take_future_skipped())
+    }
+
+    /// Whether the shared correlation store has an absence correlation.
+    pub fn has_absence_correlations(&self) -> bool {
+        self.correlation
+            .as_ref()
+            .is_some_and(|c| c.has_absence_correlations())
+    }
+
+    /// Tenants with a non-empty absence deadline index.
+    pub fn absence_tenants(&self) -> Vec<Option<crate::tenant::TenantId>> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.absence_tenants())
+    }
+
+    /// The tenant's event-time clock in the shared store.
+    pub fn clock(&self, tenant: Option<&crate::tenant::TenantId>) -> Option<i64> {
+        self.correlation.as_ref().and_then(|c| c.clock(tenant))
+    }
+
+    /// Whether the tenant's latest event took the wall-clock timestamp
+    /// fallback in the shared store.
+    pub fn follows_wall_clock(&self, tenant: Option<&crate::tenant::TenantId>) -> bool {
+        self.correlation
+            .as_ref()
+            .is_some_and(|c| c.follows_wall_clock(tenant))
+    }
+
+    /// Every tenant event-time clock, merged across the shared store.
+    pub fn clocks(&self) -> Vec<(Option<crate::tenant::TenantId>, i64)> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.clocks())
+    }
+
+    /// Advance a tenant's event-time clock and fire every deadline that passes.
+    pub fn advance_clock(
+        &mut self,
+        tenant: Option<&crate::tenant::TenantId>,
+        to_secs: i64,
+    ) -> ProcessResult {
+        self.correlation
+            .as_mut()
+            .map_or_else(Vec::new, |c| c.advance_clock(tenant, to_secs))
+    }
+
+    /// Fire every pending absence obligation for every tenant.
+    pub fn finalize(&mut self) -> ProcessResult {
+        self.correlation
+            .as_mut()
+            .map_or_else(Vec::new, |c| c.finalize())
+    }
+
+    /// Number of absence groups with a pending deadline.
+    pub fn absence_pending(&self) -> usize {
+        self.correlation.as_ref().map_or(0, |c| c.absence_pending())
+    }
+
+    /// Drain the absence outcome counters, summing across the shared store.
+    pub fn take_absence_counters(&mut self) -> crate::AbsenceCounters {
+        self.correlation
+            .as_mut()
+            .map_or_else(crate::AbsenceCounters::default, |c| {
+                c.take_absence_counters()
+            })
     }
 
     /// Import previously exported correlation state into the shared store.
@@ -533,13 +1009,8 @@ impl<L> SchemaRouter<L> {
     where
         L: ExtractLogSource<E> + Sync,
     {
-        let classifier = &self.classifier;
-        let plan = &self.plan;
-        let engines = &self.engines;
-        let extractor = self.logsource_extractor.as_ref();
-        let phase1: Vec<Routed1> = crate::parallel::map_ordered(events, |e| {
-            detect_one(classifier, plan, engines, extractor, *e)
-        });
+        let ctx = self.route_ctx();
+        let phase1: Vec<Routed1> = crate::parallel::map_ordered(events, |e| detect_one(&ctx, *e));
         phase1
             .into_iter()
             .map(|routed| match routed {
@@ -599,13 +1070,8 @@ impl<L> SchemaRouter<L> {
 
         // Stateless phase: classify + route + detect. Borrows only `&self`
         // fields, so it parallelizes; correlation state is untouched here.
-        let classifier = &self.classifier;
-        let plan = &self.plan;
-        let engines = &self.engines;
-        let extractor = self.logsource_extractor.as_ref();
-        let phase1: Vec<Routed1> = crate::parallel::map_ordered(events, |e| {
-            detect_one(classifier, plan, engines, extractor, *e)
-        });
+        let ctx = self.route_ctx();
+        let phase1: Vec<Routed1> = crate::parallel::map_ordered(events, |e| detect_one(&ctx, *e));
 
         // Stateful phase: feed detections into the shared correlation store in
         // event order. Disjoint field borrows let the field maps and the
@@ -647,8 +1113,15 @@ impl<L> SchemaRouter<L> {
     where
         L: ExtractLogSource<E>,
     {
-        let schema = self.classifier.classify(event).map(|m| m.name);
-        match self.plan.decide(schema.as_deref()) {
+        let ctx = self.route_ctx();
+        let classified = ctx.classify(event);
+        let decision = self.plan.decide(classified.schema.as_deref());
+        let detections = match decision {
+            RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event),
+            RouteDecision::Drop | RouteDecision::Error => Vec::new(),
+        };
+        let schema = classified.schema;
+        match decision {
             RouteDecision::Drop => RouteResult {
                 results: Vec::new(),
                 schema,
@@ -660,16 +1133,6 @@ impl<L> SchemaRouter<L> {
                 outcome: RouteOutcome::Errored,
             },
             RouteDecision::Evaluate { set, unknown } => {
-                let detections = match self.logsource_extractor.as_ref() {
-                    Some(ex) => {
-                        let implied = schema
-                            .as_deref()
-                            .and_then(|s| self.plan.schema_logsource(s));
-                        let ls = resolve_event_logsource(ex, implied, event);
-                        self.engines[set].evaluate_pruned_identified(event, &ls)
-                    }
-                    None => self.engines[set].evaluate_identified(event),
-                };
                 let results = match &mut self.correlation {
                     Some(ce) => {
                         let mapped = MappedEvent::new(event, &self.field_maps[set]);
@@ -1064,6 +1527,136 @@ level: high
         assert_eq!(router.engine_rule_counts(), vec![3, 2]);
     }
 
+    /// Only a partitioned set whose schema can win a tie against a schema
+    /// with another logsource keeps the removed rules, and their engine is
+    /// compiled on the first ambiguous event rather than at build time.
+    #[test]
+    fn partition_fallback_is_kept_only_where_a_tie_can_land_and_built_lazily() {
+        let rules = r#"
+title: Win whoami
+logsource:
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: whoami
+    condition: selection
+---
+title: Linux whoami
+logsource:
+    product: linux
+detection:
+    selection:
+        CommandLine|contains: whoami
+    condition: selection
+"#;
+        let config = r#"
+schemas:
+  - name: vendor_a
+    specificity: 70
+    match:
+      - field_present: vendor_marker
+  - name: vendor_b
+    specificity: 70
+    match:
+      - field_present: vendor_marker
+routing:
+  bindings:
+    - schema: vendor_a
+      pipelines: [noop_a]
+      logsource:
+        product: windows
+    - schema: vendor_b
+      pipelines: [noop_b]
+      logsource:
+        product: linux
+    - schema: sysmon
+      pipelines: [noop_c]
+"#;
+        let (signatures, routing) = crate::schema::parse_schema_config(config).unwrap();
+        let plan = RoutingPlan::from_config(&routing.unwrap());
+        let pipeline_sets: Vec<Vec<Pipeline>> = plan
+            .pipeline_sets()
+            .iter()
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|n| {
+                        parse_pipeline(&format!(
+                            "name: {n}\npriority: 10\ntransformations:\n  - id: noop\n    type: field_name_mapping\n    mapping:\n      __unused_{n}: __unused_b\n"
+                        ))
+                        .unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        let set_of = |schema: &str| match plan.decide(Some(schema)) {
+            RouteDecision::Evaluate { set, .. } => set,
+            other => panic!("unexpected {other:?}"),
+        };
+        let (a, b, sysmon) = (set_of("vendor_a"), set_of("vendor_b"), set_of("sysmon"));
+        let build = |extractor: Option<LogSourceExtractor>| {
+            SchemaRouter::build(
+                &parse_sigma_yaml(rules).unwrap(),
+                SchemaClassifier::with_user_signatures(signatures.clone()),
+                plan.clone(),
+                pipeline_sets.clone(),
+                CorrelationConfig::default(),
+                false,
+                MatchDetailLevel::Off,
+                extractor,
+                true,
+            )
+            .unwrap()
+        };
+
+        // Without logsource routing only an ambiguous event needs the removed
+        // rules. vendor_a wins its tie against vendor_b, which implies linux;
+        // vendor_b never wins it, and sysmon has no tie peer that sorts after
+        // it.
+        let router = build(None);
+        assert!(router.fallbacks[a].is_some());
+        assert!(router.fallbacks[b].is_none());
+        assert!(router.fallbacks[sysmon].is_none());
+        assert!(
+            router.fallbacks[0].is_none(),
+            "the default set is never partitioned"
+        );
+
+        // With it, an explicit product field can contradict any schema, so
+        // every set that removed rules keeps them.
+        let mut router = build(Some(LogSourceExtractor::new()));
+        assert!(router.fallbacks[a].is_some());
+        assert!(router.fallbacks[b].is_some());
+        assert!(router.fallbacks[sysmon].is_some());
+        assert!(router.fallbacks[0].is_none());
+        assert!(
+            Arc::ptr_eq(
+                &router.fallbacks[a].as_ref().unwrap().collection,
+                &router.fallbacks[b].as_ref().unwrap().collection
+            ),
+            "fallbacks share one copy of the parsed rules"
+        );
+
+        let fallback = router.fallbacks[a].as_ref().unwrap();
+        assert!(
+            fallback.engine.get().is_none(),
+            "compiled on first use only"
+        );
+
+        router.set_include_event(true);
+        let value = json!({"vendor_marker": true, "CommandLine": "whoami"});
+        let r = router.route(&JsonEvent::borrow(&value));
+        assert_eq!(r.results.len(), 2);
+        assert!(
+            r.results
+                .iter()
+                .all(|m| m.as_detection().is_some_and(|d| d.event.is_some())),
+            "the fallback engine inherits include_event"
+        );
+        let fallback = router.fallbacks[a].as_ref().unwrap();
+        assert_eq!(fallback.engine.get().map(Engine::rule_count), Some(1));
+    }
+
     #[test]
     fn partition_rules_off_keeps_full_ruleset() {
         let rules = r#"
@@ -1104,5 +1697,66 @@ detection:
         )
         .unwrap();
         assert_eq!(router.engine_rule_counts(), vec![2, 2]);
+    }
+
+    #[test]
+    fn absence_api_is_forwarded_to_the_shared_store() {
+        let collection = parse_sigma_yaml(
+            r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: login-without-mfa
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: login-rule and not mfa-rule
+"#,
+        )
+        .unwrap();
+        let mut router = SchemaRouter::build(
+            &collection,
+            SchemaClassifier::builtin(),
+            plan(&[]),
+            vec![vec![]],
+            CorrelationConfig::default(),
+            false,
+            MatchDetailLevel::Off,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let event = json!({"@timestamp": 1000, "EventType": "login", "User": "alice"});
+        router.route(&JsonEvent::borrow(&event));
+        assert!(router.has_absence_correlations());
+        assert_eq!(router.absence_pending(), 1);
+        assert_eq!(router.absence_tenants(), vec![None]);
+        assert_eq!(router.clocks(), vec![(None, 1000)]);
+
+        let fired = router.advance_clock(None, 1061);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].header.rule_title, "Login without MFA");
+        assert_eq!(router.absence_pending(), 0);
+        assert_eq!(router.finalize().len(), 0);
+        assert_eq!(router.take_absence_counters().fired, 1);
     }
 }

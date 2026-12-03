@@ -98,12 +98,19 @@ pub(crate) fn plain_safe(s: &str) -> bool {
     if s.starts_with("---") || s.starts_with("...") {
         return false;
     }
-    if s.chars()
-        .any(|c| c.is_control() || matches!(c, '\u{FEFF}' | '\u{85}' | '\u{2028}' | '\u{2029}'))
-    {
+    if s.chars().any(|c| c.is_control() || needs_escape(c)) {
         return false;
     }
     !coerces(s)
+}
+
+/// Characters YAML readers either reject raw or treat as a line break, so they
+/// must be written as an escape inside a double-quoted scalar.
+fn needs_escape(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FEFF}' | '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{FFFE}' | '\u{FFFF}'
+    )
 }
 
 /// Choose the YAML form of a string scalar for the given context.
@@ -120,9 +127,14 @@ pub(crate) fn encode(s: &str, ctx: ScalarCtx) -> Encoded {
     Encoded::Single(single_quote(s))
 }
 
+/// Written keys this long go in the explicit `? key` form: libyaml stops
+/// looking for an implicit key's `:` 1024 bytes after the key starts, and
+/// PyYAML 1024 characters after.
+pub(crate) const MAX_IMPLICIT_KEY_BYTES: usize = 1024;
+
 /// Write a mapping key in the given context.
 pub(crate) fn encode_key(s: &str, ctx: KeyCtx) -> String {
-    if s.chars().any(single_quote_cannot_carry) {
+    if s.len() >= MAX_IMPLICIT_KEY_BYTES || s.chars().any(single_quote_cannot_carry) {
         return double_quote(s);
     }
     let safe = match ctx {
@@ -175,6 +187,8 @@ pub(crate) fn double_quote(s: &str) -> String {
             '\u{2028}' => out.push_str("\\L"),
             '\u{2029}' => out.push_str("\\P"),
             '\u{FEFF}' => out.push_str("\\uFEFF"),
+            '\u{FFFE}' => out.push_str("\\uFFFE"),
+            '\u{FFFF}' => out.push_str("\\uFFFF"),
             c if c.is_control() => {
                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\x{:02X}", c as u32));
             }
@@ -185,11 +199,34 @@ pub(crate) fn double_quote(s: &str) -> String {
     out
 }
 
+/// The text a mapping entry starts with: `{indent}{key}:`, or, for a written
+/// key YAML would not read as an implicit key, `{indent}? {key}` and then
+/// `{indent}:` on the next line.
+pub(crate) fn key_prefix(indent: &str, key: &str) -> String {
+    if key.len() >= MAX_IMPLICIT_KEY_BYTES {
+        format!("{indent}? {key}\n{indent}:")
+    } else {
+        format!("{indent}{key}:")
+    }
+}
+
+/// Write one mapping entry line: `{indent}{key}: {value}`, or `{indent}{key}:`
+/// when `value` is empty and the value follows on deeper lines, with the
+/// explicit key form [`key_prefix`] picks for a long key.
+pub(crate) fn push_key_value(out: &mut String, indent: &str, key: &str, value: &str) {
+    out.push_str(&key_prefix(indent, key));
+    if !value.is_empty() {
+        out.push(' ');
+        out.push_str(value);
+    }
+    out.push('\n');
+}
+
 /// Write `{indent}{key}: token` or `{indent}- token`, or a literal block whose
 /// content sits at `{indent}{STEP}`.
 pub(crate) fn push_scalar(out: &mut String, indent: &str, lead: Lead<'_>, s: &str, ctx: ScalarCtx) {
     let prefix = match lead {
-        Lead::Key(key) => format!("{indent}{key}:"),
+        Lead::Key(key) => key_prefix(indent, key),
         Lead::Dash => format!("{indent}-"),
     };
     match encode(s, ctx) {
@@ -216,11 +253,19 @@ pub(crate) fn push_scalar(out: &mut String, indent: &str, lead: Lead<'_>, s: &st
     }
 }
 
-fn single_quote_cannot_carry(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{FEFF}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    ) || (c.is_control() && c != '\t')
+pub(crate) fn single_quote_cannot_carry(c: char) -> bool {
+    c == '\n' || c == '\r' || needs_escape(c) || (c.is_control() && c != '\t')
+}
+
+/// Write `s` as a quoted YAML scalar on one line that reads back as exactly
+/// `s`: single-quoted when single quotes can carry every character, otherwise
+/// double-quoted with escapes.
+pub(crate) fn quote(s: &str) -> String {
+    if s.chars().any(single_quote_cannot_carry) {
+        double_quote(s)
+    } else {
+        single_quote(s)
+    }
 }
 
 /// Lines that end in a space or tab stay quoted: editors and pre-commit hooks
@@ -232,11 +277,8 @@ fn literal_ok(s: &str) -> bool {
     if s.split('\n').any(|line| line.ends_with([' ', '\t'])) {
         return false;
     }
-    !s.chars().any(|c| {
-        c == '\r'
-            || (c.is_control() && c != '\t' && c != '\n')
-            || matches!(c, '\u{FEFF}' | '\u{85}' | '\u{2028}' | '\u{2029}')
-    })
+    !s.chars()
+        .any(|c| c == '\r' || (c.is_control() && c != '\t' && c != '\n') || needs_escape(c))
 }
 
 fn literal(s: &str) -> Encoded {
@@ -253,10 +295,13 @@ fn literal(s: &str) -> Encoded {
             lines.push(String::new());
         }
     }
+    // Without an indicator, readers take the indentation from the first
+    // non-empty line, and libyaml rejects a tab where that line's
+    // indentation ends.
     let indent_indicator = lines
         .iter()
         .find(|line| !line.is_empty())
-        .is_some_and(|line| line.starts_with(' '));
+        .is_some_and(|line| line.starts_with([' ', '\t']));
     let header = if indent_indicator {
         format!("|4{chomp}")
     } else {
@@ -542,6 +587,7 @@ pub(crate) const RSIGMA_ORDER: &[&str] = &[
     "rsigma.correlation_event_mode",
     "rsigma.max_correlation_events",
     "rsigma.max_group_entries",
+    "rsigma.absence_grace",
     "rsigma.include_event",
     "rsigma.risk_score",
     "rsigma.exemplars",

@@ -158,7 +158,7 @@ impl SchemaPredicate {
             SchemaPredicate::Not(inner) => !inner.eval(event),
             SchemaPredicate::Any(preds) => preds.iter().any(|p| p.eval(event)),
             SchemaPredicate::All(preds) => preds.iter().all(|p| p.eval(event)),
-            SchemaPredicate::HasAnyField => !event.field_keys().is_empty(),
+            SchemaPredicate::HasAnyField => event.has_any_field(),
         }
     }
 
@@ -290,17 +290,44 @@ pub struct SchemaMatch {
 #[derive(Debug, Clone)]
 pub struct SchemaClassifier {
     signatures: Vec<SchemaSignature>,
+    aliases: SchemaAliases,
 }
 
 impl SchemaClassifier {
-    /// Build a classifier from an explicit signature set.
+    /// Build a classifier from an explicit signature set, with the built-in
+    /// schema aliases.
     pub fn new(mut signatures: Vec<SchemaSignature>) -> Self {
         signatures.sort_by(|a, b| {
             b.specificity
                 .cmp(&a.specificity)
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Self { signatures }
+        Self {
+            signatures,
+            aliases: SchemaAliases::builtin(),
+        }
+    }
+
+    /// Merge `routing.aliases` from a schema config over the built-in aliases,
+    /// so [`satisfies`](Self::satisfies) treats each alias as its canonical
+    /// schema.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: &HashMap<String, String>) -> Self {
+        self.aliases = SchemaAliases::with_user(aliases);
+        self
+    }
+
+    /// The alias relation this classifier resolves schemas through.
+    pub fn aliases(&self) -> &SchemaAliases {
+        &self.aliases
+    }
+
+    /// Whether an event classified as `schema` satisfies a binding to
+    /// `binding`: the names are equal or `schema` aliases (directly or through
+    /// a chain) to `binding`. A binding to a specialization does not admit
+    /// its canonical schema.
+    pub fn satisfies(&self, schema: &str, binding: &str) -> bool {
+        self.aliases.resolves_to(schema, binding)
     }
 
     /// Build a classifier from the built-in signatures only.
@@ -338,16 +365,10 @@ impl SchemaClassifier {
         &self,
         event: &E,
     ) -> (Option<SchemaMatch>, bool) {
-        // Signatures are sorted specificity-descending, so the first match is
-        // the winner and any following match with equal specificity but a
-        // different name is a genuine tie.
-        let mut matching = self.signatures.iter().filter(|s| s.matches(event));
-        let Some(winner) = matching.next() else {
+        let Some((winner, mut ties)) = self.winner_and_ties(event) else {
             return (None, false);
         };
-        let ambiguous = matching
-            .take_while(|s| s.specificity == winner.specificity)
-            .any(|s| s.name != winner.name);
+        let ambiguous = ties.next().is_some();
         (
             Some(SchemaMatch {
                 name: winner.name.clone(),
@@ -355,6 +376,44 @@ impl SchemaClassifier {
             }),
             ambiguous,
         )
+    }
+
+    /// Names of the signatures that `name` can win a tie against: those at
+    /// the same specificity as one of `name`'s signatures that sort after it.
+    /// An event matching both is classified as `name` by the tie-break.
+    pub(crate) fn tie_peers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.signatures
+            .iter()
+            .enumerate()
+            .filter(move |(_, s)| s.name == name)
+            .flat_map(move |(pos, sig)| {
+                self.signatures[pos + 1..]
+                    .iter()
+                    .take_while(move |s| s.specificity == sig.specificity)
+                    .filter(move |s| s.name != name)
+                    .map(|s| s.name.as_str())
+            })
+    }
+
+    /// The winning signature, plus the lazily evaluated signatures of a
+    /// different name that also match at the winning specificity (the ties
+    /// the name tie-break decided against).
+    pub(crate) fn winner_and_ties<'a, E: Event + ?Sized>(
+        &'a self,
+        event: &'a E,
+    ) -> Option<(
+        &'a SchemaSignature,
+        impl Iterator<Item = &'a SchemaSignature>,
+    )> {
+        // Signatures are sorted specificity-descending, so the first match is
+        // the winner and only the signatures right after it can tie.
+        let pos = self.signatures.iter().position(|s| s.matches(event))?;
+        let winner = &self.signatures[pos];
+        let ties = self.signatures[pos + 1..]
+            .iter()
+            .take_while(move |s| s.specificity == winner.specificity)
+            .filter(move |s| s.name != winner.name && s.matches(event));
+        Some((winner, ties))
     }
 
     /// All matching schema names for an event, most specific first. Useful for
@@ -424,47 +483,30 @@ impl Default for SchemaClassifier {
 /// Sysmon, and the ArcSight CEF spec.
 fn builtin_signatures() -> Vec<SchemaSignature> {
     vec![
-        // ECS on Windows: ECS plus a Windows marker. More specific than plain
-        // `ecs` so it wins, and it aliases to `ecs` for routing (see
-        // `builtin_schema_aliases`) while carrying an implied `product:
-        // windows` for logsource pruning.
+        // ECS on Windows: ECS plus a Windows marker and no Linux marker. More
+        // specific than plain `ecs` so it wins, and it aliases to `ecs` for
+        // routing (see `builtin_schema_aliases`) while carrying an implied
+        // `product: windows` for logsource pruning.
         SchemaSignature {
             name: "ecs_windows".to_string(),
             specificity: 105,
             predicates: vec![
                 SchemaPredicate::FieldPresent("ecs.version".to_string()),
-                SchemaPredicate::Any(vec![
-                    SchemaPredicate::FieldPresent("winlog.channel".to_string()),
-                    SchemaPredicate::FieldPresent("winlog.event_id".to_string()),
-                    SchemaPredicate::Equals {
-                        field: "host.os.type".to_string(),
-                        value: "windows".to_string(),
-                    },
-                    SchemaPredicate::Equals {
-                        field: "os.type".to_string(),
-                        value: "windows".to_string(),
-                    },
-                ]),
+                ecs_windows_marker(),
+                SchemaPredicate::Not(Box::new(ecs_linux_marker())),
             ],
         },
-        // ECS on Linux: ECS plus a Linux marker. Aliases to `ecs`, implies
-        // `product: linux`.
+        // ECS on Linux: ECS plus a Linux marker and no Windows marker. Aliases
+        // to `ecs`, implies `product: linux`. The two platform signatures
+        // exclude each other, so they never tie at the same specificity, and
+        // an event carrying markers for both stays plain `ecs`.
         SchemaSignature {
             name: "ecs_linux".to_string(),
             specificity: 105,
             predicates: vec![
                 SchemaPredicate::FieldPresent("ecs.version".to_string()),
-                SchemaPredicate::Any(vec![
-                    SchemaPredicate::Equals {
-                        field: "host.os.type".to_string(),
-                        value: "linux".to_string(),
-                    },
-                    SchemaPredicate::Equals {
-                        field: "os.type".to_string(),
-                        value: "linux".to_string(),
-                    },
-                    SchemaPredicate::FieldPresent("host.os.kernel".to_string()),
-                ]),
+                ecs_linux_marker(),
+                SchemaPredicate::Not(Box::new(ecs_windows_marker())),
             ],
         },
         // ECS (Elastic Common Schema): `ecs.version` is the canonical marker.
@@ -748,6 +790,38 @@ fn builtin_signatures() -> Vec<SchemaSignature> {
     ]
 }
 
+/// A field only an ECS event from a Windows host carries.
+fn ecs_windows_marker() -> SchemaPredicate {
+    SchemaPredicate::Any(vec![
+        SchemaPredicate::Equals {
+            field: "host.os.type".to_string(),
+            value: "windows".to_string(),
+        },
+        SchemaPredicate::Equals {
+            field: "os.type".to_string(),
+            value: "windows".to_string(),
+        },
+        SchemaPredicate::FieldPresent("winlog.channel".to_string()),
+        SchemaPredicate::FieldPresent("winlog.event_id".to_string()),
+        SchemaPredicate::FieldPresent("winlog".to_string()),
+    ])
+}
+
+/// A field only an ECS event from a Linux host carries. `host.os.kernel` is
+/// deliberately absent: Windows and macOS hosts report a kernel version too.
+fn ecs_linux_marker() -> SchemaPredicate {
+    SchemaPredicate::Any(vec![
+        SchemaPredicate::Equals {
+            field: "host.os.type".to_string(),
+            value: "linux".to_string(),
+        },
+        SchemaPredicate::Equals {
+            field: "os.type".to_string(),
+            value: "linux".to_string(),
+        },
+    ])
+}
+
 /// Distinct built-in schema names, ordered by non-increasing specificity
 /// (ties broken by name). Kept in sync with `builtin_signatures` by
 /// `builtin_schema_names_match_signatures` in the test module.
@@ -800,6 +874,106 @@ fn builtin_schema_aliases() -> HashMap<String, String> {
         ("ecs_windows".to_string(), "ecs".to_string()),
         ("ecs_linux".to_string(), "ecs".to_string()),
     ])
+}
+
+/// The schema alias relation (`schema -> canonical schema`): the built-in ECS
+/// platform specializations plus any `routing.aliases` from a schema config.
+///
+/// An event classified as an alias also counts as its canonical schema, and
+/// aliases chain: with `my_win -> ecs_windows` and the built-in
+/// `ecs_windows -> ecs`, a `my_win` event counts as `ecs_windows` and `ecs`.
+/// Schema routing and ruleset `when` bindings both resolve schemas through
+/// this relation.
+///
+/// ```
+/// use std::collections::HashMap;
+/// use rsigma_eval::SchemaAliases;
+///
+/// let aliases = SchemaAliases::with_user(&HashMap::from([(
+///     "my_win".to_string(),
+///     "ecs_windows".to_string(),
+/// )]));
+/// assert!(aliases.resolves_to("ecs_windows", "ecs"));
+/// assert!(aliases.resolves_to("my_win", "ecs"));
+/// assert!(!aliases.resolves_to("ecs", "ecs_windows"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaAliases {
+    map: HashMap<String, String>,
+}
+
+impl SchemaAliases {
+    /// The built-in aliases only.
+    pub fn builtin() -> Self {
+        Self {
+            map: builtin_schema_aliases(),
+        }
+    }
+
+    /// The built-in aliases with `user` merged over them; a user alias for a
+    /// built-in alias name replaces its target.
+    pub fn with_user(user: &HashMap<String, String>) -> Self {
+        let mut map = builtin_schema_aliases();
+        for (alias, canonical) in user {
+            map.insert(alias.clone(), canonical.clone());
+        }
+        Self { map }
+    }
+
+    /// `schema` followed by each schema it aliases to, in order. Stops before
+    /// revisiting a schema, so an alias cycle ends the chain.
+    pub fn chain<'a>(&'a self, schema: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut next = Some(schema);
+        std::iter::from_fn(move || {
+            let current = next.take()?;
+            if seen.contains(&current) {
+                return None;
+            }
+            seen.push(current);
+            next = self.map.get(current).map(String::as_str);
+            Some(current)
+        })
+    }
+
+    /// Whether an event classified as `schema` counts as `target`: the two are
+    /// equal, or `target` is on `schema`'s alias chain.
+    pub fn resolves_to(&self, schema: &str, target: &str) -> bool {
+        self.chain(schema).any(|s| s == target)
+    }
+
+    /// The aliases as `(alias, canonical)` pairs, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.map.iter().map(|(a, c)| (a.as_str(), c.as_str()))
+    }
+
+    /// Alias names that lead back to themselves through the relation.
+    pub fn cycles(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .map
+            .keys()
+            .filter(|alias| {
+                let mut current = self.map.get(alias.as_str());
+                for _ in 0..self.map.len() {
+                    match current {
+                        Some(next) if next == *alias => return true,
+                        Some(next) => current = self.map.get(next),
+                        None => return false,
+                    }
+                }
+                false
+            })
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+impl Default for SchemaAliases {
+    fn default() -> Self {
+        Self::builtin()
+    }
 }
 
 // =============================================================================
@@ -1185,6 +1359,11 @@ pub fn validate_schema_config(
                 ));
             }
         }
+        for alias in SchemaAliases::with_user(&routing.aliases).cycles() {
+            findings.push(format!(
+                "alias '{alias}' leads back to itself; an alias cycle never reaches a canonical schema"
+            ));
+        }
     }
 
     findings
@@ -1414,8 +1593,8 @@ pub struct RoutingPlan {
     schema_logsource: HashMap<String, LogSource>,
     /// Schema aliases (`schema -> canonical schema`): built-in ECS platform
     /// specializations plus any from the config. An aliased schema routes as
-    /// its canonical when the canonical is bound and the alias itself is not.
-    aliases: HashMap<String, String>,
+    /// the first schema on its alias chain that is bound.
+    aliases: SchemaAliases,
     on_unknown: OnUnknown,
 }
 
@@ -1429,11 +1608,7 @@ impl RoutingPlan {
         // Seed the built-in platform-locked defaults, then let bindings
         // override or add per-schema logsources.
         let mut schema_logsource = builtin_schema_logsource();
-        // Seed built-in aliases, then merge any from the config.
-        let mut aliases = builtin_schema_aliases();
-        for (alias, canonical) in &config.aliases {
-            aliases.insert(alias.clone(), canonical.clone());
-        }
+        let aliases = SchemaAliases::with_user(&config.aliases);
 
         for binding in &config.bindings {
             let idx = pipeline_sets
@@ -1503,22 +1678,7 @@ impl RoutingPlan {
             *first = None;
         }
 
-        // (set index, schema) pairs: direct bindings, plus aliases whose
-        // canonical is bound and which are not themselves directly bound.
-        let mut routes: Vec<(usize, &str)> = self
-            .schema_to_set
-            .iter()
-            .map(|(s, &set)| (set, s.as_str()))
-            .collect();
-        for (alias, canonical) in &self.aliases {
-            if !self.schema_to_set.contains_key(alias)
-                && let Some(&set) = self.schema_to_set.get(canonical)
-            {
-                routes.push((set, alias.as_str()));
-            }
-        }
-
-        for (set, schema) in routes {
+        for (set, schema) in self.routes() {
             if set == 0 {
                 continue;
             }
@@ -1541,34 +1701,41 @@ impl RoutingPlan {
         out
     }
 
+    /// `(set index, schema)` pairs for every schema that routes to a bound
+    /// set: direct bindings, plus aliases that are not directly bound and
+    /// whose alias chain reaches a bound schema.
+    pub(crate) fn routes(&self) -> Vec<(usize, &str)> {
+        let mut routes: Vec<(usize, &str)> = self
+            .schema_to_set
+            .iter()
+            .map(|(s, &set)| (set, s.as_str()))
+            .collect();
+        for (alias, _) in self.aliases.iter() {
+            if !self.schema_to_set.contains_key(alias)
+                && let Some(set) = self.bound_set(alias)
+            {
+                routes.push((set, alias));
+            }
+        }
+        routes
+    }
+
+    /// The set of the first schema on `schema`'s alias chain that is bound.
+    fn bound_set(&self, schema: &str) -> Option<usize> {
+        self.aliases
+            .chain(schema)
+            .find_map(|s| self.schema_to_set.get(s).copied())
+    }
+
     /// Decide how to route an event given its classified schema (or `None`
     /// when nothing matched).
     pub fn decide(&self, schema: Option<&str>) -> RouteDecision {
         match schema {
-            // Recognized and bound: its own set.
-            Some(s) if self.schema_to_set.contains_key(s) => RouteDecision::Evaluate {
-                set: self.schema_to_set[s],
-                unknown: false,
-            },
-            // Recognized but unbound: route as the canonical schema if this is
-            // an alias whose canonical is bound (for example `ecs_windows` ->
-            // `ecs`), otherwise the default set. Not flagged unknown.
-            Some(s)
-                if self
-                    .aliases
-                    .get(s)
-                    .and_then(|canonical| self.schema_to_set.get(canonical))
-                    .is_some() =>
-            {
-                let canonical = &self.aliases[s];
-                RouteDecision::Evaluate {
-                    set: self.schema_to_set[canonical],
-                    unknown: false,
-                }
-            }
-            // Recognized but unbound: the default set, not flagged unknown.
-            Some(_) => RouteDecision::Evaluate {
-                set: 0,
+            // Recognized: its own set when bound, else the set of the first
+            // bound schema it aliases to (for example `ecs_windows` -> `ecs`),
+            // else the default set. Not flagged unknown.
+            Some(s) => RouteDecision::Evaluate {
+                set: self.bound_set(s).unwrap_or(0),
                 unknown: false,
             },
             // Unrecognized: per the unknown policy.
@@ -1609,6 +1776,20 @@ pub struct UnknownShapeEntry {
 
 /// Maximum distinct unknown-event shapes retained, to bound memory.
 const UNKNOWN_SHAPE_CAP: usize = 200;
+
+/// The field keys of an event for a redacted shape, within the default
+/// [`FieldKeyBudget`](crate::FieldKeyBudget), keeping only keys schema
+/// discovery can write back: none over 256 bytes or holding a line break or
+/// control character.
+fn shape_keys<E: Event + ?Sized>(event: &E) -> Vec<String> {
+    let mut keys = Vec::new();
+    event.visit_field_keys(&crate::FieldKeyBudget::default(), &mut |key| {
+        if crate::schema_discovery::discoverable_key(key) {
+            keys.push(key.to_owned())
+        }
+    });
+    keys
+}
 /// Maximum field keys kept per shape, to bound a single shape's size.
 const UNKNOWN_SHAPE_MAX_KEYS: usize = 64;
 
@@ -1746,7 +1927,7 @@ impl SchemaObserver {
     /// Record the redacted field-key shape of one unknown event, capped in both
     /// distinct-shape count and per-shape key count.
     fn record_unknown_shape<E: Event + ?Sized>(&self, event: &E) {
-        let mut keys: Vec<String> = event.field_keys().iter().map(|k| k.to_string()).collect();
+        let mut keys = shape_keys(event);
         keys.sort();
         keys.dedup();
         keys.truncate(UNKNOWN_SHAPE_MAX_KEYS);
@@ -1764,7 +1945,7 @@ impl SchemaObserver {
     /// (no match or `generic_json`) into the discovery sampler, capped the same
     /// way as [`Self::record_unknown_shape`].
     fn record_unrecognized_shape<E: Event + ?Sized>(&self, event: &E) {
-        let mut keys: Vec<String> = event.field_keys().iter().map(|k| k.to_string()).collect();
+        let mut keys = shape_keys(event);
         keys.sort();
         keys.dedup();
         keys.truncate(UNKNOWN_SHAPE_MAX_KEYS);
@@ -2026,6 +2207,101 @@ mod tests {
         );
     }
 
+    /// Windows and macOS ECS events carry `host.os.kernel` too, so it must not
+    /// mark an event as Linux, and the two platform signatures must never
+    /// both match one event.
+    #[test]
+    fn ecs_platform_signatures_are_mutually_exclusive() {
+        let cls = SchemaClassifier::builtin();
+        let cases = [
+            (
+                json!({"ecs.version": "8.11.0", "winlog": {"channel": "Security"}, "host": {"os": {"kernel": "10.0.19045"}}}),
+                Some("ecs_windows"),
+            ),
+            (
+                json!({"ecs": {"version": "8.11.0"}, "winlog": {"provider_name": "Microsoft-Windows-Sysmon"}}),
+                Some("ecs_windows"),
+            ),
+            (
+                json!({"ecs.version": "8.11.0", "host.os.type": "linux", "host.os.kernel": "6.5.0"}),
+                Some("ecs_linux"),
+            ),
+            (
+                json!({"ecs.version": "8.11.0", "host.os.kernel": "6.5.0"}),
+                Some("ecs"),
+            ),
+            (
+                json!({"ecs.version": "8.11.0", "host": {"os": {"type": "macos", "kernel": "23.1.0"}}}),
+                Some("ecs"),
+            ),
+            (
+                json!({"ecs.version": "8.11.0", "winlog": {"channel": "Security"}, "host.os.type": "linux"}),
+                Some("ecs"),
+            ),
+            (
+                json!({"ecs.version": "8.11.0", "os.type": "windows", "host.os.type": "linux"}),
+                Some("ecs"),
+            ),
+        ];
+        for (event, expected) in cases {
+            let (matched, ambiguous) = cls.classify_with_ambiguity(&JsonEvent::borrow(&event));
+            assert_eq!(
+                matched.as_ref().map(|m| m.name.as_str()),
+                expected,
+                "classification of {event}"
+            );
+            assert!(!ambiguous, "{event} must not tie");
+        }
+    }
+
+    #[test]
+    fn tie_peers_lists_the_names_a_schema_wins_ties_against() {
+        let sig = |name: &str, specificity: u32| SchemaSignature {
+            name: name.to_string(),
+            specificity,
+            predicates: vec![SchemaPredicate::HasAnyField],
+        };
+        let cls = SchemaClassifier::new(vec![
+            sig("bravo", 70),
+            sig("alpha", 70),
+            sig("charlie", 70),
+            sig("alpha", 50),
+            sig("delta", 50),
+        ]);
+        let peers: Vec<&str> = cls.tie_peers("alpha").collect();
+        assert_eq!(peers, vec!["bravo", "charlie", "delta"]);
+        assert_eq!(cls.tie_peers("bravo").collect::<Vec<_>>(), vec!["charlie"]);
+        assert!(cls.tie_peers("charlie").next().is_none());
+        assert!(cls.tie_peers("missing").next().is_none());
+    }
+
+    #[test]
+    fn winner_and_ties_reports_only_different_name_ties_at_the_winning_specificity() {
+        let sig = |name: &str, specificity: u32, field: &str| SchemaSignature {
+            name: name.to_string(),
+            specificity,
+            predicates: vec![SchemaPredicate::FieldPresent(field.to_string())],
+        };
+        let cls = SchemaClassifier::new(vec![
+            sig("alpha", 70, "a"),
+            sig("alpha", 70, "b"),
+            sig("bravo", 70, "a"),
+            sig("charlie", 70, "c"),
+            sig("delta", 60, "a"),
+        ]);
+        let value = json!({"a": 1, "b": 1});
+        let event = JsonEvent::borrow(&value);
+        let (winner, ties) = cls.winner_and_ties(&event).expect("matches");
+        assert_eq!(winner.name, "alpha");
+        let ties: Vec<&str> = ties.map(|s| s.name.as_str()).collect();
+        assert_eq!(ties, vec!["bravo"]);
+
+        assert!(
+            cls.winner_and_ties(&JsonEvent::borrow(&json!({"z": 1})))
+                .is_none()
+        );
+    }
+
     #[test]
     fn user_alias_routes_as_canonical() {
         let yaml = r#"
@@ -2049,6 +2325,84 @@ routing:
             plan.decide(Some("my_win")),
             RouteDecision::Evaluate { unknown: false, .. }
         ));
+    }
+
+    #[test]
+    fn alias_chains_resolve_transitively_and_stop_at_cycles() {
+        let aliases = SchemaAliases::with_user(&HashMap::from([
+            ("my_win".to_string(), "ecs_windows".to_string()),
+            ("loop_a".to_string(), "loop_b".to_string()),
+            ("loop_b".to_string(), "loop_a".to_string()),
+        ]));
+        assert_eq!(
+            aliases.chain("my_win").collect::<Vec<_>>(),
+            vec!["my_win", "ecs_windows", "ecs"]
+        );
+        assert!(aliases.resolves_to("my_win", "ecs"));
+        assert!(aliases.resolves_to("ecs", "ecs"));
+        assert!(!aliases.resolves_to("ecs", "ecs_windows"));
+        assert!(!aliases.resolves_to("loop_a", "ecs"));
+        assert_eq!(
+            aliases.chain("loop_a").collect::<Vec<_>>(),
+            vec!["loop_a", "loop_b"]
+        );
+        assert_eq!(aliases.cycles(), vec!["loop_a", "loop_b"]);
+        assert!(SchemaAliases::builtin().cycles().is_empty());
+    }
+
+    #[test]
+    fn routing_follows_an_alias_chain_to_the_first_bound_schema() {
+        let yaml = r#"
+routing:
+  aliases:
+    my_win: ecs_windows
+  bindings:
+    - schema: ecs
+      pipelines: [ecs_windows]
+"#;
+        let (_sigs, routing) = parse_schema_config(yaml).unwrap();
+        let plan = RoutingPlan::from_config(&routing.expect("routing"));
+        assert_eq!(plan.decide(Some("my_win")), plan.decide(Some("ecs")));
+        assert_ne!(
+            plan.decide(Some("my_win")),
+            RouteDecision::Evaluate {
+                set: 0,
+                unknown: false
+            }
+        );
+        assert!(plan.routes().contains(&(1, "my_win")));
+    }
+
+    #[test]
+    fn alias_cycles_are_reported_by_validation() {
+        let yaml = r#"
+routing:
+  aliases:
+    ecs: ecs_windows
+"#;
+        let (sigs, routing) = parse_schema_config(yaml).unwrap();
+        let findings = validate_schema_config(&sigs, routing.as_ref());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.contains("alias 'ecs' leads back to itself")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn classifier_satisfies_bindings_through_aliases() {
+        let cls = SchemaClassifier::builtin();
+        assert!(cls.satisfies("ecs_windows", "ecs"));
+        assert!(cls.satisfies("ecs_linux", "ecs"));
+        assert!(cls.satisfies("ecs", "ecs"));
+        assert!(!cls.satisfies("ecs", "ecs_windows"));
+        let cls = cls.with_aliases(&HashMap::from([(
+            "sysmon".to_string(),
+            "windows_eventlog".to_string(),
+        )]));
+        assert!(cls.satisfies("sysmon", "windows_eventlog"));
+        assert!(cls.satisfies("ecs_windows", "ecs"), "built-ins are kept");
     }
 
     #[test]
@@ -2586,6 +2940,26 @@ routing:
         assert_eq!(snap.unknown_shapes.len(), 1);
         assert_eq!(snap.unknown_shapes[0].count, 2);
         assert_eq!(snap.unknown_shapes[0].keys, vec!["shape", "weird"]);
+    }
+
+    #[test]
+    fn observer_shapes_skip_keys_discovery_cannot_write() {
+        let observer = SchemaObserver::new_with_discovery(SchemaClassifier::new(Vec::new()), true);
+        let long = "k".repeat(300);
+        let mut event = serde_json::Map::new();
+        for key in [
+            "shape",
+            "line\nbreak",
+            "sep\u{2028}arator",
+            "ctl\u{1}",
+            long.as_str(),
+        ] {
+            event.insert(key.to_string(), json!(1));
+        }
+        observer.observe(&JsonEvent::borrow(&serde_json::Value::Object(event)));
+        let snap = observer.snapshot();
+        assert_eq!(snap.unknown_shapes[0].keys, vec!["shape"]);
+        assert_eq!(snap.unrecognized_shapes[0].keys, vec!["shape"]);
     }
 
     // ─────────────────────────────────────────────────────────────────────

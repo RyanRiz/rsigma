@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use rsigma_eval::pipeline::state::PipelineState;
 use rsigma_parser::*;
 
+use super::string_literal;
 use crate::backend::Backend;
 use crate::error::{ConvertError, Result};
 
@@ -17,31 +18,28 @@ impl super::PostgresBackend {
         warnings: &mut Vec<String>,
     ) -> Result<Vec<String>> {
         let table = self.resolve_table(&rule.custom_attributes, &pipeline_state.state)?;
-        let ts = &self.timestamp_field;
+        let ts = &self.timestamp_column()?;
         let use_time_bucket =
             output_format == "timescaledb" || output_format == "continuous_aggregate";
 
-        let mut group_by_cols: Vec<String> = rule
-            .group_by
-            .iter()
-            .map(|g| self.field_expr(g))
-            .collect::<Result<_>>()?;
+        let (mut group_by_cols, mut group_by_items) = self.group_by_exprs(&rule.group_by)?;
         if use_time_bucket {
             group_by_cols.insert(0, format!("time_bucket('1 hour', {ts})"));
+            group_by_items.insert(0, format!("time_bucket('1 hour', {ts})"));
         }
         let group_by_clause = if group_by_cols.is_empty() {
             String::new()
         } else {
             format!(" GROUP BY {}", group_by_cols.join(", "))
         };
-        let group_by_select = if group_by_cols.is_empty() {
+        let group_by_select = if group_by_items.is_empty() {
             String::new()
         } else {
-            format!("{}, ", group_by_cols.join(", "))
+            format!("{}, ", group_by_items.join(", "))
         };
 
         let window_secs = rule.timespan.seconds;
-        let having_clause = self.build_having_clause(&rule.condition)?;
+        let having_clause = self.build_having_clause(rule)?;
 
         let field_from_condition = match &rule.condition {
             CorrelationCondition::Threshold { field, .. } => {
@@ -170,33 +168,8 @@ impl super::PostgresBackend {
                     &rule.group_by,
                     ts,
                     window_secs,
-                    &rule.condition,
+                    rule,
                 )?,
-            CorrelationType::EventCount => {
-                format!(
-                    "{cte_prefix}SELECT {group_by_select}COUNT(*) AS event_count \
-                     FROM {source_table}\
-                     {time_filter}\
-                     {group_by_clause} \
-                     HAVING {having_clause}",
-                    having_clause = having_clause.replace("{agg}", "COUNT(*)")
-                )
-            }
-            CorrelationType::ValueCount => {
-                let field = match value_field {
-                    Some(f) => self.field_expr(f)?,
-                    None => "'unknown_field'".to_string(),
-                };
-                let agg = format!("COUNT(DISTINCT {field})");
-                format!(
-                    "{cte_prefix}SELECT {group_by_select}{agg} AS value_count \
-                     FROM {source_table}\
-                     {time_filter}\
-                     {group_by_clause} \
-                     HAVING {having_clause}",
-                    having_clause = having_clause.replace("{agg}", &agg)
-                )
-            }
             CorrelationType::Temporal | CorrelationType::TemporalOrdered => self
                 .build_temporal_query(
                     rule,
@@ -210,55 +183,10 @@ impl super::PostgresBackend {
                     &rule_tables,
                     pipeline_state,
                 )?,
-            CorrelationType::ValueSum => {
-                let field = match value_field {
-                    Some(f) => self.field_expr(f)?,
-                    None => "'unknown_field'".to_string(),
-                };
-                let agg = format!("SUM({field})");
+            _ => {
+                let (agg, alias) = self.correlation_aggregate(rule, value_field)?;
                 format!(
-                    "{cte_prefix}SELECT {group_by_select}{agg} AS value_sum \
-                     FROM {source_table}\
-                     {time_filter}\
-                     {group_by_clause} \
-                     HAVING {having_clause}",
-                    having_clause = having_clause.replace("{agg}", &agg)
-                )
-            }
-            CorrelationType::ValueAvg => {
-                let field = match value_field {
-                    Some(f) => self.field_expr(f)?,
-                    None => "'unknown_field'".to_string(),
-                };
-                let agg = format!("AVG({field})");
-                format!(
-                    "{cte_prefix}SELECT {group_by_select}{agg} AS value_avg \
-                     FROM {source_table}\
-                     {time_filter}\
-                     {group_by_clause} \
-                     HAVING {having_clause}",
-                    having_clause = having_clause.replace("{agg}", &agg)
-                )
-            }
-            CorrelationType::ValuePercentile | CorrelationType::ValueMedian => {
-                let field = match value_field {
-                    Some(f) => self.field_expr(f)?,
-                    None => "'unknown_field'".to_string(),
-                };
-                let percentile = if rule.correlation_type == CorrelationType::ValueMedian {
-                    0.5
-                } else {
-                    match &rule.condition {
-                        CorrelationCondition::Threshold { percentile, .. } => {
-                            percentile.map(|p| p as f64 / 100.0).unwrap_or(0.95)
-                        }
-                        _ => 0.95,
-                    }
-                };
-                let agg = format!("PERCENTILE_CONT({percentile}) WITHIN GROUP (ORDER BY {field})");
-                format!(
-                    "{cte_prefix}SELECT {group_by_select}\
-                     {agg} AS pct_value \
+                    "{cte_prefix}SELECT {group_by_select}{agg} AS {alias} \
                      FROM {source_table}\
                      {time_filter}\
                      {group_by_clause} \
@@ -301,30 +229,22 @@ impl super::PostgresBackend {
         }
     }
 
-    /// Format a field name for use in a SELECT column list.
-    ///
-    /// Inspired by the pySigma Athena backend's `_format_select_field`:
-    /// - Expressions containing parentheses (function calls) pass through unchanged
-    /// - `field as alias` is split and both sides are quoted independently
-    /// - Plain field names are quoted via `field_expr`
-    pub(super) fn format_select_field(&self, field: &str) -> Result<String> {
-        if field == "*" {
-            return Ok("*".to_string());
+    /// The group-by fields as `(grouping expressions, SELECT list items)`.
+    /// A JSONB extraction has no column name of its own, so in JSONB mode
+    /// each item is aliased with its field name.
+    fn group_by_exprs(&self, group_by: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+        let mut exprs = Vec::with_capacity(group_by.len());
+        let mut items = Vec::with_capacity(group_by.len());
+        for field in group_by {
+            let expr = self.field_expr(field)?;
+            items.push(if self.json_field.is_some() {
+                format!("{expr} AS {}", self.quote_column(field)?)
+            } else {
+                expr.clone()
+            });
+            exprs.push(expr);
         }
-        if field.contains('(') && field.contains(')') {
-            return Ok(field.to_string());
-        }
-        if let Some((expr, alias)) = field.split_once(" as ") {
-            let quoted_expr = self.field_expr(expr.trim())?;
-            let quoted_alias = self.field_expr(alias.trim())?;
-            return Ok(format!("{quoted_expr} AS {quoted_alias}"));
-        }
-        if let Some((expr, alias)) = field.split_once(" AS ") {
-            let quoted_expr = self.field_expr(expr.trim())?;
-            let quoted_alias = self.field_expr(alias.trim())?;
-            return Ok(format!("{quoted_expr} AS {quoted_alias}"));
-        }
-        self.field_expr(field)
+        Ok((exprs, items))
     }
 
     /// Build the CTE prefix and source for non-temporal correlations.
@@ -396,7 +316,7 @@ impl super::PostgresBackend {
         group_by: &[String],
         ts: &str,
         window_secs: u64,
-        condition: &CorrelationCondition,
+        rule: &CorrelationRule,
     ) -> Result<String> {
         let partition_clause = if group_by.is_empty() {
             String::new()
@@ -408,7 +328,7 @@ impl super::PostgresBackend {
             format!("PARTITION BY {} ", cols.join(", "))
         };
 
-        let where_clause = self.build_threshold_where("correlation_event_count", condition)?;
+        let where_clause = self.build_threshold_where("correlation_event_count", rule)?;
 
         // When there is a CTE prefix (combined_events), chain the window CTE
         // onto it. Otherwise, build a standalone source CTE from the table.
@@ -449,8 +369,8 @@ impl super::PostgresBackend {
     }
 
     /// Build a WHERE clause from a correlation condition for sliding window queries.
-    fn build_threshold_where(&self, column: &str, cond: &CorrelationCondition) -> Result<String> {
-        match cond {
+    fn build_threshold_where(&self, column: &str, rule: &CorrelationRule) -> Result<String> {
+        match &rule.condition {
             CorrelationCondition::Threshold { predicates, .. } => {
                 let parts: Vec<String> = predicates
                     .iter()
@@ -468,9 +388,21 @@ impl super::PostgresBackend {
                     .collect();
                 Ok(parts.join(" AND "))
             }
-            CorrelationCondition::Extended(_) => Err(ConvertError::UnsupportedCorrelation(
-                "extended boolean conditions not yet supported for PostgreSQL".into(),
-            )),
+            CorrelationCondition::Extended(_) => {
+                if rsigma_parser::analyze_absence(rule)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    Err(ConvertError::UnsupportedCorrelation(
+                        "condition contains negated rules, which the rsigma engine evaluates at a deadline and which PostgreSQL cannot express as a query".into(),
+                    ))
+                } else {
+                    Err(ConvertError::UnsupportedCorrelation(
+                        "extended boolean conditions not yet supported for PostgreSQL".into(),
+                    ))
+                }
+            }
         }
     }
 
@@ -484,16 +416,27 @@ impl super::PostgresBackend {
         rule: &CorrelationRule,
         value_field: Option<&str>,
     ) -> Result<(String, &'static str)> {
-        let field = match value_field {
-            Some(f) => self.field_expr(f)?,
-            None => "'unknown_field'".to_string(),
+        let field = || {
+            value_field.ok_or_else(|| {
+                ConvertError::UnsupportedCorrelation(format!(
+                    "{} correlation requires a field",
+                    rule.correlation_type.as_str()
+                ))
+            })
         };
+        // JSONB extractions are text, which SUM, AVG, and PERCENTILE_CONT
+        // reject, so they aggregate the value cast to numeric.
+        let numeric = || self.numeric_field(field()?, self.json_field.is_some());
         Ok(match rule.correlation_type {
             CorrelationType::EventCount => ("COUNT(*)".to_string(), "event_count"),
-            CorrelationType::ValueCount => (format!("COUNT(DISTINCT {field})"), "value_count"),
-            CorrelationType::ValueSum => (format!("SUM({field})"), "value_sum"),
-            CorrelationType::ValueAvg => (format!("AVG({field})"), "value_avg"),
+            CorrelationType::ValueCount => (
+                format!("COUNT(DISTINCT {})", self.field_expr(field()?)?),
+                "value_count",
+            ),
+            CorrelationType::ValueSum => (format!("SUM({})", numeric()?), "value_sum"),
+            CorrelationType::ValueAvg => (format!("AVG({})", numeric()?), "value_avg"),
             CorrelationType::ValuePercentile | CorrelationType::ValueMedian => {
+                let field = numeric()?;
                 let percentile = if rule.correlation_type == CorrelationType::ValueMedian {
                     0.5
                 } else {
@@ -538,22 +481,16 @@ impl super::PostgresBackend {
         } else {
             format!("date_bin('{window_secs} seconds', {ts}, TIMESTAMPTZ 'epoch')")
         };
-        let group_exprs: Vec<String> = rule
-            .group_by
-            .iter()
-            .map(|g| self.field_expr(g))
-            .collect::<Result<_>>()?;
-        let group_by_select = if group_exprs.is_empty() {
+        let (group_exprs, group_items) = self.group_by_exprs(&rule.group_by)?;
+        let group_by_select = if group_items.is_empty() {
             String::new()
         } else {
-            format!("{}, ", group_exprs.join(", "))
+            format!("{}, ", group_items.join(", "))
         };
         let mut gb = vec![bucket_expr.clone()];
         gb.extend(group_exprs);
         let group_by_clause = format!(" GROUP BY {}", gb.join(", "));
-        let having = self
-            .build_having_clause(&rule.condition)?
-            .replace("{agg}", &agg);
+        let having = self.build_having_clause(rule)?.replace("{agg}", &agg);
 
         Ok(format!(
             "{cte_prefix}SELECT {bucket_expr} AS correlation_bucket, \
@@ -585,29 +522,23 @@ impl super::PostgresBackend {
         warnings: &mut Vec<String>,
     ) -> Result<String> {
         let (agg, alias) = self.correlation_aggregate(rule, value_field)?;
-        let group_exprs: Vec<String> = rule
-            .group_by
-            .iter()
-            .map(|g| self.field_expr(g))
-            .collect::<Result<_>>()?;
+        let (group_exprs, group_items) = self.group_by_exprs(&rule.group_by)?;
 
         let partition = if group_exprs.is_empty() {
             String::new()
         } else {
             format!("PARTITION BY {} ", group_exprs.join(", "))
         };
-        let group_by_select = if group_exprs.is_empty() {
+        let group_by_select = if group_items.is_empty() {
             String::new()
         } else {
-            format!("{}, ", group_exprs.join(", "))
+            format!("{}, ", group_items.join(", "))
         };
         let mut final_group = group_exprs;
         final_group.push("session_id".to_string());
         let final_group_clause = final_group.join(", ");
 
-        let having = self
-            .build_having_clause(&rule.condition)?
-            .replace("{agg}", &agg);
+        let having = self.build_having_clause(rule)?.replace("{agg}", &agg);
 
         warnings.push(format!(
             "PostgreSQL session window: the {gap_secs}s gap is exact, but the {window_secs}s \
@@ -656,8 +587,8 @@ impl super::PostgresBackend {
 
     /// Build HAVING clause from correlation condition predicates.
     /// Uses `{agg}` as placeholder for the aggregate expression.
-    fn build_having_clause(&self, cond: &CorrelationCondition) -> Result<String> {
-        match cond {
+    fn build_having_clause(&self, rule: &CorrelationRule) -> Result<String> {
+        match &rule.condition {
             CorrelationCondition::Threshold { predicates, .. } => {
                 let parts: Vec<String> = predicates
                     .iter()
@@ -675,9 +606,21 @@ impl super::PostgresBackend {
                     .collect();
                 Ok(parts.join(" AND "))
             }
-            CorrelationCondition::Extended(_) => Err(ConvertError::UnsupportedCorrelation(
-                "extended boolean conditions not yet supported for PostgreSQL".into(),
-            )),
+            CorrelationCondition::Extended(_) => {
+                if rsigma_parser::analyze_absence(rule)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    Err(ConvertError::UnsupportedCorrelation(
+                        "condition contains negated rules, which the rsigma engine evaluates at a deadline and which PostgreSQL cannot express as a query".into(),
+                    ))
+                } else {
+                    Err(ConvertError::UnsupportedCorrelation(
+                        "extended boolean conditions not yet supported for PostgreSQL".into(),
+                    ))
+                }
+            }
         }
     }
 
@@ -726,9 +669,9 @@ impl super::PostgresBackend {
             let rule_names = rule
                 .rules
                 .iter()
-                .map(|r| r.replace('\'', "''"))
+                .map(|r| string_literal(r))
                 .collect::<Vec<_>>()
-                .join("', '");
+                .join(", ");
             let time_filter = if include_time_filter {
                 format!(" AND {ts} >= NOW() - INTERVAL '{window_secs} seconds'")
             } else {
@@ -736,7 +679,7 @@ impl super::PostgresBackend {
             };
             Ok(format!(
                 "SELECT * FROM {default_table} \
-                 WHERE rule_name IN ('{rule_names}'){time_filter}"
+                 WHERE rule_name IN ({rule_names}){time_filter}"
             ))
         } else {
             let time_filter = if include_time_filter {
@@ -749,8 +692,8 @@ impl super::PostgresBackend {
                 .iter()
                 .flat_map(|(tbl, rules)| {
                     rules.iter().map(move |rule_ref| {
-                        let name = rule_ref.replace('\'', "''");
-                        format!("SELECT *, '{name}' AS rule_name FROM {tbl}{tf}")
+                        let name = string_literal(rule_ref);
+                        format!("SELECT *, {name} AS rule_name FROM {tbl}{tf}")
                     })
                 })
                 .collect();
@@ -782,7 +725,7 @@ impl super::PostgresBackend {
         let mut prev = source.to_string();
         for (i, rule_ref) in rule.rules.iter().enumerate() {
             let step = i + 1;
-            let name = rule_ref.replace('\'', "''");
+            let name = string_literal(rule_ref);
             let after = if i == 0 {
                 String::new()
             } else {
@@ -790,7 +733,7 @@ impl super::PostgresBackend {
             };
             ctes.push_str(&format!(
                 ", ordered_{step} AS (SELECT *, \
-                 MIN(CASE WHEN rule_name = '{name}'{after} THEN {ts} END) OVER {over} \
+                 MIN(CASE WHEN rule_name = {name}{after} THEN {ts} END) OVER {over} \
                  AS __step_{step} FROM {prev})"
             ));
             prev = format!("ordered_{step}");
@@ -891,15 +834,11 @@ impl super::PostgresBackend {
         } else {
             format!("date_bin('{window_secs} seconds', {ts}, TIMESTAMPTZ 'epoch')")
         };
-        let group_exprs: Vec<String> = rule
-            .group_by
-            .iter()
-            .map(|g| self.field_expr(g))
-            .collect::<Result<_>>()?;
-        let group_by_select = if group_exprs.is_empty() {
+        let (group_exprs, group_items) = self.group_by_exprs(&rule.group_by)?;
+        let group_by_select = if group_items.is_empty() {
             String::new()
         } else {
-            format!("{}, ", group_exprs.join(", "))
+            format!("{}, ", group_items.join(", "))
         };
         let mut gb = vec![bucket_expr.clone()];
         gb.extend(group_exprs);
@@ -951,20 +890,16 @@ impl super::PostgresBackend {
             pipeline_state,
             false,
         )?;
-        let group_exprs: Vec<String> = rule
-            .group_by
-            .iter()
-            .map(|g| self.field_expr(g))
-            .collect::<Result<_>>()?;
+        let (group_exprs, group_items) = self.group_by_exprs(&rule.group_by)?;
         let partition = if group_exprs.is_empty() {
             String::new()
         } else {
             format!("PARTITION BY {} ", group_exprs.join(", "))
         };
-        let group_by_select = if group_exprs.is_empty() {
+        let group_by_select = if group_items.is_empty() {
             String::new()
         } else {
-            format!("{}, ", group_exprs.join(", "))
+            format!("{}, ", group_items.join(", "))
         };
         let mut final_group = group_exprs;
         final_group.push("session_id".to_string());

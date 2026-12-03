@@ -5,7 +5,7 @@
 //! unit-tested in the command and parser modules; these tests cover the
 //! end-to-end CLI surface only.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 
@@ -269,4 +269,117 @@ fn dry_run_prints_config() {
         .assert()
         .success()
         .stdout(predicate::str::contains("fail_on_missing"));
+}
+
+#[test]
+fn in_place_scaffold_indents_past_a_comment_and_keeps_the_rule() {
+    // The first line under `custom_attributes:` is a comment at column 0; the
+    // merge must indent the new sections like the existing key, not like the
+    // comment, and must leave the rest of the rule unchanged.
+    let source = r#"title: Commented Block Rule
+id: 34343434-5656-7878-9090-121212121212
+status: stable
+description: Has a goal already.
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: whoami
+    condition: selection
+level: medium
+tags:
+    - attack.execution
+falsepositives:
+    - Known benign tooling
+custom_attributes:
+# team-owned settings
+    rsigma.suppress: 5m
+"#;
+    let rule = temp_file(".yml", source);
+    let path = rule.path().to_str().unwrap();
+
+    rsigma()
+        .args(["rule", "doc", "--scaffold", path, "--in-place"])
+        .assert()
+        .success();
+
+    let merged = std::fs::read_to_string(rule.path()).unwrap();
+    let parsed = rsigma_parser::parse_sigma_yaml(&merged).unwrap();
+    assert!(!parsed.has_errors(), "{merged}");
+    let attrs = &parsed.rules[0].custom_attributes;
+    assert_eq!(attrs["rsigma.suppress"].as_str(), Some("5m"), "{merged}");
+    assert!(attrs.contains_key("rsigma.ads.validation"), "{merged}");
+    assert!(merged.contains("\n    rsigma.ads.validation: "), "{merged}");
+}
+
+#[test]
+fn doc_markdown_writes_rule_text_as_literal_text() {
+    use comrak::nodes::NodeValue;
+
+    let rule = temp_file(
+        ".yml",
+        r#"
+title: "Owned\n# Injected [x](https://evil.example) <b>bold</b>"
+status: stable
+logsource:
+    category: test
+detection:
+    selection:
+        field: value
+    condition: selection
+falsepositives:
+    - "two\nlines ![i](https://evil.example/i.png)"
+custom_attributes:
+    rsigma.ads.goal: "First line\n## Not a heading\n- not a list\n\n<script>x</script>"
+"#,
+    );
+    let out = rsigma()
+        .args([
+            "rule",
+            "doc",
+            rule.path().to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let markdown = String::from_utf8(out).unwrap();
+
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, &markdown, &comrak::Options::default());
+    fn text_of<'a>(node: &'a comrak::nodes::AstNode<'a>) -> String {
+        node.children()
+            .map(|child| match &child.data.borrow().value {
+                NodeValue::Text(t) => t.to_string(),
+                NodeValue::SoftBreak => "\n".to_string(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+    let title = root.first_child().unwrap();
+    assert!(matches!(title.data.borrow().value, NodeValue::Heading(_)));
+    assert_eq!(
+        text_of(title),
+        "Owned # Injected [x](https://evil.example) <b>bold</b>"
+    );
+    let headings = root
+        .children()
+        .filter(|n| matches!(n.data.borrow().value, NodeValue::Heading(_)))
+        .count();
+    assert_eq!(headings, 10, "{markdown}");
+    assert!(!markdown.contains("<script>"), "{markdown}");
+    assert!(
+        root.descendants().all(|n| !matches!(
+            n.data.borrow().value,
+            NodeValue::Link(_)
+                | NodeValue::Image(_)
+                | NodeValue::HtmlInline(_)
+                | NodeValue::HtmlBlock(_)
+        )),
+        "{markdown}"
+    );
 }

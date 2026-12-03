@@ -92,6 +92,7 @@
 
 mod candidate_index;
 pub mod compiler;
+mod condition;
 pub mod correlation;
 pub mod correlation_engine;
 pub mod engine;
@@ -102,6 +103,7 @@ pub mod explain;
 pub mod field_observer;
 pub mod fields;
 mod key_shape;
+pub mod lint;
 pub mod logsource;
 pub mod matcher;
 mod parallel;
@@ -120,21 +122,25 @@ mod witness;
 
 // Re-export the most commonly used types and functions at crate root
 pub use compiler::{
-    CompiledDetection, CompiledDetectionItem, CompiledRule, compile_rule, compile_to_compiled,
-    evaluate_rule,
+    BudgetRunOut, CompiledDetection, CompiledDetectionItem, CompiledFilter, CompiledRule,
+    RuntimePlaceholderRule, compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
-    CompiledCondition, CompiledCorrelation, EventBuffer, EventRef, EventRefBuffer, GroupByField,
-    GroupKey, WindowState,
+    CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
+    GroupByField, GroupKey, Obligation, WindowState,
 };
 pub use correlation_engine::{
-    CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode, CorrelationInfo,
-    CorrelationSnapshot, CorrelationStateSnapshot, GroupKeyPart, GroupStateInfo, ImportStats,
-    ProcessResult, TenantStateSnapshot, TimestampFallback,
+    AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,
+    CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot, DEFAULT_MAX_FUTURE_SKEW_SECS,
+    DEFAULT_MAX_GROUP_ENTRIES, GroupKeyPart, GroupStateInfo, ImportStats, ProcessResult,
+    TenantStateSnapshot, TimestampFallback,
 };
-pub use engine::{Engine, apply_filters};
+pub use engine::{Engine, MAX_FILTERS_PER_RULE, apply_filters};
 pub use error::{EvalError, Result};
-pub use event::{Event, EventValue, JsonEvent, KvEvent, MapEvent, MappedEvent, PlainEvent};
+pub use event::{
+    Event, EventValue, FieldKeyBudget, FieldKeyOverflow, JsonEvent, KvEvent, MapEvent, MappedEvent,
+    PlainEvent, json_field,
+};
 pub use exemplar::{
     ExemplarReport, ExemplarResult, ExemplarRunError, MissingExemplars, run_exemplars,
 };
@@ -147,18 +153,19 @@ pub use fields::{FieldOrigin, FieldSource, RuleFieldSet};
 pub use logsource::{ExtractLogSource, LogSourceExtractor};
 pub use matcher::{CompiledMatcher, MatchDescriptor};
 pub use pipeline::{
-    MAX_PLACEHOLDER_COMBINATIONS, Pipeline, PipelineState, TransformationItem, TransformedRule,
-    apply_pipelines, apply_pipelines_with_state,
+    MAX_PIPELINE_FILE_BYTES, MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE,
+    Pipeline, PipelineState, TransformationItem, TransformedRule, apply_pipelines,
+    apply_pipelines_with_state,
     builtin::{
         builtin_names as builtin_pipeline_names, resolve_builtin as resolve_builtin_pipeline,
     },
     merge_pipelines, parse_pipeline, parse_pipeline_file, parse_sources, parse_sources_dir,
-    parse_sources_file, parse_transformation_items, transform_collection, transform_rule,
-    validate_source_refs,
+    parse_sources_dir_with, parse_sources_file, parse_transformation_items, transform_collection,
+    transform_rule, validate_source_refs,
 };
 pub use result::{
-    CorrelationBody, DetectionBody, EvaluationResult, EventSource, FieldMatch, MatchDetailLevel,
-    MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
+    AbsenceDetail, CorrelationBody, DetectionBody, Evaluation, EvaluationResult, EventSource,
+    FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
 };
 pub use router::{RouteOutcome, RouteResult, SchemaPruning, SchemaRouter};
 pub use rule_draft::{
@@ -172,15 +179,15 @@ pub use rule_tune::{
 };
 pub use rulesets::{
     CorrelationIntrospection, RouteCounts, RulesetEngines, RulesetEnginesError, RulesetStats,
-    RulesetUnit, UnitEngine,
+    RulesetUnit, UnitEngine, ruleset_admits_tenant, ruleset_visible_to,
 };
 pub use schema::{
     FieldValueConfig, OnUnknown, PredicateOutcome, RouteDecision, RoutingConfig, RoutingPlan,
-    SchemaBinding, SchemaClassifier, SchemaCountEntry, SchemaError, SchemaExplanation, SchemaMatch,
-    SchemaObservation, SchemaObserver, SchemaPredicate, SchemaPredicateConfig, SchemaSignature,
-    SchemaSignatureConfig, SchemaSignaturesFile, SignatureExplanation, UnknownShapeEntry,
-    builtin_schema_names, load_schema_config, load_schema_signatures, parse_schema_config,
-    parse_schema_signatures, validate_schema_config,
+    SchemaAliases, SchemaBinding, SchemaClassifier, SchemaCountEntry, SchemaError,
+    SchemaExplanation, SchemaMatch, SchemaObservation, SchemaObserver, SchemaPredicate,
+    SchemaPredicateConfig, SchemaSignature, SchemaSignatureConfig, SchemaSignaturesFile,
+    SignatureExplanation, UnknownShapeEntry, builtin_schema_names, load_schema_config,
+    load_schema_signatures, parse_schema_config, parse_schema_signatures, validate_schema_config,
 };
 pub use schema_discovery::{
     CandidateSource, DiscoveryCandidate, DiscoveryConfig, DiscoveryReport, DiscoveryStats,

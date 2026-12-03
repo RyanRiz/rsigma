@@ -8,6 +8,7 @@
 //! `--alert-pipeline` config (replaced on hot-reload) and `api` ones created at
 //! runtime over `POST /api/v1/silences` (independent of the config file).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -15,12 +16,85 @@ use serde::{Deserialize, Serialize};
 use rsigma_eval::EvaluationResult;
 use rsigma_eval::TenantId;
 
-use super::matcher::{MatchOp, MatcherError, MatcherSet, MatcherSpec};
+use super::matcher::{MatchOp, MatcherError, MatcherSet, MatcherSpec, RegexLimits, Resolved};
 use crate::selector::Selector;
 
 /// Default for [`SilenceLimits::max_duration`]: an API silence must end
 /// within 30 days of its creation.
 pub const DEFAULT_MAX_SILENCE_DURATION: Duration = Duration::from_secs(720 * 3600);
+
+/// Most matchers an API silence may carry.
+pub const MAX_SILENCE_MATCHERS: usize = 32;
+/// Longest matcher selector in an API silence, in bytes.
+pub const MAX_SILENCE_SELECTOR_BYTES: usize = 256;
+/// Longest matcher value (a literal or a regex) in an API silence, in bytes.
+pub const MAX_SILENCE_VALUE_BYTES: usize = 1024;
+/// Longest API silence `id` and `created_by`, in bytes.
+pub const MAX_SILENCE_NAME_BYTES: usize = 256;
+/// Longest API silence `comment`, in bytes.
+pub const MAX_SILENCE_COMMENT_BYTES: usize = 4096;
+/// Largest `POST /api/v1/silences` request body, in bytes.
+pub const MAX_SILENCE_REQUEST_BYTES: usize = 64 * 1024;
+/// Longest resolved value an API silence's regex is run against, in bytes.
+/// A longer value matches neither `=~` nor `!~`, so the silence does not
+/// mute the result.
+pub const MAX_SILENCE_REGEX_SUBJECT_BYTES: usize = 4096;
+/// Compile limits for the regexes of API silences.
+pub const SILENCE_REGEX_LIMITS: RegexLimits = RegexLimits {
+    size_limit: 64 * 1024,
+    cache_capacity: 64 * 1024,
+    max_subject_bytes: Some(MAX_SILENCE_REGEX_SUBJECT_BYTES),
+};
+/// Memory the regexes of all API silences may hold together, in bytes. Each
+/// regex counts its compiled size plus its search cache capacity.
+pub const MAX_SILENCE_REGEX_MEMORY: usize = 64 * 1024 * 1024;
+/// Memory the regexes of one tenant's API silences may hold together, in
+/// bytes, counted the same way.
+pub const MAX_SILENCE_REGEX_MEMORY_PER_TENANT: usize = 8 * 1024 * 1024;
+/// Part of [`MAX_SILENCE_REGEX_MEMORY`] that only untenanted (operator) API
+/// silences may use, so tenants at their caps cannot block them.
+pub const SILENCE_REGEX_MEMORY_OPERATOR_RESERVE: usize = 16 * 1024 * 1024;
+/// Memory the regexes of every tenant's API silences may hold together, in
+/// bytes: the global budget less the operator reserve. Untenanted silences
+/// count only against [`MAX_SILENCE_REGEX_MEMORY`].
+pub const MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS: usize =
+    MAX_SILENCE_REGEX_MEMORY - SILENCE_REGEX_MEMORY_OPERATOR_RESERVE;
+
+/// Check an API silence's sizes before anything is compiled.
+fn check_shape(
+    id: Option<&str>,
+    matchers: &[MatcherSpec],
+    created_by: Option<&str>,
+    comment: Option<&str>,
+) -> Result<(), SilenceError> {
+    if matchers.len() > MAX_SILENCE_MATCHERS {
+        return Err(SilenceError::TooManyMatchers {
+            max: MAX_SILENCE_MATCHERS,
+        });
+    }
+    let too_long = |field: String, max: usize| Err(SilenceError::FieldTooLong { field, max });
+    for (field, value, max) in [
+        ("id", id, MAX_SILENCE_NAME_BYTES),
+        ("created_by", created_by, MAX_SILENCE_NAME_BYTES),
+        ("comment", comment, MAX_SILENCE_COMMENT_BYTES),
+    ] {
+        if value.is_some_and(|v| v.len() > max) {
+            return too_long(field.to_string(), max);
+        }
+    }
+    for (i, m) in matchers.iter().enumerate() {
+        if m.selector.len() > MAX_SILENCE_SELECTOR_BYTES {
+            return too_long(
+                format!("matchers[{i}].selector"),
+                MAX_SILENCE_SELECTOR_BYTES,
+            );
+        }
+        if m.value.len() > MAX_SILENCE_VALUE_BYTES {
+            return too_long(format!("matchers[{i}].value"), MAX_SILENCE_VALUE_BYTES);
+        }
+    }
+    Ok(())
+}
 
 /// Bounds on silences created over the API. Static silences from the config
 /// file are operator-owned and not subject to them.
@@ -188,6 +262,10 @@ pub enum SilenceError {
     /// `match.<field>`, or `correlation.group_key.<field>` while
     /// [`SilenceLimits::allow_broad`] is off.
     TooBroad,
+    /// An API silence has more than [`MAX_SILENCE_MATCHERS`] matchers.
+    TooManyMatchers { max: usize },
+    /// A field of an API silence is longer than `max` bytes.
+    FieldTooLong { field: String, max: usize },
 }
 
 impl std::fmt::Display for SilenceError {
@@ -216,6 +294,12 @@ impl std::fmt::Display for SilenceError {
                 f,
                 "a silence created over the API needs at least one `=` matcher with a non-empty value on rule, match.<field>, or correlation.group_key.<field> (allow_broad_silences is off)"
             ),
+            SilenceError::TooManyMatchers { max } => {
+                write!(f, "a silence accepts at most {max} matchers")
+            }
+            SilenceError::FieldTooLong { field, max } => {
+                write!(f, "{field} is longer than {max} bytes")
+            }
         }
     }
 }
@@ -238,10 +322,19 @@ pub struct Silence {
 impl Silence {
     /// Build and validate a silence from a spec.
     pub fn build(spec: SilenceSpec, origin: SilenceOrigin) -> Result<Self, SilenceError> {
+        Self::build_with(spec, origin, &RegexLimits::DEFAULT)
+    }
+
+    fn build_with(
+        spec: SilenceSpec,
+        origin: SilenceOrigin,
+        regex_limits: &RegexLimits,
+    ) -> Result<Self, SilenceError> {
         if spec.matchers.is_empty() {
             return Err(SilenceError::EmptyMatchers);
         }
-        let matchers = MatcherSet::compile(&spec.matchers).map_err(SilenceError::Matcher)?;
+        let matchers = MatcherSet::compile_limited(&spec.matchers, regex_limits)
+            .map_err(SilenceError::Matcher)?;
         let starts_at = parse_time(spec.starts_at.as_deref(), "starts_at")?;
         let ends_at = parse_time(spec.ends_at.as_deref(), "ends_at")?;
         if let (Some(s), Some(e)) = (starts_at, ends_at)
@@ -262,13 +355,22 @@ impl Silence {
     }
 
     /// Build an API-origin silence and enforce `limits` at unix time `now`.
+    ///
+    /// Sizes are checked before any regex is compiled, and each regex is
+    /// compiled within [`SILENCE_REGEX_LIMITS`].
     pub fn build_api(
         spec: SilenceSpec,
         limits: &SilenceLimits,
         now: i64,
     ) -> Result<Self, SilenceError> {
+        check_shape(
+            spec.id.as_deref(),
+            &spec.matchers,
+            spec.created_by.as_deref(),
+            spec.comment.as_deref(),
+        )?;
         let matchers = spec.matchers.clone();
-        let silence = Silence::build(spec, SilenceOrigin::Api)?;
+        let silence = Silence::build_with(spec, SilenceOrigin::Api, &SILENCE_REGEX_LIMITS)?;
         check_limits(&matchers, silence.ends_at, limits, now)?;
         Ok(silence)
     }
@@ -276,6 +378,14 @@ impl Silence {
     /// The silence id.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Memory this silence's regexes count against
+    /// [`MAX_SILENCE_REGEX_MEMORY`]: their compiled size plus one search
+    /// cache each.
+    pub fn regex_memory(&self) -> usize {
+        self.matchers.regex_bytes()
+            + self.matchers.regex_count() * SILENCE_REGEX_LIMITS.cache_capacity
     }
 
     /// The lifecycle state at `now`.
@@ -289,15 +399,16 @@ impl Silence {
         }
     }
 
-    /// True when active, every matcher matches the result, and the silence's
-    /// tenant (when set) is the result's tenant.
-    fn mutes(&self, result: &EvaluationResult, now: i64) -> bool {
+    /// True when active, every matcher matches the result `resolved`
+    /// belongs to, and the silence's tenant (when set) is the result's
+    /// tenant.
+    fn mutes<'s>(&'s self, resolved: &mut Resolved<'s, '_>, now: i64) -> bool {
         if let Some(tenant) = &self.tenant
-            && result.header.tenant_id.as_ref() != Some(tenant)
+            && resolved.result().header.tenant_id.as_ref() != Some(tenant)
         {
             return false;
         }
-        self.state(now) == SilenceState::Active && self.matchers.matches(result)
+        self.state(now) == SilenceState::Active && self.matchers.matches_in(resolved)
     }
 
     /// Whether this silence is visible to a caller scoped to `tenant`.
@@ -321,12 +432,20 @@ impl Silence {
         }
     }
 
-    /// Rebuild an API-origin silence from its persisted form.
+    /// Rebuild an API-origin silence from its persisted form, applying the
+    /// same size and regex limits as the API.
     fn from_snap(snap: SilenceSnap) -> Result<Self, SilenceError> {
         if snap.matchers.is_empty() {
             return Err(SilenceError::EmptyMatchers);
         }
-        let matchers = MatcherSet::compile(&snap.matchers).map_err(SilenceError::Matcher)?;
+        check_shape(
+            Some(&snap.id),
+            &snap.matchers,
+            snap.created_by.as_deref(),
+            snap.comment.as_deref(),
+        )?;
+        let matchers = MatcherSet::compile_limited(&snap.matchers, &SILENCE_REGEX_LIMITS)
+            .map_err(SilenceError::Matcher)?;
         Ok(Silence {
             id: snap.id,
             matchers,
@@ -359,6 +478,11 @@ impl Silence {
 #[derive(Debug, Default)]
 pub struct SilenceStore {
     silences: Vec<Silence>,
+    /// Positions in `silences` of the untenanted silences, which apply to
+    /// every tenant, in order.
+    untenanted: Vec<usize>,
+    /// Positions in `silences` of each tenant's silences, in order.
+    by_tenant: HashMap<TenantId, Vec<usize>>,
 }
 
 /// Why [`SilenceStore::insert_api`] refused a silence.
@@ -370,6 +494,15 @@ pub enum SilenceRejection {
     TenantFull,
     /// A silence the new silence's tenant can see already has its id.
     DuplicateId,
+    /// Adding the silence's regexes would take the API silences past
+    /// [`MAX_SILENCE_REGEX_MEMORY`].
+    RegexMemory,
+    /// Adding the silence's regexes would take its tenant's API silences
+    /// past [`MAX_SILENCE_REGEX_MEMORY_PER_TENANT`].
+    TenantRegexMemory,
+    /// Adding the silence's regexes would take the API silences of all
+    /// tenants past [`MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS`].
+    TenantsRegexMemory,
 }
 
 /// The outcome of [`SilenceStore::remove_scoped`].
@@ -394,7 +527,29 @@ impl SilenceStore {
     ///
     /// [`try_add`]: SilenceStore::try_add
     pub fn add(&mut self, silence: Silence) {
+        self.push(silence);
+    }
+
+    fn push(&mut self, silence: Silence) {
+        let position = self.silences.len();
+        match &silence.tenant {
+            Some(tenant) => self
+                .by_tenant
+                .entry(tenant.clone())
+                .or_default()
+                .push(position),
+            None => self.untenanted.push(position),
+        }
         self.silences.push(silence);
+    }
+
+    /// Rebuild the tenant index after silences were removed.
+    fn reindex(&mut self) {
+        self.untenanted.clear();
+        self.by_tenant.clear();
+        for silence in std::mem::take(&mut self.silences) {
+            self.push(silence);
+        }
     }
 
     /// Count of dynamic (API-origin) silences currently tracked.
@@ -442,15 +597,67 @@ impl SilenceStore {
         if self.dynamic_count() >= max_dynamic {
             return Err(SilenceRejection::Full);
         }
-        self.silences.push(silence);
+        let memory = silence.regex_memory();
+        if let Some(tenant) = silence.tenant.as_ref()
+            && self.tenant_regex_memory(tenant).saturating_add(memory)
+                > MAX_SILENCE_REGEX_MEMORY_PER_TENANT
+        {
+            return Err(SilenceRejection::TenantRegexMemory);
+        }
+        if silence.tenant.is_some()
+            && self.tenants_regex_memory().saturating_add(memory)
+                > MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS
+        {
+            return Err(SilenceRejection::TenantsRegexMemory);
+        }
+        if self.api_regex_memory().saturating_add(memory) > MAX_SILENCE_REGEX_MEMORY {
+            return Err(SilenceRejection::RegexMemory);
+        }
+        self.push(silence);
         Ok(())
+    }
+
+    /// Memory the regexes of `tenant`'s API silences count against
+    /// [`MAX_SILENCE_REGEX_MEMORY_PER_TENANT`].
+    pub fn tenant_regex_memory(&self, tenant: &TenantId) -> usize {
+        self.by_tenant.get(tenant).map_or(0, |positions| {
+            positions
+                .iter()
+                .map(|&i| &self.silences[i])
+                .filter(|s| s.origin == SilenceOrigin::Api)
+                .map(Silence::regex_memory)
+                .sum()
+        })
+    }
+
+    /// Memory the regexes of every tenant's API silences count against
+    /// [`MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS`].
+    pub fn tenants_regex_memory(&self) -> usize {
+        self.by_tenant
+            .keys()
+            .map(|tenant| self.tenant_regex_memory(tenant))
+            .sum()
+    }
+
+    /// Memory the regexes of the API silences count against
+    /// [`MAX_SILENCE_REGEX_MEMORY`].
+    pub fn api_regex_memory(&self) -> usize {
+        self.silences
+            .iter()
+            .filter(|s| s.origin == SilenceOrigin::Api)
+            .map(Silence::regex_memory)
+            .sum()
     }
 
     /// Remove a silence by id. Returns whether one was removed.
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.silences.len();
         self.silences.retain(|s| s.id != id);
-        self.silences.len() != before
+        let removed = self.silences.len() != before;
+        if removed {
+            self.reindex();
+        }
+        removed
     }
 
     /// Remove a silence by id for a caller scoped to `tenant`. A tenant removes
@@ -483,6 +690,7 @@ impl SilenceStore {
         };
         let owner = owner.tenant.clone();
         self.silences.retain(|s| !removable(s));
+        self.reindex();
         SilenceRemoval::Removed(owner)
     }
 
@@ -491,20 +699,51 @@ impl SilenceStore {
     pub fn set_static(&mut self, statics: Vec<Silence>) {
         self.silences.retain(|s| s.origin != SilenceOrigin::Static);
         self.silences.extend(statics);
+        self.reindex();
     }
 
     /// Drop expired silences.
     pub fn gc(&mut self, now: i64) {
+        let before = self.silences.len();
         self.silences
             .retain(|s| s.state(now) != SilenceState::Expired);
+        if self.silences.len() != before {
+            self.reindex();
+        }
     }
 
-    /// The id of the first active silence muting the result, if any.
+    /// The id of the first active silence muting the result, if any. Only
+    /// the result's tenant's silences and the untenanted ones are checked,
+    /// and each selector is resolved once for all of them.
     pub fn active_match(&self, result: &EvaluationResult, now: i64) -> Option<&str> {
-        self.silences
-            .iter()
-            .find(|s| s.mutes(result, now))
-            .map(|s| s.id.as_str())
+        self.active_match_in(&mut Resolved::new(result), now)
+    }
+
+    fn active_match_in<'s>(&'s self, resolved: &mut Resolved<'s, '_>, now: i64) -> Option<&'s str> {
+        let untenanted = self.untenanted.as_slice();
+        let tenant = resolved
+            .result()
+            .header
+            .tenant_id
+            .as_ref()
+            .and_then(|tenant| self.by_tenant.get(tenant))
+            .map_or(&[][..], Vec::as_slice);
+        let (mut u, mut t) = (0, 0);
+        while u < untenanted.len() || t < tenant.len() {
+            let position =
+                if t == tenant.len() || (u < untenanted.len() && untenanted[u] < tenant[t]) {
+                    u += 1;
+                    untenanted[u - 1]
+                } else {
+                    t += 1;
+                    tenant[t - 1]
+                };
+            let silence = &self.silences[position];
+            if silence.mutes(resolved, now) {
+                return Some(silence.id.as_str());
+            }
+        }
+        None
     }
 
     /// Count of currently-active silences.
@@ -551,19 +790,51 @@ impl SilenceStore {
             .collect()
     }
 
-    /// Restore API silences from persisted form, skipping any already expired at
-    /// `now` or that fail to recompile.
-    pub(crate) fn restore_api(&mut self, snaps: Vec<SilenceSnap>, now: i64) {
+    /// Restore API silences from persisted form, skipping any already expired
+    /// at `now`, any over the API's size and regex limits, and any the
+    /// dynamic-silence cap, the tenant quota, or the regex memory budgets
+    /// would refuse. Returns how many were skipped for a reason other than
+    /// expiry.
+    pub(crate) fn restore_api(
+        &mut self,
+        snaps: Vec<SilenceSnap>,
+        now: i64,
+        max_dynamic: usize,
+        max_per_tenant: Option<usize>,
+    ) -> usize {
+        let mut skipped = 0;
         for snap in snaps {
-            match Silence::from_snap(snap) {
-                Ok(silence) if silence.state(now) != SilenceState::Expired => {
-                    self.silences.push(silence);
+            let id = shorten(&snap.id).to_string();
+            let silence = match Silence::from_snap(snap) {
+                Ok(silence) => silence,
+                Err(e) => {
+                    tracing::warn!(id = %id, error = %e, "Dropping unrestorable silence");
+                    skipped += 1;
+                    continue;
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "Dropping unrestorable silence"),
+            };
+            if silence.state(now) == SilenceState::Expired {
+                continue;
+            }
+            if let Err(rejection) = self.insert_api(silence, max_dynamic, max_per_tenant) {
+                tracing::warn!(id = %id, reason = ?rejection, "Dropping restored silence over a limit");
+                skipped += 1;
             }
         }
+        skipped
     }
+}
+
+/// `id` cut to [`MAX_SILENCE_NAME_BYTES`] for logging.
+fn shorten(id: &str) -> &str {
+    if id.len() <= MAX_SILENCE_NAME_BYTES {
+        return id;
+    }
+    let mut end = MAX_SILENCE_NAME_BYTES;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &id[..end]
 }
 
 /// Parse an optional RFC 3339 timestamp into unix seconds.
@@ -610,7 +881,9 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!(ip))],
                 event: None,
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -854,6 +1127,119 @@ mod tests {
         assert!(store.api_over_limits(&open, NOW).is_empty());
     }
 
+    fn scoped(extra: Vec<MatcherSpec>) -> SilenceSpec {
+        let mut matchers = vec![matcher("rule", MatchOp::Eq, "r")];
+        matchers.extend(extra);
+        SilenceSpec {
+            matchers,
+            ends_at: Some("2026-01-01T01:00:00Z".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn api_silence_sizes_are_checked_before_compiling() {
+        let limits = SilenceLimits::default();
+        let many = scoped(vec![
+            matcher("rule", MatchOp::ReMatch, "(");
+            MAX_SILENCE_MATCHERS
+        ]);
+        let err = Silence::build_api(many, &limits, NOW).unwrap_err();
+        assert!(matches!(err, SilenceError::TooManyMatchers { .. }), "{err}");
+
+        let long_value = scoped(vec![matcher(
+            "match.User",
+            MatchOp::Eq,
+            &"x".repeat(MAX_SILENCE_VALUE_BYTES + 1),
+        )]);
+        let err = Silence::build_api(long_value, &limits, NOW).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "matchers[1].value is longer than 1024 bytes"
+        );
+
+        let long_selector = scoped(vec![matcher(
+            &format!("match.{}", "x".repeat(MAX_SILENCE_SELECTOR_BYTES)),
+            MatchOp::Eq,
+            "v",
+        )]);
+        let err = Silence::build_api(long_selector, &limits, NOW).unwrap_err();
+        assert!(err.to_string().starts_with("matchers[1].selector"), "{err}");
+
+        for spec in [
+            SilenceSpec {
+                id: Some("i".repeat(MAX_SILENCE_NAME_BYTES + 1)),
+                ..scoped(vec![])
+            },
+            SilenceSpec {
+                created_by: Some("c".repeat(MAX_SILENCE_NAME_BYTES + 1)),
+                ..scoped(vec![])
+            },
+            SilenceSpec {
+                comment: Some("c".repeat(MAX_SILENCE_COMMENT_BYTES + 1)),
+                ..scoped(vec![])
+            },
+        ] {
+            let err = Silence::build_api(spec, &limits, NOW).unwrap_err();
+            assert!(matches!(err, SilenceError::FieldTooLong { .. }), "{err}");
+        }
+
+        let at_limits = SilenceSpec {
+            id: Some("i".repeat(MAX_SILENCE_NAME_BYTES)),
+            comment: Some("c".repeat(MAX_SILENCE_COMMENT_BYTES)),
+            ..scoped(vec![
+                matcher("match.User", MatchOp::Eq, "v");
+                MAX_SILENCE_MATCHERS - 1
+            ])
+        };
+        assert!(Silence::build_api(at_limits, &limits, NOW).is_ok());
+    }
+
+    #[test]
+    fn an_api_regex_over_the_size_limit_is_refused() {
+        let spec = scoped(vec![matcher("match.User", MatchOp::ReMatch, "a{5000}")]);
+        let err = Silence::build_api(spec.clone(), &SilenceLimits::default(), NOW).unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
+        // A static silence keeps the default regex limits.
+        assert!(Silence::build(spec, SilenceOrigin::Static).is_ok());
+    }
+
+    #[test]
+    fn api_silence_regexes_share_one_memory_budget() {
+        let mut store = SilenceStore::default();
+        let regex = |i: usize| {
+            Silence::build_api(
+                scoped(vec![matcher(
+                    "match.User",
+                    MatchOp::ReMatch,
+                    &format!("u{i}-.*"),
+                )]),
+                &SilenceLimits::default(),
+                NOW,
+            )
+            .unwrap()
+        };
+        let per_silence = regex(0).regex_memory();
+        assert!(per_silence > SILENCE_REGEX_LIMITS.cache_capacity);
+        let mut inserted = 0;
+        let refused = loop {
+            match store.insert_api(regex(inserted), usize::MAX, None) {
+                Ok(()) => inserted += 1,
+                Err(rejection) => break rejection,
+            }
+        };
+        assert_eq!(refused, SilenceRejection::RegexMemory);
+        assert!(
+            inserted >= MAX_SILENCE_REGEX_MEMORY / per_silence / 2,
+            "{inserted}"
+        );
+        assert!(store.api_regex_memory() <= MAX_SILENCE_REGEX_MEMORY);
+        // A silence without a regex still fits.
+        let plain = Silence::build_api(scoped(vec![]), &SilenceLimits::default(), NOW).unwrap();
+        assert_eq!(plain.regex_memory(), 0);
+        store.insert_api(plain, usize::MAX, None).unwrap();
+    }
+
     #[test]
     fn static_silences_are_not_limited() {
         let spec = SilenceSpec {
@@ -1023,5 +1409,275 @@ mod tests {
             store.remove_scoped(&global, None),
             SilenceRemoval::Removed(None)
         );
+    }
+
+    fn big_detection(big: &str, tenant: Option<&str>) -> EvaluationResult {
+        let mut r = detection("10.0.0.1");
+        r.header.tenant_id = tenant.map(|t| TenantId::new(t).unwrap());
+        if let ResultBody::Detection(body) = &mut r.body {
+            body.matched_fields
+                .push(FieldMatch::new("Big", serde_json::json!(big)));
+        }
+        r
+    }
+
+    fn regex_silence(tenant: Option<&TenantId>, i: usize) -> Silence {
+        let mut spec = scoped(vec![matcher(
+            "match.User",
+            MatchOp::ReMatch,
+            &format!("u{i}-.*"),
+        )]);
+        spec.tenant = tenant.cloned();
+        Silence::build_api(spec, &SilenceLimits::default(), NOW).unwrap()
+    }
+
+    #[test]
+    fn max_silences_large_field_bounded_time() {
+        let mut store = SilenceStore::default();
+        for i in 0..crate::alert_pipeline::DEFAULT_MAX_DYNAMIC_SILENCES {
+            let mut matchers = vec![matcher("rule", MatchOp::Eq, "rule-1")];
+            if i % 100 == 0 {
+                matchers.push(matcher("match.Big", MatchOp::ReMatch, "x+"));
+                matchers.push(matcher("match.Big", MatchOp::ReNotMatch, "y"));
+            }
+            while matchers.len() < MAX_SILENCE_MATCHERS - 1 {
+                let j = matchers.len();
+                matchers.push(matcher("match.Big", MatchOp::Ne, &format!("v{i}-{j}")));
+            }
+            matchers.push(matcher("match.SourceIp", MatchOp::Ne, "10.0.0.1"));
+            let spec = SilenceSpec {
+                matchers,
+                ends_at: Some("2026-01-01T01:00:00Z".to_string()),
+                ..Default::default()
+            };
+            let silence = Silence::build_api(spec, &SilenceLimits::default(), NOW).unwrap();
+            store.insert_api(silence, usize::MAX, None).unwrap();
+        }
+
+        let result = big_detection(&"x".repeat(1 << 20), None);
+        let mut resolved = Resolved::new(&result);
+        assert!(store.active_match_in(&mut resolved, NOW).is_none());
+        assert_eq!(
+            resolved.resolutions, 3,
+            "each distinct selector resolves once for every silence"
+        );
+        assert_eq!(
+            resolved.regex_searches, 0,
+            "no regex runs against a value over the subject limit"
+        );
+    }
+
+    #[test]
+    fn long_value_never_muted() {
+        let api = |op: MatchOp, regex: &str| {
+            let spec = SilenceSpec {
+                matchers: vec![
+                    matcher("rule", MatchOp::Eq, "rule-1"),
+                    matcher("match.Big", op, regex),
+                ],
+                ends_at: Some("2026-01-01T01:00:00Z".to_string()),
+                ..Default::default()
+            };
+            Silence::build_api(spec, &SilenceLimits::default(), NOW).unwrap()
+        };
+        let at_limit = "x".repeat(MAX_SILENCE_REGEX_SUBJECT_BYTES);
+        let over = "x".repeat(MAX_SILENCE_REGEX_SUBJECT_BYTES + 1);
+        for (op, regex) in [(MatchOp::ReMatch, "x*"), (MatchOp::ReNotMatch, "y")] {
+            let mut store = SilenceStore::default();
+            store.add(api(op, regex));
+            assert!(
+                store
+                    .active_match(&big_detection(&at_limit, None), NOW)
+                    .is_some(),
+                "{op:?} mutes a value at the limit"
+            );
+            assert!(
+                store
+                    .active_match(&big_detection(&over, None), NOW)
+                    .is_none(),
+                "{op:?} never mutes a value over the limit"
+            );
+        }
+
+        let mut store = SilenceStore::default();
+        store.add(
+            Silence::build(
+                SilenceSpec {
+                    matchers: vec![matcher("match.Big", MatchOp::ReMatch, "x*")],
+                    ..Default::default()
+                },
+                SilenceOrigin::Static,
+            )
+            .unwrap(),
+        );
+        assert!(
+            store
+                .active_match(&big_detection(&over, None), NOW)
+                .is_some(),
+            "a static silence matches values of any length"
+        );
+    }
+
+    #[test]
+    fn other_tenants_silences_are_not_evaluated() {
+        let a = TenantId::new("a").unwrap();
+        let mut store = SilenceStore::default();
+        for i in 0..100 {
+            let mut spec = scoped(vec![matcher("match.User", MatchOp::Eq, &format!("u{i}"))]);
+            spec.tenant = Some(a.clone());
+            store.add(Silence::build_api(spec, &SilenceLimits::default(), NOW).unwrap());
+        }
+        store.add(Silence::build(spec("10.0.0.9"), SilenceOrigin::Static).unwrap());
+
+        let result = big_detection("x", Some("b"));
+        let mut resolved = Resolved::new(&result);
+        assert!(store.active_match_in(&mut resolved, NOW).is_none());
+        assert_eq!(resolved.resolutions, 1, "only the untenanted silence runs");
+
+        let result = big_detection("x", Some("a"));
+        let mut resolved = Resolved::new(&result);
+        assert!(store.active_match_in(&mut resolved, NOW).is_none());
+        assert_eq!(resolved.resolutions, 2);
+    }
+
+    #[test]
+    fn the_first_silence_in_insertion_order_is_reported() {
+        let a = TenantId::new("a").unwrap();
+        let mut store = SilenceStore::default();
+        for (id, tenant) in [
+            ("t1", Some(&a)),
+            ("g1", None),
+            ("t2", Some(&a)),
+            ("g2", None),
+        ] {
+            let mut spec = spec("10.0.0.1");
+            spec.id = Some(id.to_string());
+            spec.tenant = tenant.cloned();
+            store.add(Silence::build(spec, SilenceOrigin::Api).unwrap());
+        }
+        assert_eq!(
+            store.active_match(&tenant_detection("10.0.0.1", "a"), NOW),
+            Some("t1")
+        );
+        assert_eq!(
+            store.active_match(&tenant_detection("10.0.0.1", "b"), NOW),
+            Some("g1")
+        );
+        assert!(store.remove("t1"));
+        assert_eq!(
+            store.active_match(&tenant_detection("10.0.0.1", "a"), NOW),
+            Some("g1")
+        );
+        assert_eq!(
+            store.remove_scoped("g1", None),
+            SilenceRemoval::Removed(None)
+        );
+        assert_eq!(
+            store.active_match(&tenant_detection("10.0.0.1", "a"), NOW),
+            Some("t2")
+        );
+    }
+
+    #[test]
+    fn tenant_a_cannot_starve_tenant_b_regex_budget() {
+        let a = TenantId::new("a").unwrap();
+        let b = TenantId::new("b").unwrap();
+        let mut store = SilenceStore::default();
+        let mut inserted = 0;
+        let refused = loop {
+            match store.insert_api(regex_silence(Some(&a), inserted), usize::MAX, None) {
+                Ok(()) => inserted += 1,
+                Err(rejection) => break rejection,
+            }
+        };
+        assert_eq!(refused, SilenceRejection::TenantRegexMemory);
+        assert!(inserted > 0);
+        assert!(store.tenant_regex_memory(&a) <= MAX_SILENCE_REGEX_MEMORY_PER_TENANT);
+        store
+            .insert_api(regex_silence(Some(&b), 0), usize::MAX, None)
+            .unwrap();
+        assert_eq!(
+            store.tenant_regex_memory(&b),
+            regex_silence(None, 0).regex_memory()
+        );
+    }
+
+    #[test]
+    fn admin_regex_silence_not_blocked_by_tenant() {
+        let a = TenantId::new("a").unwrap();
+        let mut store = SilenceStore::default();
+        let mut i = 0;
+        while store
+            .insert_api(regex_silence(Some(&a), i), usize::MAX, None)
+            .is_ok()
+        {
+            i += 1;
+        }
+        store
+            .insert_api(regex_silence(None, i), usize::MAX, None)
+            .unwrap();
+
+        let mut restored = SilenceStore::default();
+        let skipped = restored.restore_api(store.api_snapshot(), NOW, usize::MAX, None);
+        assert_eq!(skipped, 0, "a snapshot within the caps restores whole");
+        let mut over = store.api_snapshot();
+        over.push(regex_silence(Some(&a), i + 1).to_snap());
+        let mut restored = SilenceStore::default();
+        assert_eq!(
+            restored.restore_api(over, NOW, usize::MAX, None),
+            1,
+            "restore applies the tenant cap"
+        );
+    }
+
+    #[test]
+    fn tenants_at_their_caps_cannot_block_an_operator_regex_silence() {
+        let mut store = SilenceStore::default();
+        let mut i = 0;
+        let mut refusal = None;
+        'tenants: for t in 0.. {
+            let tenant = TenantId::new(&format!("tenant-{t}")).unwrap();
+            loop {
+                match store.insert_api(regex_silence(Some(&tenant), i), usize::MAX, None) {
+                    Ok(()) => i += 1,
+                    Err(SilenceRejection::TenantRegexMemory) => break,
+                    Err(other) => {
+                        refusal = Some(other);
+                        break 'tenants;
+                    }
+                }
+            }
+        }
+        assert_eq!(refusal, Some(SilenceRejection::TenantsRegexMemory));
+        assert!(store.tenants_regex_memory() <= MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS);
+
+        let mut operator = 0;
+        while store
+            .insert_api(regex_silence(None, i + operator), usize::MAX, None)
+            .is_ok()
+        {
+            operator += 1;
+        }
+        let operator_memory = store.api_regex_memory() - store.tenants_regex_memory();
+        let refused = regex_silence(None, i + operator).regex_memory();
+        assert!(
+            operator_memory + refused > SILENCE_REGEX_MEMORY_OPERATOR_RESERVE,
+            "operator silences get at least the reserve: {operator} fit in {operator_memory} bytes"
+        );
+        assert!(store.api_regex_memory() <= MAX_SILENCE_REGEX_MEMORY);
+
+        let mut restored = SilenceStore::default();
+        let mut snaps = store.api_snapshot();
+        let tenant_snaps = snaps.len() - operator;
+        snaps.rotate_left(tenant_snaps);
+        let extra = TenantId::new("late").unwrap();
+        snaps.push(regex_silence(Some(&extra), i + operator).to_snap());
+        let skipped = restored.restore_api(snaps, NOW, usize::MAX, None);
+        assert_eq!(
+            skipped, 1,
+            "restore refuses the tenant silence past the tenant total"
+        );
+        assert!(restored.tenants_regex_memory() <= MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS);
+        assert_eq!(restored.api_regex_memory(), store.api_regex_memory());
     }
 }

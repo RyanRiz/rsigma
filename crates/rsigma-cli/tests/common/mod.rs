@@ -4,15 +4,23 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use tempfile::NamedTempFile;
 
+/// The `rsigma` binary, recording the files it writes at project-chosen
+/// paths in a scratch state directory instead of the developer's own.
 #[allow(deprecated)]
 pub fn rsigma() -> Command {
-    Command::cargo_bin("rsigma").expect("binary not found")
+    let mut command = Command::cargo_bin("rsigma").expect("binary not found");
+    command.env(
+        "XDG_STATE_HOME",
+        std::env::temp_dir().join("rsigma-test-state"),
+    );
+    command
 }
 
 /// `rsigma()` isolated from the developer's user config and `RSIGMA_*`
@@ -22,7 +30,8 @@ pub fn rsigma_isolated() -> Command {
     let mut command = rsigma();
     command
         .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"));
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", home.join(".local").join("state"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("RSIGMA_") {
             command.env_remove(key);
@@ -268,7 +277,8 @@ impl DaemonProcess {
 
         let mut api_addr = String::new();
         let mut sink_started = false;
-        let handshake_deadline = Instant::now() + Duration::from_secs(10);
+        let handshake_timeout = Duration::from_secs(10);
+        let handshake_deadline = Instant::now() + handshake_timeout;
         while !sink_started || api_addr.is_empty() {
             let remaining = handshake_deadline
                 .checked_duration_since(Instant::now())
@@ -276,9 +286,18 @@ impl DaemonProcess {
             match rx.recv_timeout(remaining) {
                 Ok(StartupEvent::ApiAddr(addr)) => api_addr = addr,
                 Ok(StartupEvent::SinkStarted) => sink_started = true,
-                Err(_) => panic!(
-                    "daemon did not finish startup within 10s (api_addr={api_addr:?}, sink_started={sink_started})"
-                ),
+                Err(error) => {
+                    let outcome = match error {
+                        RecvTimeoutError::Timeout => {
+                            format!("did not finish startup within {handshake_timeout:?}")
+                        }
+                        RecvTimeoutError::Disconnected => "exited during startup".to_owned(),
+                    };
+                    let stderr = stderr_lines.lock().unwrap().join("\n");
+                    panic!(
+                        "daemon {outcome} (api_addr={api_addr:?}, sink_started={sink_started}); stderr:\n{stderr}"
+                    );
+                }
             }
         }
 

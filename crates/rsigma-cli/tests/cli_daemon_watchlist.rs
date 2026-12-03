@@ -3,7 +3,7 @@
 
 #![cfg(feature = "daemon")]
 
-mod common;
+use crate::common;
 
 use std::time::{Duration, Instant};
 
@@ -72,10 +72,44 @@ fn http_delete_body(url: &str, body: &str) -> (u16, String) {
     (status, body)
 }
 
-fn detections(daemon: &DaemonProcess) -> u64 {
+fn status_counter(daemon: &DaemonProcess, field: &str) -> u64 {
     let (_, body) = http_get(&daemon.url("/api/v1/status"));
     let value: serde_json::Value = serde_json::from_str(&body).expect("status json");
-    value["detection_matches"].as_u64().unwrap_or(0)
+    value[field].as_u64().unwrap_or(0)
+}
+
+/// Posts events and reads `detection_matches` only once every posted event
+/// has been evaluated: the HTTP input queues events, so a count read right
+/// after a post can still be missing earlier events.
+struct Events<'a> {
+    daemon: &'a DaemonProcess,
+    posted: u64,
+}
+
+impl<'a> Events<'a> {
+    fn new(daemon: &'a DaemonProcess) -> Self {
+        Self { daemon, posted: 0 }
+    }
+
+    /// Posts `event` and returns the settled detection count.
+    fn send(&mut self, event: &str) -> u64 {
+        let (status, body) = http_post(&self.daemon.url("/api/v1/events"), event);
+        assert_eq!(status, 200, "{body}");
+        self.posted += 1;
+        self.detections()
+    }
+
+    fn detections(&self) -> u64 {
+        let drained = poll_until(Duration::from_secs(10), || {
+            (status_counter(self.daemon, "events_processed") >= self.posted).then_some(())
+        });
+        assert!(
+            drained.is_some(),
+            "the daemon did not process {} events",
+            self.posted
+        );
+        status_counter(self.daemon, "detection_matches")
+    }
 }
 
 fn metric(body: &str, prefix: &str) -> u64 {
@@ -121,15 +155,17 @@ fn push(daemon: &DaemonProcess, body: &str) -> (u16, String) {
     )
 }
 
-fn wait_for_match(daemon: &DaemonProcess, event: &str, target: u64) {
+/// Posts `event` until it matches, so the rebuild triggered by a watchlist
+/// change has landed.
+fn wait_for_match(events: &mut Events, event: &str) {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
-        http_post(&daemon.url("/api/v1/events"), event);
-        if detections(daemon) >= target {
+        let before = events.detections();
+        if events.send(event) > before {
             return;
         }
         if Instant::now() >= end {
-            panic!("detection_matches did not reach {target}");
+            panic!("{event} did not start matching");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -138,16 +174,16 @@ fn wait_for_match(daemon: &DaemonProcess, event: &str, target: u64) {
 #[test]
 fn push_then_delete_and_replace_change_what_matches() {
     let (daemon, _rule, _pipeline, _sources) = spawn_matching();
-    http_post(
-        &daemon.url("/api/v1/events"),
-        r#"{"DestinationIp":"198.51.100.7"}"#,
+    let mut events = Events::new(&daemon);
+    assert_eq!(
+        events.send(r#"{"DestinationIp":"198.51.100.7"}"#),
+        0,
+        "an empty watchlist must not match"
     );
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(detections(&daemon), 0, "an empty watchlist must not match");
 
     let (status, body) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
     assert_eq!(status, 200, "{body}");
-    wait_for_match(&daemon, r#"{"DestinationIp":"198.51.100.7"}"#, 1);
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
 
     let (status, body) = http_body(
         "PUT",
@@ -157,15 +193,10 @@ fn push_then_delete_and_replace_change_what_matches() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"removed\":1"), "{body}");
-    wait_for_match(&daemon, r#"{"DestinationIp":"203.0.113.9"}"#, 2);
-    let after_replace = detections(&daemon);
-    http_post(
-        &daemon.url("/api/v1/events"),
-        r#"{"DestinationIp":"198.51.100.7"}"#,
-    );
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for_match(&mut events, r#"{"DestinationIp":"203.0.113.9"}"#);
+    let after_replace = events.detections();
     assert_eq!(
-        detections(&daemon),
+        events.send(r#"{"DestinationIp":"198.51.100.7"}"#),
         after_replace,
         "the replaced indicator must stop matching"
     );
@@ -178,13 +209,8 @@ fn push_then_delete_and_replace_change_what_matches() {
     let end = Instant::now() + Duration::from_secs(10);
     let mut stable = 0;
     loop {
-        let before = detections(&daemon);
-        http_post(
-            &daemon.url("/api/v1/events"),
-            r#"{"DestinationIp":"203.0.113.9"}"#,
-        );
-        std::thread::sleep(Duration::from_millis(400));
-        if detections(&daemon) == before {
+        let before = events.detections();
+        if events.send(r#"{"DestinationIp":"203.0.113.9"}"#) == before {
             stable += 1;
             if stable >= 3 {
                 break;
@@ -195,6 +221,7 @@ fn push_then_delete_and_replace_change_what_matches() {
         if Instant::now() >= end {
             panic!("deleted indicator kept matching");
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     let metrics = http_get(&daemon.url("/metrics")).1;
@@ -220,22 +247,16 @@ fn short_ttl_stops_matching() {
     let (daemon, _rule, _pipeline, _sources) = spawn_matching();
     let (status, body) = push(&daemon, r#"{"ttl":"2s","indicators":["198.51.100.7"]}"#);
     assert_eq!(status, 200, "{body}");
-    wait_for_match(&daemon, r#"{"DestinationIp":"198.51.100.7"}"#, 1);
+    let mut events = Events::new(&daemon);
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
 
     let end = Instant::now() + Duration::from_secs(20);
-    let mut saw_match = true;
     let mut stable = 0;
     loop {
-        let before = detections(&daemon);
-        http_post(
-            &daemon.url("/api/v1/events"),
-            r#"{"DestinationIp":"198.51.100.7"}"#,
-        );
-        std::thread::sleep(Duration::from_millis(400));
-        if detections(&daemon) > before {
-            saw_match = true;
+        let before = events.detections();
+        if events.send(r#"{"DestinationIp":"198.51.100.7"}"#) > before {
             stable = 0;
-        } else if saw_match {
+        } else {
             stable += 1;
             if stable >= 2 {
                 return;
@@ -244,6 +265,7 @@ fn short_ttl_stops_matching() {
         if Instant::now() >= end {
             panic!("indicator still matched after its ttl");
         }
+        std::thread::sleep(Duration::from_millis(400));
     }
 }
 
@@ -284,18 +306,14 @@ sources:
         r#"{"ttl":"4s","indicators":["203.0.113.9"]}"#,
     );
     assert_eq!(status, 200, "{response}");
-    wait_for_match(&daemon, r#"{"DestinationIp":"198.51.100.7"}"#, 1);
+    let mut events = Events::new(&daemon);
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
 
     let end = Instant::now() + Duration::from_secs(20);
     let mut stable = 0;
     loop {
-        let before = detections(&daemon);
-        http_post(
-            &daemon.url("/api/v1/events"),
-            r#"{"DestinationIp":"198.51.100.7"}"#,
-        );
-        std::thread::sleep(Duration::from_millis(400));
-        if detections(&daemon) > before {
+        let before = events.detections();
+        if events.send(r#"{"DestinationIp":"198.51.100.7"}"#) > before {
             stable = 0;
         } else {
             stable += 1;
@@ -306,6 +324,62 @@ sources:
         if Instant::now() >= end {
             panic!("expired indicator kept matching after the other watchlist expired");
         }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+#[test]
+fn clearing_the_cache_of_a_watchlist_keeps_its_indicators_matching() {
+    let rule = temp_file(".yml", RULE);
+    let pipeline = temp_file(".yml", PIPELINE);
+    let sources = temp_file(
+        ".yml",
+        "sources:\n  - id: c2_ips\n    type: watchlist\n    required: false\n",
+    );
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        rule.path().to_str().unwrap(),
+        "-p",
+        pipeline.path().to_str().unwrap(),
+        "--source",
+        sources.path().to_str().unwrap(),
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+    let (status, body) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
+    assert_eq!(status, 200, "{body}");
+    let mut events = Events::new(&daemon);
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
+
+    let (status, body) = common::http_delete(&daemon.url("/api/v1/sources/cache/c2_ips"));
+    assert_eq!(status, 200, "{body}");
+    let applied = poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/sources/c2_ips/indicators"));
+        let listed: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (listed["pending"] == false && listed["applied_revision"] == listed["revision"])
+            .then_some(())
+    });
+    assert!(applied.is_some(), "the watchlist was not stored again");
+
+    let (status, _) = http_post(&daemon.url("/api/v1/reload"), "");
+    assert!(status == 200 || status == 429, "{status}");
+    let reloads = poll_until(Duration::from_secs(10), || {
+        let metrics = http_get(&daemon.url("/metrics")).1;
+        (metric(&metrics, "rsigma_reloads_total") >= 1).then_some(())
+    });
+    assert!(reloads.is_some(), "the reload did not run");
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        let before = events.detections();
+        assert!(
+            events.send(r#"{"DestinationIp":"198.51.100.7"}"#) > before,
+            "the indicator stopped matching after its cache was cleared"
+        );
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -635,4 +709,97 @@ fn restart_keeps_unexpired_indicators() {
     let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(listed["total"], 1, "{body}");
     assert_eq!(listed["indicators"][0]["value"], "198.51.100.7");
+}
+
+/// An HTTP server that fails every request until `stall` is set, then accepts
+/// each request and never answers it.
+fn spawn_stalling_server(stall: std::sync::Arc<std::sync::atomic::AtomicBool>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            if stall.load(std::sync::atomic::Ordering::SeqCst) {
+                held.push(stream);
+                continue;
+            }
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn sources_that_stop_answering_do_not_hold_up_watchlist_pushes() {
+    let stall = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = spawn_stalling_server(stall.clone());
+    let mut sources = String::from(SOURCES);
+    // More stalled sources than the scheduler resolves at once.
+    for i in 0..9 {
+        sources.push_str(&format!(
+            "  - id: stalled_{i}\n    type: http\n    url: {server}/s{i}\n    format: json\n    refresh: 1s\n    timeout: 1h\n    required: false\n"
+        ));
+    }
+    // A directory of its own, so the hot-reload watcher sees only these files.
+    let dir = tempfile::TempDir::new().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let rule = write("rule.yml", RULE);
+    let pipeline = write("pipeline.yml", PIPELINE);
+    let sources = write("sources.yml", &sources);
+    let daemon = DaemonProcess::spawn(&[
+        "engine",
+        "daemon",
+        "-r",
+        &rule,
+        "-p",
+        &pipeline,
+        "--source",
+        &sources,
+        "--input",
+        "http",
+        "--api-addr",
+        "127.0.0.1:0",
+    ]);
+    // From now on every refresh of a stalled source waits forever.
+    stall.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(3));
+    // A full reload re-fetches sources in the background, so it cannot hold
+    // the rebuild below either.
+    let (status, body) = http_post(&daemon.url("/api/v1/reload"), "");
+    assert_eq!(status, 200, "{body}");
+
+    let mut events = Events::new(&daemon);
+    let (status, body) = push(&daemon, r#"{"indicators":["198.51.100.7"]}"#);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"revision\":1"), "{body}");
+    wait_for_match(&mut events, r#"{"DestinationIp":"198.51.100.7"}"#);
+
+    let listed = poll_until(Duration::from_secs(10), || {
+        let (_, body) = http_get(&daemon.url("/api/v1/sources/c2_ips/indicators"));
+        body.contains("\"pending\":false").then_some(body)
+    })
+    .expect("the change never showed as applied");
+    assert!(listed.contains("\"applied_revision\":1"), "{listed}");
+    let (_, metrics) = http_get(&daemon.url("/metrics"));
+    assert!(
+        metrics.contains("rsigma_watchlist_refresh_pending{source_id=\"c2_ips\"} 0"),
+        "{metrics}"
+    );
+    assert!(
+        metric(
+            &metrics,
+            "rsigma_watchlist_refresh_delay_seconds_count{source_id=\"c2_ips\"}"
+        ) >= 1,
+        "{metrics}"
+    );
 }

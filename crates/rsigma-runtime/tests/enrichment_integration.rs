@@ -95,7 +95,9 @@ fn detection(rule_id: &str, command_line: &str) -> EvaluationResult {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("CommandLine", json!(command_line))],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -119,7 +121,9 @@ fn correlation(rule_id: &str, source_ip: &str, count: u64) -> EvaluationResult {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -330,6 +334,55 @@ async fn http_templates_read_unmatched_fields_from_the_event() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn http_body_values_outside_strings_cannot_add_keys() {
+    let server = MockServer::start().await;
+    let hostile = r#"1, "admin": true"#;
+    Mock::given(method("POST"))
+        .and(path("/score"))
+        .and(body_json(
+            json!({"user": hostile, "count": hostile, "port": 443}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(&server)
+        .await;
+
+    let mut det = detection("rule-x", "ps -ef");
+    det.as_detection_mut().unwrap().event =
+        Some(json!({"User": hostile, "Count": hostile, "Port": "443"}));
+    let enricher = Box::new(HttpEnricher::new(
+        "score".to_string(),
+        EnricherKind::Detection,
+        "score".to_string(),
+        "POST".to_string(),
+        format!("{}/score", server.uri()),
+        vec![],
+        Some(
+            r#"{"user": "${detection.fields.User}", "count": ${detection.fields.Count}, "port": ${detection.fields.Port}}"#
+                .to_string(),
+        ),
+        Duration::from_secs(5),
+        OnError::Skip,
+        Scope::default(),
+        None,
+        http_client_for_test(),
+        HttpResponseCache::new(Duration::from_secs(0)),
+    )) as Box<dyn rsigma_runtime::Enricher>;
+
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 4);
+    let mut results = vec![det];
+    pipeline.run(&mut results).await;
+    assert_eq!(
+        results[0]
+            .header
+            .enrichments
+            .as_ref()
+            .and_then(|m| m.get("score")),
+        Some(&json!({"ok": true})),
+        "the body should carry each value as one JSON value"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn http_500_triggers_on_error_policy() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -493,6 +546,40 @@ async fn http_response_cache_eliminates_second_call() {
     let (hits, misses, _exp) = cache.stats();
     assert_eq!(misses, 1, "first call should be a miss");
     assert_eq!(hits, 1, "second call should be a cache hit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_response_cache_stays_bounded_under_unique_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"v": "x".repeat(4096)})))
+        .mount(&server)
+        .await;
+
+    let cache = HttpResponseCache::bounded(Duration::from_secs(3600), 20, 256 * 1024);
+    let enricher = Box::new(HttpEnricher::new(
+        "bounded".to_string(),
+        EnricherKind::Detection,
+        "out".to_string(),
+        "GET".to_string(),
+        format!("{}/r/${{detection.rule.id}}", server.uri()),
+        Vec::new(),
+        None,
+        Duration::from_secs(5),
+        OnError::Skip,
+        Scope::default(),
+        None,
+        http_client_for_test(),
+        cache.clone(),
+    )) as Box<dyn rsigma_runtime::Enricher>;
+    let pipeline = EnrichmentPipeline::new(vec![enricher], 8);
+    let mut results: Vec<_> = (0..200)
+        .map(|i| detection(&format!("rule-{i}"), "x"))
+        .collect();
+    pipeline.run(&mut results).await;
+    assert!(results.iter().all(|r| r.header.enrichments.is_some()));
+    assert!(cache.len() <= 20, "{}", cache.len());
+    assert!(cache.bytes() <= 256 * 1024, "{}", cache.bytes());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -869,7 +956,35 @@ async fn http_miss_status_without_cache_ttl_asks_every_time() {
     )
     .with_default(Some(json!({"country": "unknown"})))
     .with_miss_status(vec![404]);
-    run_http(enricher, 2).await;
+    let pipeline = EnrichmentPipeline::new(vec![Box::new(enricher)], 4);
+    for _ in 0..2 {
+        pipeline.run(&mut vec![detection("rule-x", "ps -ef")]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_requests_in_one_batch_share_one_call() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/geo"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"country": "NL"}))
+                .set_delay(Duration::from_millis(100)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let enricher = http_enricher(
+        format!("{}/geo", server.uri()),
+        None,
+        Duration::ZERO,
+        OnError::Skip,
+    );
+    let results = run_http(enricher, 3).await;
+    for result in &results {
+        assert_eq!(geo_of(result), Some(&json!({"country": "NL"})));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1051,19 +1166,36 @@ async fn command_nonzero_exit_triggers_on_error_policy() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn command_templates_read_unmatched_fields_from_the_event() {
+    // Event values reach the shell as data: environment variables, expanded
+    // after parsing on Windows.
     #[cfg(unix)]
-    let body = "echo ${detection.fields.HostName} $EVENT_USER";
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "echo \"$EVENT_HOST\" \"$EVENT_USER\"".to_string(),
+    ];
     #[cfg(windows)]
-    let body = "echo ${detection.fields.HostName} %EVENT_USER%";
+    let argv = vec![
+        "cmd.exe".to_string(),
+        "/V:ON".to_string(),
+        "/C".to_string(),
+        "echo !EVENT_HOST! !EVENT_USER!".to_string(),
+    ];
     let enricher = Box::new(CommandEnricher::new(
         "event_cmd".to_string(),
         EnricherKind::Detection,
         "out".to_string(),
-        shell_argv(body),
-        HashMap::from([(
-            "EVENT_USER".to_string(),
-            "${detection.fields.User}".to_string(),
-        )]),
+        argv,
+        HashMap::from([
+            (
+                "EVENT_USER".to_string(),
+                "${detection.fields.User}".to_string(),
+            ),
+            (
+                "EVENT_HOST".to_string(),
+                "${detection.fields.HostName}".to_string(),
+            ),
+        ]),
         Duration::from_secs(5),
         OnError::Skip,
         Scope::default(),
@@ -1082,22 +1214,40 @@ async fn command_templates_read_unmatched_fields_from_the_event() {
             .as_ref()
             .and_then(|m| m.get("out")),
         Some(&json!("dc01 alice")),
-        "argv and env should render HostName and User from the event"
+        "env should render HostName and User from the event"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn command_template_expansion_for_correlation_kind() {
-    // The template engine renders `${correlation.*}` in the argv before
-    // it ever reaches the OS, so by the time `cmd.exe` / `sh` sees the
-    // body it is just `echo agg=73 ip=203.0.113.4`. That `echo` form
-    // works identically under both shells.
+    #[cfg(unix)]
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "echo agg=$AGG ip=$IP".to_string(),
+    ];
+    #[cfg(windows)]
+    let argv = vec![
+        "cmd.exe".to_string(),
+        "/V:ON".to_string(),
+        "/C".to_string(),
+        "echo agg=!AGG! ip=!IP!".to_string(),
+    ];
     let enricher = Box::new(CommandEnricher::new(
         "summary".to_string(),
         EnricherKind::Correlation,
         "summary".to_string(),
-        shell_argv("echo agg=${correlation.aggregated_value} ip=${correlation.group_key.SourceIP}"),
-        HashMap::new(),
+        argv,
+        HashMap::from([
+            (
+                "AGG".to_string(),
+                "${correlation.aggregated_value}".to_string(),
+            ),
+            (
+                "IP".to_string(),
+                "${correlation.group_key.SourceIP}".to_string(),
+            ),
+        ]),
         Duration::from_secs(5),
         OnError::Skip,
         Scope::default(),
@@ -1117,6 +1267,142 @@ async fn command_template_expansion_for_correlation_kind() {
             .unwrap(),
         &json!("agg=73 ip=203.0.113.4")
     );
+}
+
+#[cfg(unix)]
+fn env_command_enricher(argv: &[&str], name: &str, value: &str) -> CommandEnricher {
+    CommandEnricher::new(
+        "cmd".to_string(),
+        EnricherKind::Detection,
+        "out".to_string(),
+        argv.iter().map(|s| s.to_string()).collect(),
+        HashMap::from([(name.to_string(), value.to_string())]),
+        Duration::from_secs(5),
+        OnError::Null,
+        Scope::default(),
+        OutputFormat::Raw,
+    )
+}
+
+#[cfg(unix)]
+fn detection_with(field: &str, value: &str) -> EvaluationResult {
+    let mut result = detection("rule-x", "ps -ef");
+    if let ResultBody::Detection(body) = &mut result.body {
+        body.matched_fields = vec![FieldMatch::new(field, json!(value))];
+    }
+    result
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn command_env_values_reach_the_script_as_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let marker = marker.to_str().unwrap();
+    let enricher = env_command_enricher(
+        &["/bin/sh", "-c", "printf '%s' \"$VALUE\""],
+        "VALUE",
+        "${detection.fields.CommandLine}",
+    );
+    for hostile in [
+        format!("$(touch {marker})"),
+        format!("x; touch {marker}"),
+        format!("`touch {marker}`"),
+        "-rf".to_string(),
+        format!("-rf / $(touch {marker}); `touch {marker}`"),
+    ] {
+        let mut result = detection("rule-x", &hostile);
+        enricher.enrich(&mut result).await.unwrap();
+        assert_eq!(result.header.enrichments.unwrap()["out"], json!(hostile));
+    }
+    assert!(!std::path::Path::new(marker).exists());
+
+    let mut result = detection("rule-x", "a\0b");
+    let err = enricher.enrich(&mut result).await.unwrap_err();
+    assert!(err.to_string().contains("NUL"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_example_passes_value_verbatim() {
+    let enricher = env_command_enricher(
+        &["sh", "-c", "exec printf -- '%s' \"$DOMAIN\""],
+        "DOMAIN",
+        "${detection.fields.Domain}",
+    );
+    let value = "-f/etc/passwd; $(id)";
+    let mut result = detection_with("Domain", value);
+    enricher.enrich(&mut result).await.unwrap();
+    assert_eq!(result.header.enrichments.unwrap()["out"], json!(value));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn whois_example_rejects_leading_dash() {
+    let whois = || {
+        env_command_enricher(
+            &[
+                "sh",
+                "-c",
+                "case \"$HOST\" in -*) exit 1;; esac; exec whois \"$HOST\"",
+            ],
+            "HOST",
+            "${detection.fields.Host}",
+        )
+    };
+    let err = whois()
+        .enrich(&mut detection_with("Host", "-h evil"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exit Some(1)"), "{err}");
+
+    let pipeline = EnrichmentPipeline::new(vec![Box::new(whois()) as Box<dyn Enricher>], 4);
+    let mut results = vec![detection_with("Host", "-h evil")];
+    pipeline.run(&mut results).await;
+    assert_eq!(
+        results[0]
+            .header
+            .enrichments
+            .as_ref()
+            .and_then(|m| m.get("out")),
+        Some(&serde_json::Value::Null)
+    );
+}
+
+#[cfg(unix)]
+fn command_enricher(argv: &[&str]) -> CommandEnricher {
+    CommandEnricher::new(
+        "cmd".to_string(),
+        EnricherKind::Detection,
+        "out".to_string(),
+        argv.iter().map(|s| s.to_string()).collect(),
+        HashMap::new(),
+        Duration::from_secs(5),
+        OnError::Skip,
+        Scope::default(),
+        OutputFormat::Raw,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn command_scripts_cannot_take_event_values_as_code() {
+    let yaml = "enrichers:\n  - id: e\n    kind: detection\n    type: command\n    inject_field: out\n    command: [\"/bin/sh\", \"-c\", \"echo ${detection.fields.CommandLine}\"]\n";
+    let err = rsigma_runtime::parse_enrichers_config(yaml)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("invalid 'command'"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_writing_past_the_stdout_cap_is_stopped() {
+    let enricher = command_enricher(&["/usr/bin/yes"]);
+    let mut result = detection("rule-x", "x");
+    let err = tokio::time::timeout(Duration::from_secs(60), enricher.enrich(&mut result))
+        .await
+        .expect("the command is stopped at the cap")
+        .unwrap_err();
+    assert!(err.to_string().contains("stdout exceeded"), "{err}");
 }
 
 // ---------------------------------------------------------------------------

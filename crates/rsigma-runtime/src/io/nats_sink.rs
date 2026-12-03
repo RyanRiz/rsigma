@@ -1,13 +1,15 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use async_nats::jetstream;
 use async_nats::subject::Subject;
 use futures::future::join_all;
 use parking_lot::Mutex;
 
-use rsigma_eval::{ProcessResult, TenantId};
+use rsigma_eval::{EvaluationResult, ProcessResult, TenantId};
 
 use crate::error::RuntimeError;
+use crate::io::delivery::{DeliveryScope, IncidentScope, TenantScope};
 use crate::io::lines::ResumeMap;
 use crate::io::{DeliveryContext, SinkFormat, serialize_result};
 
@@ -163,6 +165,24 @@ impl NatsSink {
 
     pub fn ocsf_options(&self) -> &crate::ocsf::OcsfOptions {
         &self.ocsf
+    }
+
+    pub(crate) fn delivery_scope(&self) -> Option<Arc<dyn DeliveryScope>> {
+        TenantScope::of(self.tenant_filter.as_ref(), IncidentScope::SameTenant)
+    }
+
+    /// The results of a delivery the worker gave up on whose publish the
+    /// server never confirmed.
+    pub(crate) fn abandon<'r>(
+        &self,
+        result: &'r ProcessResult,
+        ctx: &DeliveryContext,
+    ) -> Vec<&'r EvaluationResult> {
+        let done = self.acked.lock().take(ctx).unwrap_or_default();
+        TenantScope::results(self.tenant_filter.as_ref(), result)
+            .filter(|(index, _)| !done.contains(index))
+            .map(|(_, r)| r)
+            .collect()
     }
 
     /// Serialize and publish a ProcessResult to the configured JetStream subject.
@@ -456,6 +476,9 @@ impl NatsSink {
 mod tests {
     use super::*;
 
+    const NATS_TAG: &str =
+        "2.10.14@sha256:1f3fcccbc2116701ae0d648bfbb3a0dc285edd4bac2ba8c99fff819588ffc204";
+
     #[test]
     fn a_literal_subject_is_static() {
         let template = SubjectTemplate::parse("rsigma.detections").unwrap();
@@ -518,7 +541,9 @@ mod tests {
                     matched_selections: vec!["sel".to_string()],
                     matched_fields: vec![],
                     event: None,
+                    evaluation: None,
                 }),
+                enrichment_status: Default::default(),
             })
             .collect()
     }
@@ -543,7 +568,12 @@ mod tests {
             return;
         }
         let cmd = NatsServerCmd::default().with_jetstream();
-        let container = Nats::default().with_cmd(&cmd).start().await.unwrap();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
         let port = container.get_host_port_ipv4(4222).await.unwrap();
         let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
         let subject = "rsigma.batch";
@@ -593,6 +623,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_abandoned_delivery_reports_only_the_unconfirmed_messages() {
+        use testcontainers::ImageExt;
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers_modules::nats::{Nats, NatsServerCmd};
+
+        if !can_run_linux_containers() {
+            eprintln!("Skipping: Docker with Linux container support is not available");
+            return;
+        }
+        let cmd = NatsServerCmd::default().with_jetstream();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
+        let port = container.get_host_port_ipv4(4222).await.unwrap();
+        let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
+        let subject = "rsigma.abandon";
+        let js = jetstream::new(cfg.connect().await.unwrap());
+        let (name, stream_subject) = SubjectTemplate::parse(subject).unwrap().stream();
+        js.create_stream(jetstream::stream::Config {
+            name,
+            subjects: vec![stream_subject],
+            max_messages: 2,
+            discard: jetstream::stream::DiscardPolicy::New,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let sink = NatsSink::connect(&cfg, subject).await.unwrap();
+        let result = titled(&["a0", "a1", "a2"]);
+        let ctx = DeliveryContext::new();
+        assert!(sink.send_with_context(&result, &ctx).await.is_err());
+
+        let owed: Vec<&str> = sink
+            .abandon(&result, &ctx)
+            .iter()
+            .map(|r| r.header.rule_title.as_str())
+            .collect();
+        assert_eq!(owed, ["a2"]);
+        assert_eq!(sink.acked.lock().len(), 0, "the progress is forgotten");
+    }
+
+    #[tokio::test]
     async fn a_batch_past_the_pending_ack_limit_is_published() {
         use testcontainers::ImageExt;
         use testcontainers::runners::AsyncRunner;
@@ -603,7 +679,12 @@ mod tests {
             return;
         }
         let cmd = NatsServerCmd::default().with_jetstream();
-        let container = Nats::default().with_cmd(&cmd).start().await.unwrap();
+        let container = Nats::default()
+            .with_tag(NATS_TAG)
+            .with_cmd(&cmd)
+            .start()
+            .await
+            .unwrap();
         let port = container.get_host_port_ipv4(4222).await.unwrap();
         let cfg = NatsConnectConfig::new(format!("nats://127.0.0.1:{port}"));
         let subject = "rsigma.large";

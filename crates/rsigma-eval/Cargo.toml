@@ -17,7 +17,8 @@ daachorse-index = ["dep:daachorse"]
 rsigma-parser = { path = "../rsigma-parser", version = "0.28.0", default-features = false }
 rsigma-ir = { path = "../rsigma-ir", version = "0.28.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# `float_roundtrip`: parse JSON numbers correctly rounded, as PostgreSQL does.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 yaml_serde = "0.10"
 regex = "1"
 regex-syntax = "0.8"
@@ -27,6 +28,8 @@ ipnet = "2"
 thiserror = "2"
 flate2 = "1"
 log = "0.4"
+# `HashTable` for the distinct values of `value_count` windows.
+hashbrown = { version = "0.17", default-features = false }
 rayon = { version = "1", optional = true }
 daachorse = { version = "5", optional = true }
 
@@ -41,6 +44,10 @@ chrono = { version = "0.4", default-features = false, features = ["serde", "cloc
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 ahash = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+
+# `O_NONBLOCK`, so opening a pipeline path that is a FIFO cannot block.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 criterion = "0.8"
@@ -72,6 +79,10 @@ harness = false
 name = "correlation"
 harness = false
 
+[[bench]]
+name = "absence_index"
+harness = false
+
 # Not a Criterion bench: measures peak heap via a counting global allocator
 # (window-mode memory stress). Prints an aligned results table.
 [[bench]]
@@ -84,4 +95,12 @@ harness = false
 
 [[bench]]
 name = "rulesets"
+harness = false
+
+[[bench]]
+name = "windash"
+harness = false
+
+[[bench]]
+name = "placeholders"
 harness = false

@@ -21,7 +21,11 @@ use crate::output::{
 
 use super::defaults::defaults_partial;
 use super::resolve::{Source, env_partial, resolve_layers, to_value, value_at};
-use super::{discover, ignored_key_warning, inactive_sections, load_layered};
+use super::{
+    Layer, Location, LocationStatus, ignored_key_warning, inactive_sections, load_layered, search,
+    skipped_file_warning,
+};
+use crate::commands::backend_build::refused_delegations;
 use rsigma_parser::ruleset::validate_spec;
 
 /// Validate the `daemon.rulesets` selection.
@@ -236,10 +240,33 @@ fn ruleset_list_errors(
 }
 
 /// Render protected keys dropped from project files as `[{file, key}]`.
-fn ignored_keys_json(ignored: &[(PathBuf, &'static str)]) -> Value {
+fn ignored_keys_json(ignored: &[(PathBuf, String)]) -> Value {
     ignored
         .iter()
         .map(|(path, key)| json!({ "file": path, "key": key }))
+        .collect()
+}
+
+/// Render conversion groups `backend build` would not hand to sigma-cli as
+/// `[{group, message}]`.
+fn refused_delegations_json(refused: &[(String, String)]) -> Value {
+    refused
+        .iter()
+        .map(|(group, message)| json!({ "group": group, "message": message }))
+        .collect()
+}
+
+/// The warning printed for a conversion group `backend build` would not hand
+/// to sigma-cli.
+fn refused_delegation_warning(group: &str, message: &str) -> String {
+    format!("warning: convert group '{group}': {message}")
+}
+
+/// Render discovered files that were not read as `[{file, reason}]`.
+fn skipped_files_json(skipped: &[(PathBuf, String)]) -> Value {
+    skipped
+        .iter()
+        .map(|(path, reason)| json!({ "file": path, "reason": reason }))
         .collect()
 }
 
@@ -260,7 +287,7 @@ pub(crate) enum ConfigCommands {
     /// Print the JSON Schema for the config file
     Schema,
 
-    /// Print the config file path(s) that would be loaded
+    /// Print the config file path(s) that would be loaded, and where discovery looked
     Path(PathArgs),
 
     /// Ask a running daemon to hot-reload (POST /api/v1/reload)
@@ -439,6 +466,7 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
             semantic_errors.extend(daemon_ruleset_errors(&loaded.config));
             semantic_errors.extend(convert_errors(&loaded.config));
             let failed = unknown_count > 0 || !semantic_errors.is_empty();
+            let refused = refused_delegations(&loaded.config, false);
 
             let envelope = serde_json::json!({
                 "ok": !failed,
@@ -452,6 +480,8 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     }))
                     .collect::<Vec<_>>(),
                 "ignored_keys": ignored_keys_json(&loaded.ignored_keys),
+                "skipped_files": skipped_files_json(&loaded.skipped_files),
+                "refused_delegations": refused_delegations_json(&refused),
                 "inactive_sections": inactive,
                 "semantic_errors": semantic_errors
                     .iter()
@@ -475,6 +505,20 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     kind: "ignored_key".into(),
                     file: path.display().to_string(),
                     detail: key.to_string(),
+                });
+            }
+            for (path, reason) in &loaded.skipped_files {
+                rows.push(ValidateIssueRow {
+                    kind: "skipped_file".into(),
+                    file: path.display().to_string(),
+                    detail: reason.clone(),
+                });
+            }
+            for (group, message) in &refused {
+                rows.push(ValidateIssueRow {
+                    kind: "refused_delegation".into(),
+                    file: format!("convert.groups.{group}"),
+                    detail: message.clone(),
                 });
             }
             for section in &inactive {
@@ -525,8 +569,14 @@ fn cmd_validate(args: ValidateArgs, ctx: OutputCtx) {
                     for (path, key) in &loaded.unknown_keys {
                         eprintln!("error: unknown key '{key}' in {}", path.display());
                     }
+                    for (path, reason) in &loaded.skipped_files {
+                        eprintln!("{}", skipped_file_warning(path, reason));
+                    }
                     for (path, key) in &loaded.ignored_keys {
                         eprintln!("{}", ignored_key_warning(path, key));
+                    }
+                    for (group, message) in &refused {
+                        eprintln!("{}", refused_delegation_warning(group, message));
                     }
                     for section in &inactive {
                         eprintln!(
@@ -624,9 +674,16 @@ fn cmd_show(args: ShowArgs, ctx: OutputCtx) {
         })
         .collect();
 
+    let refused = refused_delegations(&loaded.config, false);
     if mode != "json" {
+        for (path, reason) in &loaded.skipped_files {
+            eprintln!("{}", skipped_file_warning(path, reason));
+        }
         for (path, key) in &loaded.ignored_keys {
             eprintln!("{}", ignored_key_warning(path, key));
+        }
+        for (group, message) in &refused {
+            eprintln!("{}", refused_delegation_warning(group, message));
         }
     }
 
@@ -642,6 +699,8 @@ fn cmd_show(args: ShowArgs, ctx: OutputCtx) {
                 "config": merged,
                 "sources": sources,
                 "ignored_keys": ignored_keys_json(&loaded.ignored_keys),
+                "skipped_files": skipped_files_json(&loaded.skipped_files),
+                "refused_delegations": refused_delegations_json(&refused),
             });
             render_json(&envelope, true);
         }
@@ -699,13 +758,24 @@ fn cmd_schema(ctx: OutputCtx) {
 }
 
 fn cmd_path(args: PathArgs, ctx: OutputCtx) {
-    let paths = discover(args.config.as_deref());
+    let locations = search(args.config.as_deref());
+    let paths: Vec<&PathBuf> = locations
+        .iter()
+        .filter(|location| location.status == LocationStatus::Loaded)
+        .map(|location| &location.path)
+        .collect();
     if !ctx.explicit_format {
         if paths.is_empty() {
             println!("none");
         } else {
-            for path in paths {
+            for path in &paths {
                 println!("{}", path.display());
+            }
+        }
+        if args.config.is_none() {
+            eprintln!("Searched (low to high precedence):");
+            for location in &locations {
+                eprintln!("  {}", describe_location(location));
             }
         }
         return;
@@ -726,8 +796,43 @@ fn cmd_path(args: PathArgs, ctx: OutputCtx) {
             })
             .collect()
     };
-    let envelope = json!({ "paths": rows });
+    let searched: Vec<Value> = locations
+        .iter()
+        .map(|location| {
+            let (status, reason) = match &location.status {
+                LocationStatus::Loaded => ("loaded", None),
+                LocationStatus::Missing => ("missing", None),
+                LocationStatus::Skipped(reason) => ("skipped", Some(reason)),
+                LocationStatus::Conflict(reason) => ("conflict", Some(reason)),
+            };
+            json!({
+                "layer": location.layer.name(),
+                "path": location.path,
+                "status": status,
+                "reason": reason,
+            })
+        })
+        .collect();
+    let envelope = json!({ "paths": rows, "searched": searched });
     render_report(&ctx, &envelope, &rows);
+}
+
+/// One line of the `config path` search listing.
+fn describe_location(location: &Location) -> String {
+    let path = location.path.display();
+    let what = match location.layer {
+        Layer::ProjectRc if location.status == LocationStatus::Missing => {
+            format!(".rsigmarc in {path} or above")
+        }
+        _ => path.to_string(),
+    };
+    let status = match &location.status {
+        LocationStatus::Loaded => "loaded".to_string(),
+        LocationStatus::Missing => "not found".to_string(),
+        LocationStatus::Skipped(reason) => format!("skipped: {reason}"),
+        LocationStatus::Conflict(reason) => format!("refused: {reason}"),
+    };
+    format!("{:<12} {what} ({status})", location.layer.name())
 }
 
 fn cmd_reload(args: ReloadArgs, ctx: OutputCtx) {

@@ -3,7 +3,7 @@ mod helpers;
 use helpers::{corr_engine, corr_engine_with_config, process};
 use rsigma_eval::{
     CorrelationAction, CorrelationConfig, CorrelationEngine, JsonEvent, ProcessResultExt,
-    TimestampFallback,
+    TimestampFallback, parse_pipeline,
 };
 use rsigma_parser::parse_sigma_yaml;
 use serde_json::json;
@@ -509,4 +509,185 @@ level: high
             ("SourceIP".to_string(), "10.0.0.1".to_string()),
         ]
     );
+}
+
+const SESSION_PIPELINE_YAML: &str = r#"
+name: session windows
+transformations:
+  - type: set_custom_attribute
+    attribute: rsigma.window
+    value: session
+  - type: set_custom_attribute
+    attribute: rsigma.gap
+    value: 10s
+"#;
+
+fn logins_20s_apart(engine: &mut CorrelationEngine) -> usize {
+    (0..3)
+        .map(|i| process(engine, login_event("admin"), 1000 + i * 20).correlation_count())
+        .sum()
+}
+
+#[test]
+fn pipeline_window_attributes_change_correlation_window() {
+    let mut sliding = corr_engine(EVENT_COUNT_YAML);
+    assert_eq!(logins_20s_apart(&mut sliding), 1);
+
+    let mut session = CorrelationEngine::new(CorrelationConfig::default());
+    session.add_pipeline(parse_pipeline(SESSION_PIPELINE_YAML).unwrap());
+    session
+        .add_collection(&parse_sigma_yaml(EVENT_COUNT_YAML).unwrap())
+        .unwrap();
+    assert_eq!(
+        logins_20s_apart(&mut session),
+        0,
+        "a 20s pause exceeds the 10s session gap, so no session reaches 3 logins"
+    );
+}
+
+#[test]
+fn custom_attributes_block_window_changes_correlation_window() {
+    let yaml = EVENT_COUNT_YAML.replace(
+        "level: high",
+        "custom_attributes:\n    rsigma.window: session\n    rsigma.gap: 10s\nlevel: high",
+    );
+    let mut engine = corr_engine(&yaml);
+    assert_eq!(logins_20s_apart(&mut engine), 0);
+}
+
+/// A detection rule and `len` event_count correlations where each one
+/// references the one before it and the first references the detection.
+fn correlation_chain(len: usize, reverse: bool) -> rsigma_parser::SigmaCollection {
+    let mut collection = parse_sigma_yaml(EVENT_COUNT_YAML).unwrap();
+    let template = collection.correlations.pop().unwrap();
+    let mut chain: Vec<_> = (0..len)
+        .map(|i| {
+            let mut corr = template.clone();
+            corr.title = format!("Chain {i}");
+            corr.name = Some(format!("chain-{i}"));
+            corr.rules = vec![if i == 0 {
+                "login-rule".to_string()
+            } else {
+                format!("chain-{}", i - 1)
+            }];
+            corr
+        })
+        .collect();
+    if reverse {
+        chain.reverse();
+    }
+    collection.correlations = chain;
+    collection
+}
+
+fn load_on_small_stack(collection: rsigma_parser::SigmaCollection) -> rsigma_eval::Result<()> {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+            engine.add_collection(&collection)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn long_acyclic_correlation_chain_loads_on_small_stack() {
+    for reverse in [false, true] {
+        load_on_small_stack(correlation_chain(100_000, reverse))
+            .unwrap_or_else(|e| panic!("reverse={reverse}: {e}"));
+    }
+}
+
+#[test]
+fn cycle_at_the_end_of_a_long_chain_is_reported() {
+    let mut collection = correlation_chain(100_000, true);
+    // The first link now references the last one, closing the chain.
+    let last = collection.correlations.len() - 1;
+    collection.correlations[last].rules = vec!["chain-99999".to_string()];
+    let err = load_on_small_stack(collection).unwrap_err();
+    let rsigma_eval::EvalError::CorrelationCycle(path) = err else {
+        panic!("expected a cycle, got {err}");
+    };
+    assert!(
+        path.starts_with("chain-99999 -> chain-99998 -> "),
+        "{path:.80}"
+    );
+    assert!(path.ends_with(" -> chain-0 -> chain-99999"), "{path:.80}");
+    assert_eq!(path.matches(" -> ").count(), 100_000);
+}
+
+#[test]
+fn correlation_cycle_message_lists_the_cycle() {
+    let mut collection = correlation_chain(4, false);
+    // chain-1 -> chain-0 -> chain-3 -> chain-2 -> chain-1
+    collection.correlations[0].rules = vec!["chain-3".to_string()];
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let err = engine.add_collection(&collection).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        rsigma_eval::EvalError::CorrelationCycle(
+            "chain-0 -> chain-3 -> chain-2 -> chain-1 -> chain-0".into()
+        )
+        .to_string()
+    );
+
+    let mut collection = correlation_chain(1, false);
+    collection.correlations[0].rules = vec!["chain-0".to_string()];
+    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+    let err = engine.add_collection(&collection).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        rsigma_eval::EvalError::CorrelationCycle("chain-0 -> chain-0".into()).to_string()
+    );
+}
+
+const NEGATED_TEMPORAL_YAML: &str = r#"
+title: A
+id: rule-a
+logsource:
+    category: test
+detection:
+    selection:
+        type: a
+    condition: selection
+---
+title: B
+id: rule-b
+logsource:
+    category: test
+detection:
+    selection:
+        type: b
+    condition: selection
+---
+title: A without B
+correlation:
+    type: temporal
+    rules: [rule-a, rule-b]
+    group-by: [User]
+    timespan: 60s
+    condition: rule-a and not rule-b
+"#;
+
+#[test]
+fn negated_temporal_condition_fires_at_the_deadline_not_on_a() {
+    let mut engine = corr_engine(NEGATED_TEMPORAL_YAML);
+    let r = process(&mut engine, json!({"type": "a", "User": "admin"}), 1000);
+    assert_eq!(r.correlation_count(), 0, "no immediate fire on A");
+    let fired = engine.advance_clock(None, 1061);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].header.rule_title, "A without B");
+}
+
+#[test]
+fn negated_ordered_condition_does_not_fire_on_a() {
+    let yaml = NEGATED_TEMPORAL_YAML.replace("type: temporal", "type: temporal_ordered");
+    let mut engine = corr_engine(&yaml);
+    let r = process(&mut engine, json!({"type": "a", "User": "admin"}), 1000);
+    assert_eq!(r.correlation_count(), 0);
+    let fired = engine.advance_clock(None, 1061);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].header.rule_title, "A without B");
 }

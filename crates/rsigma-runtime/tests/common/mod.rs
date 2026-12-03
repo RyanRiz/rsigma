@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 #[cfg(feature = "dns-enrich")]
 pub mod dns;
+#[cfg(feature = "nats")]
+pub mod nats_tls;
 #[cfg(feature = "stix-source")]
 pub mod taxii;
 
@@ -49,7 +51,9 @@ pub fn detection_result(field: &str, value: Value) -> EvaluationResult {
             matched_selections: vec!["selection".into()],
             matched_fields: vec![FieldMatch::new(field, value)],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 
@@ -69,7 +73,9 @@ pub fn correlation_result(field: &str, value: Value) -> EvaluationResult {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     }
 }
 

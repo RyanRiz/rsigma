@@ -23,9 +23,9 @@ Override the threshold with `--fail-level warning` or `--fail-level info`. See [
 
 | Severity | Rules |
 |----------|------:|
-| `error` | 40 |
-| `warning` | 44 |
-| `info` | 7 |
+| `error` | 45 |
+| `warning` | 49 |
+| `info` | 8 |
 | `hint` | 0 |
 | Reserved (no production emission) | {{ rsigma.lint.reserved }} |
 | **Total** | **{{ rsigma.lint.total }}** ({{ rsigma.lint.autofix }} of which have safe auto-fixes via `--fix`) |
@@ -45,13 +45,14 @@ The `hint` severity is defined but not used by any of the shipped rules.
 | `duplicate_fields` | `warning` | Remove the duplicate entry from the top-level `fields:` list. |
 | `single_value_all_modifier` | `warning` | Remove the redundant `all` modifier on a single-value item. |
 | `all_with_re` | `warning` | Remove the redundant `all` modifier when used alongside `re`. |
+| `expand_without_placeholder` | `warning` | Remove the `expand` modifier from a key whose values have no placeholder, unless a value holds an escaped `\%`. {{ added "unreleased" }} |
 | `wildcard_only_value` | `warning` | Replace the lone `*` value with `exists: true`. |
 | `filter_has_level` | `warning` | Remove the inapplicable `level:` from the filter rule. |
 | `filter_has_status` | `warning` | Remove the inapplicable `status:` from the filter rule. |
 | `unknown_key` | `info` | Replace a typo'd key with the closest known key (when the edit distance is small). |
 | `ads_unknown_section` | `info` | Rename an unrecognized `rsigma.ads.*` key to the closest known ADS section (when the edit distance is small). |
 
-## Infrastructure rules (4)
+## Infrastructure rules (5)
 
 Fired by the linter's loader and runner before per-rule checks even start. Cannot be suppressed with inline comments because the rule never gets parsed.
 
@@ -61,6 +62,7 @@ Fired by the linter's loader and runner before per-rule checks even start. Canno
 | `not_a_mapping` | `error` | none | The top-level YAML document is a sequence or scalar instead of a mapping. |
 | `file_read_error` | `error` | none | The lint path could not be opened (IO error, permission denied). |
 | `schema_violation` | `error` | none | When `--schema` is set, the rule fails the JSON schema. Schema violations attach the JSON schema error message verbatim. |
+| `skipped_path` | `warning` | none | A directory lint passed over an entry: a symlink or junction that resolves outside the linted directory, or one whose target cannot be resolved. The file is not read, and the finding names the entry but not its target. Pass `--follow-external-links` to lint through such links. {{ added "unreleased" }} |
 
 ## Shared metadata rules (17)
 
@@ -113,7 +115,7 @@ Apply to detection rules (`detection:` block + `condition:`).
 | `deprecated_detection_timeframe` | `warning` | none | The `detection:` block has a v1.x `timeframe:` key, which has no effect. Use a correlation rule with a `timespan` instead. {{ added "0.24.0" }} |
 | `flattened_array_correlation` | `warning` | none | Two or more sibling keys share a quantified array prefix (e.g. `connections[any].protocol` and `connections[any].ip`). Each opens an independent scope, so they do **not** correlate on the same array element. Use an object-scope block (`connections[any]:` with the fields nested) to require one element to satisfy all of them. See [Array Matching](../guide/array-matching.md). |
 
-## Correlation rules (18)
+## Correlation rules (25)
 
 Apply to correlation rules (`correlation:` block).
 
@@ -122,7 +124,7 @@ Apply to correlation rules (`correlation:` block).
 | `missing_correlation` | `error` | none | A `kind: correlation` rule has no `correlation:` block. |
 | `missing_correlation_type` | `error` | none | `correlation:` has no `type:`. |
 | `invalid_correlation_type` | `error` | none | `correlation.type:` is not one of `event_count`, `value_count`, `temporal`, `temporal_ordered`, `value_sum`, `value_avg`, `value_percentile`, `value_median`. |
-| `missing_correlation_rules` | `error` | none | `correlation:` has no `rules:` list. |
+| `missing_correlation_rules` | `error` | none | `correlation:` has no `rules:` list. Not reported when `condition:` is a string, because the references are then derived from the condition. {{ added "unreleased" }} |
 | `empty_correlation_rules` | `warning` | none | `correlation.rules:` is present but empty. |
 | `missing_correlation_timespan` | `error` | none | `correlation:` has no `timespan:`. |
 | `invalid_timespan_format` | `error` | none | `timespan:` is not a valid duration (`5m`, `1h`, `30s`). |
@@ -137,6 +139,13 @@ Apply to correlation rules (`correlation:` block).
 | `generate_not_boolean` | `error` | none | The `generate:` field is not a boolean. |
 | `correlation_only_references` | `info` | none | The correlation omits `generate: true`, so referenced rules, detections or correlations, produce no standalone output. {{ added "0.24.0" }} |
 | `invalid_condition_operator` | `error` | none | A key in `correlation.condition` is not one of `gt`, `gte`, `lt`, `lte`, `eq`, `neq` (the `field` and `percentile` keys are exempt). |
+| `extended_condition_undefined_rule` | `error` | none | A string `correlation.condition` references a name that is not in `correlation.rules`. The parser rejects the same rule at load. {{ added "unreleased" }} |
+| `extended_condition_unreferenced_rule` | `warning` | none | `correlation.rules` lists a rule that the string condition never references. The rule still loads; the unused reference feeds no condition. {{ added "unreleased" }} |
+| `absence_condition_unsupported` | `error` | none | The condition uses negated rules in a shape the engine cannot evaluate at a deadline, such as a negation under `or`, a selector, a rule used both ways, a `session` window, an ordered disjunction, or an invalid deadman form. {{ added "unreleased" }} |
+| `absence_semantics` | `info` | none | The rule is an absence correlation, evaluated at a deadline by the RSigma engine. That evaluation is an RSigma extension; the PostgreSQL and Fibratus backends reject it. {{ added "unreleased" }} |
+| `invalid_absence_grace` | `error` | none | `rsigma.absence_grace` does not parse as a duration such as `30s` (`0s` is allowed). {{ added "unreleased" }} |
+| `absence_grace_without_absence` | `warning` | none | `rsigma.absence_grace` is set on a correlation that is not an absence correlation, so it has no effect. {{ added "unreleased" }} |
+| `chained_correlation_field_missing` | `error` | none | A correlation that references another correlation needs a field the child's results do not carry: one of its `group-by` fields (read through its `aliases` for that child) or, for `value_count`, `value_sum`, `value_avg`, `value_percentile`, and `value_median`, its `condition.field`. A child result carries only the child's `group-by` fields, and the engine rejects the pair at load. Resolved within a file and across a linted directory. {{ added "unreleased" }} |
 
 ## Filter rules (9 IDs, 8 emitted)
 
@@ -154,15 +163,18 @@ Apply to filter rules (`kind: filter` with a `filter:` block). The ninth row (`e
 | `filter_reference_by_title` | `warning` | none | A `filter.rules` entry matches a rule title. Title references are deprecated; use the rule `id` or `name`. {{ added "0.24.0" }} |
 | `empty_filter_rules` | reserved | none | Variant declared in the enum and asserted in a regression test, but no production code emits it today. |
 
-## Modifier and `related:` hygiene (7)
+## Modifier and `related:` hygiene (10)
 
-These also apply to detection rules but sit apart from the core detection-block checks above: modifier-misuse checks on a single detection item (`single_value_all_modifier`, `all_with_re`, `incompatible_modifiers`) and validation of the `related:` cross-reference block.
+These also apply to detection rules but sit apart from the core detection-block checks above: modifier-misuse checks on a single detection item (`single_value_all_modifier`, `all_with_re`, `incompatible_modifiers`, `expand_without_placeholder`), the `windash` expansion budget (`windash_expansion_too_large`), `expand` placeholders the supplied pipelines leave for match time (`unresolved_placeholder`), and validation of the `related:` cross-reference block.
 
 | Rule | Severity | Fix | Description |
 |------|----------|-----|-------------|
 | `single_value_all_modifier` | `warning` | yes | A single-value detection item carries the `\|all` modifier, which is a no-op. The fix removes the redundant modifier. |
 | `all_with_re` | `warning` | yes | The `\|all` modifier is combined with `\|re`, which is not meaningful (regex matching is inherently set-style). The fix removes `\|all`. |
 | `incompatible_modifiers` | `error` | none | The modifier chain on a field is one the parser rejects, with the parser's reason: more than one operator (e.g. `\|contains\|startswith` or `\|re\|contains`), two UTF-16 encodings, `base64` with `base64offset`, a value transformation with a non-string operator, a regex flag without or before `re`, or a string modifier before `fieldref`. `fieldref` may be followed by one of `contains`, `startswith`, or `endswith`, and by `neq`. Chains with an unknown or repeated modifier are left to the parser's error. Reported as an `error` rather than a `warning`. {{ added "0.25.0" }} |
+| `windash_expansion_too_large` | `error` | none | The `\|windash` variants of one detection item exceed 4,096, or those of one rule or filter exceed 16,384. A value with k dash characters stands for 5^k variants, three times as many with `\|base64offset`. The parser, evaluation, and conversion reject the same rules with an error that names the rule, so this finding predicts what `rule validate`, `engine eval`, and `backend convert` will do. See [Encodings](modifiers.md#encodings). {{ added "unreleased" }} |
+| `expand_without_placeholder` | `warning` | yes | A key has `\|expand`, but none of its values contains a `%placeholder%`, so the modifier does nothing. The fix removes `\|expand`. It is not offered when a value contains `\%`, because without `\|expand` that is no longer an escaped percent sign. Array-block bodies are checked too. {{ added "unreleased" }} |
+| `unresolved_placeholder` | `warning` | none | An `\|expand` item uses a placeholder that the supplied processing pipelines leave unresolved, so the engine fills it from the event at match time and an event without that field does not match the item. Runs only when pipelines are given, with `rule lint -p` or the lint config's `pipelines:` list; see [Linting Rules](../guide/linting-rules.md). {{ added "unreleased" }} |
 | `invalid_related_id` | `warning` | none | `related[].id` is not a valid UUID. |
 | `invalid_related_type` | `error` | none | `related[].type` is not one of `derived`, `obsolete`, `merged`, `renamed`, `similar`. |
 | `related_missing_required` | `error` | none | `related[]` entry is missing the required `id:` or `type:` field. |
@@ -285,6 +297,53 @@ detection:
 
 `|all` says every value in the list must match the field. `|re` says match a single regex. Combining the two on a single field can't be both at once: a regex is by definition the only matcher, so `|all` adds nothing. The fix removes `|all` and the rule keeps its OR semantics across the patterns; if you actually needed AND, use two separate selections joined with `and` in `condition:`.
 
+### `expand_without_placeholder` {#expand_without_placeholder}
+
+{{ added "unreleased" }}
+
+Trigger:
+
+```yaml
+detection:
+    selection:
+        CommandLine|contains|expand: 'whoami'
+    condition: selection
+```
+
+`whoami` has no `%placeholder%`, so `|expand` changes nothing. The fix removes it:
+
+```yaml
+detection:
+    selection:
+        CommandLine|contains: 'whoami'
+    condition: selection
+```
+
+A value such as `'100\%'` also triggers the rule, but gets no fix: with `|expand`, `\%` is a literal percent sign, and without it the backslash would be part of the value.
+
+### `unresolved_placeholder` {#unresolved_placeholder}
+
+{{ added "unreleased" }}
+
+Given this rule and a pipeline that defines only `known_cdcs`:
+
+```yaml
+detection:
+    selection:
+        EventID: 4886
+    filter_main_known:
+        Attributes|contains|expand: '%known_cdcs%'
+    filter_main_admins:
+        User|expand: '%admins%'
+    condition: selection and not 1 of filter_main_*
+```
+
+```bash
+rsigma rule lint rules/ -p pipelines/known-dcs.yml
+```
+
+`rule lint` reports `'User|expand' in 'filter_main_admins' uses %admins%, which the supplied pipelines do not resolve; the value is filled from the event at match time` on the `User|expand` line. Without `-p` or a `pipelines:` list in the lint config the check does not run, so rules that rely on runtime substitution on purpose stay clean. Placeholders are matched by name: when a pipeline resolves a name for some items of a rule but not for others, every item of that rule using the name is reported.
+
 ### `non_lowercase_key`
 
 Trigger:
@@ -364,6 +423,34 @@ detection:
 ```
 
 Sigma v1.x paired `timeframe:` with the aggregation pipe syntax to bound a count. On its own it never limited matching, and RSigma ignores it. Express the time window with a `correlation:` block and its `timespan:`, as in the [`deprecated_aggregation_syntax`](#deprecated_aggregation_syntax) example. No auto-fix because the replacement is structural.
+
+### `absence_condition_unsupported`
+
+{{ added "unreleased" }}
+
+Trigger:
+
+```yaml
+correlation:
+    type: temporal
+    rules: [login_success, mfa_success]
+    group-by: [User]
+    timespan: 5m
+    condition: login_success or not mfa_success
+```
+
+A negation under `or` cannot be decided at one deadline: the engine would have to know whether the negated rule is absent from every window that satisfies the other branch. The fix is to put negated rules only in the top-level `and`, or to use a positive-only condition and a separate correlation:
+
+```yaml
+correlation:
+    type: temporal
+    rules: [login_success, mfa_success]
+    group-by: [User]
+    timespan: 5m
+    condition: login_success and not mfa_success
+```
+
+The same lint reports selectors in an absence condition, a rule used both positively and negated, a `session` window, an ordered disjunction, and an invalid deadman form. The [correlation guide](../guide/correlations.md#missing-events-and-silent-entities) describes the accepted shapes.
 
 ### `duplicate_fields`
 
@@ -446,7 +533,7 @@ Every lint rule's emission lives under [`crates/rsigma-parser/src/lint/rules/`](
 | `shared.rs` | `unknown_key`. |
 | `mod.rs` | Module wiring for the rule packages above. |
 
-Infrastructure findings (`yaml_parse_error`, `not_a_mapping`, `file_read_error`) and cross-document reference checks (`sigma_version_mismatch`, `unknown_rule_reference`) are produced by the lint loader/runner in [`crates/rsigma-parser/src/lint/mod.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/mod.rs). `schema_violation` is attached by the CLI when `--schema` fails. Each emission is a call to `error(LintRule::X, ...)`, `warning(LintRule::X, ...)`, `info(LintRule::X, ...)`, or `hint(LintRule::X, ...)`. The full enum and the programmatic catalog live in that same module and in [`catalogue.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/catalogue.rs).
+Infrastructure findings (`yaml_parse_error`, `not_a_mapping`, `file_read_error`, `skipped_path`) and cross-document reference checks (`sigma_version_mismatch`, `unknown_rule_reference`) are produced by the lint loader/runner in [`crates/rsigma-parser/src/lint/mod.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/mod.rs). `schema_violation` is attached by the CLI when `--schema` fails. Each emission is a call to `error(LintRule::X, ...)`, `warning(LintRule::X, ...)`, `info(LintRule::X, ...)`, or `hint(LintRule::X, ...)`. The full enum and the programmatic catalog live in that same module and in [`catalogue.rs`](https://github.com/timescale/rsigma/blob/main/crates/rsigma-parser/src/lint/catalogue.rs).
 
 ## See also
 

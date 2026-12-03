@@ -1,7 +1,7 @@
 //! Integration tests for the eval subcommand (detection, pipeline,
 //! jq/jsonpath, correlation, filter, timestamp) and CLI edge cases.
 
-mod common;
+use crate::common;
 
 use common::{PIPELINE_YAML, SIMPLE_RULE, assert_golden, rsigma, temp_file};
 use predicates::prelude::*;
@@ -249,6 +249,55 @@ fn eval_ndjson_skips_blank_lines() {
 }
 
 #[test]
+fn eval_stdin_evaluates_the_lines_around_invalid_utf8() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    rsigma()
+        .args(["engine", "eval", "--rules", rule.path().to_str().unwrap()])
+        .write_stdin(
+            b"{\"CommandLine\": \"run malware.exe\"}\n{\"x\": \"\xff\"}\n{\"CommandLine\": \"malware again\"}\n"
+                .to_vec(),
+        )
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Processed 3 events"))
+        .stderr(predicate::str::contains("2 matches"))
+        .stderr(predicate::str::contains("Line 2 is not valid UTF-8"));
+}
+
+#[test]
+fn eval_stdin_skips_an_over_long_line() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let mut input = b"{\"CommandLine\": \"run malware.exe\"}\n".to_vec();
+    input.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024));
+    input.extend_from_slice(b"\n{\"CommandLine\": \"malware again\"}\n");
+    rsigma()
+        .args(["engine", "eval", "--rules", rule.path().to_str().unwrap()])
+        .write_stdin(input)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Skipping line 2: longer than"))
+        .stderr(predicate::str::contains("2 matches"));
+}
+
+#[cfg(unix)]
+#[test]
+fn eval_stdin_stops_on_a_read_error() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    let dir = tempfile::TempDir::new().unwrap();
+    let output = std::process::Command::new(common::rsigma_bin())
+        .args(["engine", "eval", "--rules", rule.path().to_str().unwrap()])
+        .stdin(std::fs::File::open(dir.path()).unwrap())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Error reading input after line 0"),
+        "a read error must end the stream, got: {stderr}"
+    );
+    assert_eq!(stderr.matches("Error reading input").count(), 1, "{stderr}");
+}
+
+#[test]
 fn eval_at_file_single_event() {
     let rule = temp_file(".yml", SIMPLE_RULE);
     let events = temp_file(".json", r#"{"CommandLine": "download malware.exe"}"#);
@@ -417,6 +466,32 @@ fn eval_jq_filter_cannot_read_the_environment() {
 }
 
 #[test]
+fn eval_jq_filter_cannot_halt_the_process() {
+    let rule = temp_file(".yml", SIMPLE_RULE);
+    for filter in [
+        "halt",
+        "halt_error",
+        "halt_error(0)",
+        "if .CommandLine == \"stop\" then halt else . end",
+    ] {
+        rsigma()
+            .args([
+                "engine",
+                "eval",
+                "--rules",
+                rule.path().to_str().unwrap(),
+                "--event",
+                r#"{"CommandLine": "stop"}"#,
+                "--jq",
+                filter,
+            ])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("jq compilation errors"));
+    }
+}
+
+#[test]
 fn eval_jsonpath_filter() {
     let rule = temp_file(".yml", SIMPLE_RULE);
     let event = r#"{"data": {"CommandLine": "malware"}}"#;
@@ -523,6 +598,54 @@ fn eval_correlation_with_suppress() {
         brute_force_count, 1,
         "expected 1 correlation alert with suppress, got {brute_force_count}"
     );
+}
+
+#[test]
+fn eval_correlation_skips_far_future_events() {
+    let rule = temp_file(".yml", CORRELATION_RULES);
+    let events = r#"{"EventType": "login_failure", "User": "admin", "@timestamp": "9999-01-01T00:00:01Z"}
+{"EventType": "login_failure", "User": "admin", "@timestamp": "2025-01-01T00:00:02Z"}
+{"EventType": "login_failure", "User": "admin", "@timestamp": "2025-01-01T00:00:03Z"}
+"#;
+    rsigma()
+        .args(["engine", "eval", "--rules", rule.path().to_str().unwrap()])
+        .write_stdin(events)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("0 correlation"));
+
+    let current = events.replace("9999-01-01", "2025-01-01");
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--max-future-skew",
+            "1h",
+        ])
+        .write_stdin(current)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Brute Force"));
+}
+
+#[test]
+fn eval_rejects_an_invalid_max_future_skew() {
+    let rule = temp_file(".yml", CORRELATION_RULES);
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--max-future-skew",
+            "soon",
+        ])
+        .write_stdin("")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Invalid max-future-skew duration"));
 }
 
 #[test]
@@ -1079,4 +1202,134 @@ fn eval_chained_correlation_without_event_mode_has_no_events() {
     assert!(text.contains("Repeated brute force bursts"), "{text}");
     assert!(!text.contains("\"events\""), "{text}");
     assert!(!text.contains("\"event_sources\""), "{text}");
+}
+
+// ---------------------------------------------------------------------------
+// eval subcommand - absence correlations
+// ---------------------------------------------------------------------------
+
+const ABSENCE_RULES: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#;
+
+const DEADMAN_RULES: &str = r#"
+title: Heartbeat
+id: heartbeat-rule
+logsource:
+    category: test
+detection:
+    selection:
+        EventType: heartbeat
+    condition: selection
+---
+title: Host stopped sending heartbeats
+correlation:
+    type: temporal
+    group-by: [Host]
+    timespan: 10m
+    condition: not heartbeat-rule
+"#;
+
+fn eval_absence_stdin(rules: &str, events: &str) -> String {
+    let rule = temp_file(".yml", rules);
+    let output = rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--output-format",
+            "ndjson",
+        ])
+        .write_stdin(events)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn eval_absence_fires_at_the_end_of_input_with_event_time() {
+    let events = r#"{"EventType": "login", "User": "alice", "@timestamp": 1735689600}
+"#;
+    let first = eval_absence_stdin(ABSENCE_RULES, events);
+    assert!(first.contains("Login without MFA"), "{first}");
+    assert!(first.contains("\"missing\":[\"mfa-rule\"]"), "{first}");
+    assert!(first.contains("\"deadline\":1735689900"), "{first}");
+    let second = eval_absence_stdin(ABSENCE_RULES, events);
+    assert_eq!(first, second, "absence output must be deterministic");
+}
+
+#[test]
+fn eval_deadman_fires_for_a_host_that_went_silent_mid_file() {
+    let events = r#"{"EventType": "heartbeat", "Host": "h1", "@timestamp": 1000}
+{"EventType": "heartbeat", "Host": "h2", "@timestamp": 2000}
+"#;
+    let output = eval_absence_stdin(DEADMAN_RULES, events);
+    assert!(
+        output.contains("Host stopped sending heartbeats"),
+        "{output}"
+    );
+    assert!(output.contains("\"h1\""), "{output}");
+    assert!(!output.contains("\"h2\""), "{output}");
+}
+
+#[test]
+fn eval_deadman_does_not_fire_for_a_host_alive_at_the_end() {
+    let events = r#"{"EventType": "heartbeat", "Host": "h1", "@timestamp": 1000}
+{"EventType": "heartbeat", "Host": "h1", "@timestamp": 1500}
+"#;
+    let output = eval_absence_stdin(DEADMAN_RULES, events);
+    assert!(
+        !output.contains("Host stopped sending heartbeats"),
+        "{output}"
+    );
+}
+
+#[test]
+fn eval_refuses_an_absence_cap_above_the_state_cap() {
+    let rule = temp_file(".yml", CORRELATION_RULES);
+    rsigma()
+        .args([
+            "engine",
+            "eval",
+            "--rules",
+            rule.path().to_str().unwrap(),
+            "--max-state-entries",
+            "1000",
+            "--max-absence-entries",
+            "1001",
+        ])
+        .write_stdin("{}\n")
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains(
+            "max_absence_entries (1001) must not be larger than max_state_entries (1000)",
+        ));
 }

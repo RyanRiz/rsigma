@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rsigma_eval::{
-    CorrelationBody, DetectionBody, EvaluationResult, EventSource, FieldMatch, MatcherKind,
-    ResultBody, RuleHeader,
+    AbsenceDetail, CorrelationBody, DetectionBody, EvaluationResult, EventRef, EventSource,
+    FieldMatch, MatcherKind, ResultBody, RuleHeader,
 };
 use rsigma_parser::{CorrelationType, Level};
 
@@ -56,7 +56,9 @@ fn detection_golden_ndjson_line() {
                 ),
             ],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -81,7 +83,9 @@ fn ruleset_is_optional_on_the_wire() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("Image", serde_json::json!("whoami.exe"))],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let without = serde_json::to_string(&result).unwrap();
     assert!(!without.contains("\"ruleset\""), "{without}");
@@ -121,7 +125,9 @@ fn detection_summary_golden_ndjson_line() {
                 },
             ],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -161,7 +167,9 @@ fn detection_full_golden_ndjson_line() {
                 },
             ],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -187,7 +195,9 @@ fn correlation_golden_ndjson_line() {
             events: None,
             event_refs: None,
             event_sources: None,
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -227,7 +237,9 @@ fn correlation_with_events_golden_ndjson_line() {
                 },
                 EventSource::default(),
             ]),
+            absence: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -247,7 +259,9 @@ fn tenant_id_none_is_skipped() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(!json.contains("\"tenant_id\""), "{json}");
@@ -267,7 +281,9 @@ fn tenant_id_golden_ndjson_line() {
                 serde_json::json!("powershell -enc ..."),
             )],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -287,7 +303,9 @@ fn enrichments_none_is_skipped() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -319,7 +337,9 @@ fn enrichments_some_serializes_at_top_level() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
     let json = serde_json::to_string(&result).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -352,7 +372,9 @@ fn detection_with_custom_attributes_emits_after_tags_before_body() {
             matched_selections: vec!["selection".to_string()],
             matched_fields: vec![FieldMatch::new("EventID", serde_json::json!(1))],
             event: None,
+            evaluation: None,
         }),
+        enrichment_status: Default::default(),
     };
 
     let actual = serde_json::to_string(&result).unwrap();
@@ -360,5 +382,42 @@ fn detection_with_custom_attributes_emits_after_tags_before_body() {
     assert_eq!(
         actual, expected,
         "Custom-attributes detection ordering drift. If intentional, update this test."
+    );
+}
+
+/// An absence correlation result carries `absence` after the event fields,
+/// with the missing rules, the interval start, and the deadline.
+#[test]
+fn absence_golden_ndjson_line() {
+    let result = EvaluationResult {
+        header: header("Login without MFA"),
+        body: ResultBody::Correlation(CorrelationBody {
+            correlation_type: CorrelationType::TemporalOrdered,
+            group_key: vec![("user.name".to_string(), "alice".to_string())],
+            aggregated_value: 1.0,
+            timespan_secs: 300,
+            events: None,
+            event_refs: Some(vec![EventRef {
+                timestamp: 1_735_689_600,
+                id: None,
+            }]),
+            event_sources: Some(vec![EventSource {
+                rule: Some("login_success".to_string()),
+                via: None,
+            }]),
+            absence: Some(AbsenceDetail {
+                missing: vec!["mfa_success".to_string()],
+                window_start: 1_735_689_600,
+                deadline: 1_735_689_900,
+            }),
+        }),
+        enrichment_status: Default::default(),
+    };
+
+    let actual = serde_json::to_string(&result).unwrap();
+    let expected = r#"{"rule_title":"Login without MFA","rule_id":"Login without MFA-id","level":"high","tags":["attack.execution","attack.t1059.001"],"correlation_type":"temporal_ordered","group_key":[["user.name","alice"]],"aggregated_value":1.0,"timespan_secs":300,"event_refs":[{"timestamp":1735689600}],"event_sources":[{"rule":"login_success"}],"absence":{"missing":["mfa_success"],"window_start":1735689600,"deadline":1735689900}}"#;
+    assert_eq!(
+        actual, expected,
+        "Absence wire shape drift. If this change is intentional, update this golden and the CHANGELOG."
     );
 }

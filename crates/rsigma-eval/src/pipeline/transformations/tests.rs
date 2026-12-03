@@ -2,7 +2,7 @@ use super::*;
 use crate::pipeline::conditions::ValueMatch;
 use rsigma_parser::{
     ConditionExpr, Detection, DetectionItem, Detections, FieldSpec, LogSource, Modifier,
-    SigmaString,
+    SigmaString, SpecialChar, StringPart,
 };
 
 fn make_test_rule() -> SigmaRule {
@@ -548,6 +548,73 @@ fn test_value_placeholders() {
     }
 }
 
+/// Expand `raw` on an `|expand` item with `vars`, handling only the
+/// placeholders named in `include`, and return the expanded source texts.
+fn expand_with(raw: &str, vars: &[(&str, &str)], include: Option<&[&str]>) -> Vec<String> {
+    let mut rule = make_test_rule();
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![DetectionItem {
+            field: FieldSpec::new(Some("Path".to_string()), vec![Modifier::Expand]),
+            values: vec![SigmaValue::String(SigmaString::new(raw))],
+        }]),
+    );
+    let mut state = PipelineState::default();
+    for (name, value) in vars {
+        state.vars.insert(name.to_string(), vec![value.to_string()]);
+    }
+    let t = Transformation::ValuePlaceholders {
+        allow_unresolved: false,
+        include: include.map(|names| names.iter().map(|n| n.to_string()).collect()),
+        exclude: None,
+    };
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("Expected AllOf");
+    };
+    items[0]
+        .values
+        .iter()
+        .map(|value| match value {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_value_ending_in_a_backslash_does_not_escape_what_follows() {
+    let expanded = expand_with("%dir%*", &[("dir", r"C:\Windows\")], None);
+    assert_eq!(expanded, [r"C:\Windows\\*"]);
+    let parsed = SigmaString::new(&expanded[0]);
+    assert_eq!(
+        parsed.parts,
+        [
+            StringPart::Plain(r"C:\Windows\".to_string()),
+            StringPart::Special(SpecialChar::WildcardMulti)
+        ]
+    );
+
+    let expanded = expand_with("%dir%%glob%", &[("dir", r"a\"), ("glob", "*")], None);
+    assert!(
+        SigmaString::new(&expanded[0]).contains_wildcards(),
+        "{expanded:?}"
+    );
+
+    let expanded = expand_with("%dir%%user%", &[("dir", r"a\")], Some(&["dir"]));
+    assert_eq!(expanded, [r"a\\%user%"]);
+    assert_eq!(
+        SigmaString::new(&expanded[0]).expand_placeholders(),
+        ["user"]
+    );
+
+    let expanded = expand_with(r"%dir%\*", &[("dir", r"a\")], None);
+    assert_eq!(
+        SigmaString::new(&expanded[0]).parts,
+        [StringPart::Plain(r"a\*".to_string())]
+    );
+}
+
 #[test]
 fn empty_placeholder_expansion_matches_nothing() {
     let mut named = HashMap::new();
@@ -739,6 +806,65 @@ fn test_hashes_fields_decomposition() {
     assert_eq!(single_item(&groups[1]), ("FileMD5", vec!["def456", "0011"]));
 }
 
+/// The detection a `Hashes` item with `modifiers` becomes, and the modifiers
+/// of each per-algorithm item in it.
+fn split_hashes(modifiers: &[Modifier]) -> (Detection, Vec<Vec<Modifier>>) {
+    let mut rule = make_test_rule();
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![DetectionItem {
+            field: FieldSpec::new(Some("Hashes".to_string()), modifiers.to_vec()),
+            values: ["MD5=aa", "SHA1=bb", "MD5=cc"]
+                .iter()
+                .map(|v| SigmaValue::String(SigmaString::new(v)))
+                .collect(),
+        }]),
+    );
+    let mut state = PipelineState::default();
+    hashes_transformation(&["SHA1", "MD5"], "File")
+        .apply(&mut rule, &mut state, &[], &[], false)
+        .unwrap();
+    let detection = rule.detection.named.remove("selection").unwrap();
+    let (Detection::AnyOf(groups) | Detection::And(groups)) = &detection else {
+        panic!("expected a group over hash fields, got {detection:?}");
+    };
+    let item_modifiers = groups
+        .iter()
+        .map(|group| match group {
+            Detection::AllOf(items) => items[0].field.modifiers.clone(),
+            other => panic!("expected AllOf, got {other:?}"),
+        })
+        .collect();
+    (detection, item_modifiers)
+}
+
+#[test]
+fn test_hashes_fields_keeps_the_item_logic() {
+    use Modifier::{All, Cased, Contains, Neq};
+
+    let (detection, modifiers) = split_hashes(&[Contains]);
+    assert!(matches!(detection, Detection::AnyOf(_)));
+    assert_eq!(modifiers, vec![vec![], vec![]]);
+
+    // not (md5 or sha1) is (not md5) and (not sha1).
+    let (detection, modifiers) = split_hashes(&[Contains, Neq]);
+    assert!(matches!(detection, Detection::And(_)));
+    assert_eq!(modifiers, vec![vec![Neq], vec![Neq]]);
+
+    // Every value must match; `all` stays only where a field has several.
+    let (detection, modifiers) = split_hashes(&[Contains, All]);
+    assert!(matches!(detection, Detection::And(_)));
+    assert_eq!(modifiers, vec![vec![All], vec![]]);
+
+    // not (md5 and sha1) is (not md5) or (not sha1).
+    let (detection, modifiers) = split_hashes(&[Contains, All, Neq]);
+    assert!(matches!(detection, Detection::AnyOf(_)));
+    assert_eq!(modifiers, vec![vec![All, Neq], vec![Neq]]);
+
+    let (_, modifiers) = split_hashes(&[Cased]);
+    assert_eq!(modifiers, vec![vec![Cased], vec![Cased]]);
+}
+
 #[test]
 fn test_hashes_fields_infers_algorithm_from_length_and_strips_wildcards() {
     let md5 = "0123456789abcdef0123456789abcdef";
@@ -889,6 +1015,116 @@ fn test_convert_type_string_to_int() {
         assert!(matches!(items[0].values[0], SigmaValue::Integer(4688)));
     } else {
         panic!("Expected AllOf");
+    }
+}
+
+fn convert(
+    target_type: &str,
+    field: FieldSpec,
+    values: Vec<SigmaValue>,
+) -> Result<Vec<SigmaValue>> {
+    let mut rule = make_test_rule();
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![DetectionItem { field, values }]),
+    );
+    let t = Transformation::ConvertType {
+        target_type: target_type.to_string(),
+    };
+    t.apply(&mut rule, &mut PipelineState::default(), &[], &[], false)?;
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("expected AllOf");
+    };
+    Ok(items[0].values.clone())
+}
+
+fn plain_field(name: &str) -> FieldSpec {
+    FieldSpec::new(Some(name.to_string()), vec![])
+}
+
+#[test]
+fn test_convert_type_num() {
+    let values = convert(
+        "num",
+        plain_field("EventID"),
+        vec![
+            SigmaValue::String(SigmaString::new("4688")),
+            SigmaValue::String(SigmaString::new(" 4.5 ")),
+            SigmaValue::Integer(7),
+            SigmaValue::Null,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        values,
+        vec![
+            SigmaValue::Integer(4688),
+            SigmaValue::Float(4.5),
+            SigmaValue::Integer(7),
+            SigmaValue::Null,
+        ]
+    );
+}
+
+#[test]
+fn test_convert_type_rejects_unconvertible_values() {
+    for (target, value) in [
+        ("num", SigmaValue::String(SigmaString::new("foo"))),
+        ("num", SigmaValue::String(SigmaString::new("4*"))),
+        ("num", SigmaValue::Bool(true)),
+        ("int", SigmaValue::String(SigmaString::new("4.5"))),
+        ("float", SigmaValue::String(SigmaString::new("x"))),
+        ("bool", SigmaValue::String(SigmaString::new("maybe"))),
+    ] {
+        let err = convert(target, plain_field("F"), vec![value.clone()])
+            .expect_err("unconvertible value should be rejected");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("can't be converted") && msg.contains(target) && msg.contains("Test Rule"),
+            "{target} {value:?}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn test_convert_type_skips_typed_values() {
+    for (modifier, value) in [
+        (Modifier::Re, SigmaValue::from_raw_string("^a.*$")),
+        (
+            Modifier::Cidr,
+            SigmaValue::String(SigmaString::new("10.0.0.0/8")),
+        ),
+        (
+            Modifier::FieldRef,
+            SigmaValue::String(SigmaString::new("Other")),
+        ),
+        (Modifier::Exists, SigmaValue::Bool(true)),
+    ] {
+        let field = FieldSpec::new(Some("F".to_string()), vec![modifier]);
+        let values = convert("num", field, vec![value.clone()]).unwrap();
+        assert_eq!(values, vec![value]);
+    }
+}
+
+#[test]
+fn parse_convert_type_target_type() {
+    use crate::pipeline::parse_pipeline;
+
+    let pipeline = |target: &str| {
+        parse_pipeline(&format!(
+            "name: t\ntransformations:\n  - type: convert_type\n{target}"
+        ))
+    };
+    let Transformation::ConvertType { target_type } =
+        &pipeline("").unwrap().transformations[0].transformation
+    else {
+        panic!("expected ConvertType");
+    };
+    assert_eq!(target_type, "str");
+    assert!(pipeline("    target_type: num\n").is_ok());
+    for bad in ["    target_type: number\n", "    target_type: 5\n"] {
+        let err = pipeline(bad).expect_err("invalid target_type should be rejected");
+        assert!(format!("{err}").contains("target_type"), "{err}");
     }
 }
 
@@ -1055,6 +1291,93 @@ fn test_case_transformation_upper() {
         if let SigmaValue::String(s) = &items[1].values[0] {
             assert_eq!(s.original, "\\CMD.EXE");
         }
+    }
+}
+
+/// A rule with one plain item and one `re`, `cidr`, and `fieldref` item.
+fn make_typed_value_rule() -> SigmaRule {
+    let mut rule = make_test_rule();
+    let item = |field: &str, modifiers: Vec<Modifier>, value: SigmaValue| DetectionItem {
+        field: FieldSpec::new(Some(field.to_string()), modifiers),
+        values: vec![value],
+    };
+    rule.detection.named.insert(
+        "selection".to_string(),
+        Detection::AllOf(vec![
+            item(
+                "CommandLine",
+                vec![],
+                SigmaValue::String(SigmaString::new("run 10")),
+            ),
+            item(
+                "CommandLine",
+                vec![Modifier::Re],
+                SigmaValue::from_raw_string(r"^run \d+$"),
+            ),
+            item(
+                "SourceIp",
+                vec![Modifier::Cidr],
+                SigmaValue::String(SigmaString::new("10.0.0.0/8")),
+            ),
+            item(
+                "User",
+                vec![Modifier::FieldRef],
+                SigmaValue::String(SigmaString::new("run")),
+            ),
+        ]),
+    );
+    rule
+}
+
+fn item_strings(rule: &SigmaRule) -> Vec<String> {
+    let Detection::AllOf(items) = &rule.detection.named["selection"] else {
+        panic!("expected AllOf");
+    };
+    items
+        .iter()
+        .map(|item| match &item.values[0] {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("expected a string value, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn test_string_value_transformations_skip_typed_values() {
+    let typed = [r"^run \d+$", "10.0.0.0/8", "run"];
+    let cases = [
+        (
+            Transformation::CaseTransformation {
+                case_type: "upper".to_string(),
+            },
+            "RUN 10",
+        ),
+        (
+            Transformation::ReplaceString {
+                regex: "run|10|d".to_string(),
+                replacement: "x".to_string(),
+                skip_special: false,
+                interpret_special: false,
+            },
+            "x x",
+        ),
+        (
+            Transformation::MapString {
+                mapping: [r"^run \d+$", "10.0.0.0/8", "run", "run 10"]
+                    .into_iter()
+                    .map(|k| (k.to_string(), vec!["mapped".to_string()]))
+                    .collect(),
+            },
+            "mapped",
+        ),
+    ];
+    for (t, plain) in cases {
+        let mut rule = make_typed_value_rule();
+        let mut state = PipelineState::default();
+        t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+        let values = item_strings(&rule);
+        assert_eq!(values[0], plain, "{t:?} should rewrite the plain value");
+        assert_eq!(values[1..], typed, "{t:?} should leave typed values alone");
     }
 }
 
@@ -2210,4 +2533,225 @@ transformations:
             "error should name the offending field: {err}"
         );
     }
+}
+
+fn added_items(rule: &SigmaRule, name: &str) -> Vec<DetectionItem> {
+    match rule.detection.named.get(name) {
+        Some(Detection::AllOf(items)) => items.clone(),
+        other => panic!("expected AllOf detection '{name}', got: {other:?}"),
+    }
+}
+
+#[test]
+fn test_add_condition_splits_modifier_key() {
+    let mut rule = make_test_rule();
+    let mut state = PipelineState::default();
+    let mut conds = HashMap::new();
+    conds.insert(
+        "IpAddress|cidr".to_string(),
+        vec![SigmaValue::String(SigmaString::new("209.0.0.0/16"))],
+    );
+    let t = Transformation::AddCondition {
+        conditions: conds,
+        field_refs: HashMap::new(),
+        negated: true,
+        prepend: false,
+        name: Some("exclusion_range".to_string()),
+        template: false,
+    };
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+
+    let items = added_items(&rule, "exclusion_range");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].field.name.as_deref(), Some("IpAddress"));
+    assert_eq!(items[0].field.modifiers, vec![Modifier::Cidr]);
+    assert_eq!(
+        items[0].values,
+        vec![SigmaValue::String(SigmaString::new("209.0.0.0/16"))]
+    );
+}
+
+#[test]
+fn test_add_condition_template_keeps_regex_raw() {
+    let mut rule = make_test_rule();
+    rule.logsource.service = Some("sshd".to_string());
+    let mut state = PipelineState::default();
+    let mut conds = HashMap::new();
+    conds.insert(
+        "Path|re".to_string(),
+        vec![SigmaValue::from_raw_string("^/var/log/$service/.*")],
+    );
+    conds.insert(
+        "Image|endswith".to_string(),
+        vec![SigmaValue::String(SigmaString::new("*\\$product.exe"))],
+    );
+    let t = Transformation::AddCondition {
+        conditions: conds,
+        field_refs: HashMap::new(),
+        negated: false,
+        prepend: false,
+        name: Some("templated".to_string()),
+        template: true,
+    };
+    t.apply(&mut rule, &mut state, &[], &[], false).unwrap();
+
+    let items = added_items(&rule, "templated");
+    let path = items
+        .iter()
+        .find(|i| i.field.name.as_deref() == Some("Path"))
+        .unwrap();
+    assert_eq!(path.field.modifiers, vec![Modifier::Re]);
+    assert_eq!(
+        path.values,
+        vec![SigmaValue::from_raw_string("^/var/log/sshd/.*")]
+    );
+    let image = items
+        .iter()
+        .find(|i| i.field.name.as_deref() == Some("Image"))
+        .unwrap();
+    assert_eq!(image.field.modifiers, vec![Modifier::EndsWith]);
+    assert_eq!(
+        image.values,
+        vec![SigmaValue::String(SigmaString::new("*\\windows.exe"))]
+    );
+}
+
+#[test]
+fn parse_add_condition_with_modifier_keys() {
+    use crate::pipeline::parse_pipeline;
+
+    let yaml = r#"
+name: t
+priority: 1
+transformations:
+  - id: add_modifiers
+    type: add_condition
+    conditions:
+      CommandLine|contains|all: ['-enc', '*bypass*']
+      Path|re: 'C:\\Users\\.*\.exe'
+"#;
+    let pipeline = parse_pipeline(yaml).unwrap();
+    let Transformation::AddCondition { conditions, .. } =
+        &pipeline.transformations[0].transformation
+    else {
+        panic!("expected AddCondition");
+    };
+    assert_eq!(
+        conditions.get("CommandLine|contains|all").unwrap(),
+        &vec![
+            SigmaValue::String(SigmaString::new("-enc")),
+            SigmaValue::String(SigmaString::new("*bypass*")),
+        ]
+    );
+    // A regex keeps `*` and `?` literal instead of parsing them as wildcards.
+    assert_eq!(
+        conditions.get("Path|re").unwrap(),
+        &vec![SigmaValue::from_raw_string(r"C:\\Users\\.*\.exe")]
+    );
+}
+
+#[test]
+fn parse_add_condition_rejects_invalid_modifier() {
+    use crate::pipeline::parse_pipeline;
+
+    for key in ["IpAddress|cidrr", "User|not"] {
+        let yaml = format!(
+            r#"
+name: t
+priority: 1
+transformations:
+  - id: add_invalid
+    type: add_condition
+    conditions:
+      {key}: value
+"#
+        );
+        let err = parse_pipeline(&yaml).expect_err("invalid modifier should be rejected");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("add_condition") && msg.contains(key),
+            "error should name the offending key: {err}"
+        );
+    }
+}
+
+#[test]
+fn field_name_mapping_branches_are_capped_per_rule() {
+    // 12 items with 2 alternatives each give 4096 branches per selection, at
+    // the per-selection cap. Four selections fit the per-rule cap, five do
+    // not.
+    let mapping: HashMap<String, Vec<String>> = (0..12)
+        .map(|i| (format!("F{i}"), vec![format!("a{i}"), format!("b{i}")]))
+        .collect();
+    let rule_with = |selections: usize| {
+        let mut yaml =
+            String::from("title: Many Selections\nlogsource:\n  product: windows\ndetection:\n");
+        for s in 0..selections {
+            yaml.push_str(&format!("  sel{s}:\n"));
+            for i in 0..12 {
+                yaml.push_str(&format!("    F{i}: v{s}\n"));
+            }
+        }
+        yaml.push_str("  condition: 1 of sel*\n");
+        rsigma_parser::parse_sigma_yaml(&yaml)
+            .unwrap()
+            .rules
+            .remove(0)
+    };
+    let transformation = Transformation::FieldNameMapping { mapping };
+
+    let mut fits = rule_with(4);
+    transformation
+        .apply(&mut fits, &mut PipelineState::default(), &[], &[], false)
+        .unwrap();
+
+    let mut over = rule_with(5);
+    let message = transformation
+        .apply(&mut over, &mut PipelineState::default(), &[], &[], false)
+        .expect_err("five selections exceed the per-rule cap")
+        .to_string();
+    assert!(message.contains("16384"), "{message}");
+    assert!(message.contains("Many Selections"), "{message}");
+}
+
+#[test]
+fn placeholder_values_are_capped_per_rule() {
+    let rule_with = |values: usize| {
+        let mut yaml = String::from(
+            "title: Many Placeholders\nlogsource:\n  product: windows\ndetection:\n  sel:\n    User|expand:\n",
+        );
+        for _ in 0..values {
+            yaml.push_str("      - '%big%'\n");
+        }
+        yaml.push_str("  condition: sel\n");
+        rsigma_parser::parse_sigma_yaml(&yaml)
+            .unwrap()
+            .rules
+            .remove(0)
+    };
+    let mut state = PipelineState::default();
+    state.vars.insert(
+        "big".to_string(),
+        (0..MAX_PLACEHOLDER_COMBINATIONS)
+            .map(|i| format!("user{i}"))
+            .collect(),
+    );
+    let transformation = Transformation::ValuePlaceholders {
+        allow_unresolved: false,
+        include: None,
+        exclude: None,
+    };
+
+    let mut fits = rule_with(16);
+    transformation
+        .apply(&mut fits, &mut state, &[], &[], false)
+        .unwrap();
+
+    let mut over = rule_with(17);
+    let message = transformation
+        .apply(&mut over, &mut state, &[], &[], false)
+        .expect_err("17 full expansions exceed the per-rule cap")
+        .to_string();
+    assert!(message.contains("65536"), "{message}");
+    assert!(message.contains("Many Placeholders"), "{message}");
 }

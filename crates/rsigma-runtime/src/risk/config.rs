@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -202,6 +203,8 @@ pub enum RiskConfigError {
     /// An `incident` block set neither `score_threshold` nor
     /// `tactic_count_threshold`.
     NoThreshold,
+    /// An `incident` value is out of range.
+    Incident(String),
     /// A `nats_subject` misuses the `{tenant}` token.
     NatsSubject(String),
 }
@@ -227,6 +230,7 @@ impl std::fmt::Display for RiskConfigError {
                 "incident is configured but neither score_threshold nor \
                  tactic_count_threshold is set; set at least one"
             ),
+            RiskConfigError::Incident(message) => write!(f, "incident.{message}"),
             RiskConfigError::NatsSubject(message) => write!(f, "nats_subject: {message}"),
         }
     }
@@ -245,14 +249,23 @@ pub fn load_risk_file(path: &Path) -> Result<RiskFile, RiskConfigError> {
 ///
 /// Convenience over [`load_risk_file`] for in-memory inputs (tests and
 /// fuzzing): deserializes then runs the same validation [`build_risk_layer`]
-/// performs.
+/// performs, with no enrichers configured.
 pub fn parse_risk_config(text: &str) -> Result<RiskLayer, RiskConfigError> {
     let file: RiskFile = yaml_serde::from_str(text).map_err(RiskConfigError::Yaml)?;
-    build_risk_layer(file)
+    build_risk_layer(file, Arc::default())
 }
 
 /// Validate a parsed file into a runnable [`RiskLayer`].
-pub fn build_risk_layer(file: RiskFile) -> Result<RiskLayer, RiskConfigError> {
+///
+/// `enrichment_fields` maps each enricher's `inject_field` path to its id
+/// ([`EnrichmentPipeline::enrichment_fields`](crate::EnrichmentPipeline::enrichment_fields)),
+/// empty when no enrichers are configured. An object selector that reads
+/// the field of an enricher the result's `enrichment_status` lists yields
+/// no risk object for that result.
+pub fn build_risk_layer(
+    file: RiskFile,
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+) -> Result<RiskLayer, RiskConfigError> {
     let scope = match file.scope {
         Some(s) => {
             let tenants = s
@@ -315,6 +328,7 @@ pub fn build_risk_layer(file: RiskFile) -> Result<RiskLayer, RiskConfigError> {
         file.emit_risk_events,
         file.nats_subject,
         incident,
+        enrichment_fields,
     ))
 }
 
@@ -327,6 +341,20 @@ const DEFAULT_COOLDOWN: Duration = Duration::from_secs(3600);
 fn build_incident_config(file: IncidentFile) -> Result<IncidentConfig, RiskConfigError> {
     if file.score_threshold.is_none() && file.tactic_count_threshold.is_none() {
         return Err(RiskConfigError::NoThreshold);
+    }
+    if let Some(threshold) = file.tactic_count_threshold
+        && !(1..=super::tactics::COUNT as u64).contains(&threshold)
+    {
+        return Err(RiskConfigError::Incident(format!(
+            "tactic_count_threshold must be between 1 and {} (the number of ATT&CK tactics)",
+            super::tactics::COUNT
+        )));
+    }
+    let window = file.window.unwrap_or(DEFAULT_WINDOW);
+    if window.as_secs() == 0 {
+        return Err(RiskConfigError::Incident(
+            "window must be at least 1s".to_string(),
+        ));
     }
     let include = match file.include {
         IncludeLabel::Refs => IncludeMode::Refs,
@@ -346,8 +374,13 @@ fn build_incident_config(file: IncidentFile) -> Result<IncidentConfig, RiskConfi
             .unwrap_or(defaults.max_results_per_incident),
         max_open_entities_per_tenant: None,
     };
+    if caps.max_open_entities == 0 {
+        return Err(RiskConfigError::Incident(
+            "caps.max_open_entities must be at least 1".to_string(),
+        ));
+    }
     Ok(IncidentConfig {
-        window: file.window.unwrap_or(DEFAULT_WINDOW),
+        window,
         score_threshold: file.score_threshold,
         tactic_count_threshold: file.tactic_count_threshold,
         cooldown: file.cooldown.unwrap_or(DEFAULT_COOLDOWN),
@@ -380,6 +413,26 @@ mod humantime_opt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subject_overrides_must_be_literal() {
+        for subject in ["risk.*", "risk.>", "risk..events", "risk events"] {
+            for yaml in [
+                format!(
+                    "objects:\n  - type: user\n    selector: enrichment.user\nnats_subject: '{subject}'\n"
+                ),
+                format!(
+                    "objects:\n  - type: user\n    selector: enrichment.user\nincident:\n  score_threshold: 10\n  nats_subject: '{subject}'\n"
+                ),
+            ] {
+                let error = parse_risk_config(&yaml).err();
+                assert!(
+                    matches!(error, Some(RiskConfigError::NatsSubject(_))),
+                    "{yaml}: {error:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn minimal_config_builds() {
@@ -472,6 +525,41 @@ nats_subject: risk.events
                 "{key}: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn out_of_range_incident_values_are_rejected() {
+        let base = "objects:\n  - type: user\n    selector: enrichment.user\nincident:\n";
+        let cases = [
+            (
+                "  tactic_count_threshold: 0\n",
+                "incident.tactic_count_threshold",
+            ),
+            (
+                "  tactic_count_threshold: 15\n",
+                "incident.tactic_count_threshold",
+            ),
+            (
+                "  score_threshold: 10\n  window: 500ms\n",
+                "incident.window",
+            ),
+            (
+                "  score_threshold: 10\n  caps:\n    max_open_entities: 0\n",
+                "incident.caps.max_open_entities",
+            ),
+        ];
+        for (incident, field) in cases {
+            let err = parse_risk_config(&format!("{base}{incident}")).unwrap_err();
+            assert!(
+                matches!(err, RiskConfigError::Incident(_)),
+                "{field}: {err}"
+            );
+            assert!(err.to_string().starts_with(field), "{field}: {err}");
+        }
+        parse_risk_config(&format!(
+            "{base}  tactic_count_threshold: 14\n  window: 1s\n"
+        ))
+        .unwrap();
     }
 
     #[test]

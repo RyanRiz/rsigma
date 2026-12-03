@@ -78,7 +78,7 @@ pub struct EvaluateInput {
 impl RsigmaMcp {
     /// Evaluate JSON events against Sigma rules (detections and correlations).
     #[tool(
-        description = "Evaluate JSON events against Sigma rules and return matches. Detection-only rules use the stateless engine; collections with correlations use the stateful correlation engine. Provide exactly one of inline `yaml`, a file/directory `path`, a named `ruleset`, or several `rulesets` from the server's configuration; events via an inline `events` JSON array or an NDJSON `events_path`. Optional `pipelines` and `match_detail` (off/summary/full)."
+        description = "Evaluate JSON events against Sigma rules and return matches. Detection-only rules use the stateless engine; collections with correlations use the stateful correlation engine. Provide exactly one of inline `yaml`, a file/directory `path`, a named `ruleset`, or several `rulesets` from the server's configuration; events via an inline `events` JSON array or an NDJSON `events_path`. Optional `pipelines` and `match_detail` (off/summary/full). Results fired at the end of input, such as an absence correlation that reached its deadline, carry `event_index: null`."
     )]
     async fn evaluate_events(
         &self,
@@ -129,35 +129,123 @@ impl RsigmaMcp {
         let mut ruleset_matches: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
         let mut ruleset_summary: Option<Vec<Value>> = None;
+        let mut placeholder_rules: Vec<rsigma_eval::RuntimePlaceholderRule> = Vec::new();
 
         let json_events: Vec<JsonEvent> = events.iter().map(JsonEvent::borrow).collect();
         let refs: Vec<&JsonEvent> = json_events.iter().collect();
 
-        let batches: Vec<Vec<EvaluationResult>> = if let Some(names) = &input.rulesets {
-            let mut units = Vec::new();
-            let mut stats = Vec::new();
-            for name in names {
-                let (collection, spec_pipelines) = self.resolve_ruleset(name)?;
+        let batches: Vec<(Option<usize>, Vec<EvaluationResult>)> =
+            if let Some(names) = &input.rulesets {
+                let mut units = Vec::new();
+                let mut stats = Vec::new();
+                for name in names {
+                    let (collection, spec_pipelines) = self.resolve_ruleset(name)?;
+                    let pipeline_specs = if input.pipelines.is_empty() {
+                        spec_pipelines
+                    } else {
+                        input.pipelines.clone()
+                    };
+                    let pipelines = self.load_pipelines(&pipeline_specs)?;
+                    let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
+                    let detection_rules = collection.rules.len();
+                    let correlation_rules = collection.correlations.len();
+                    let engine = if collection.correlations.is_empty() {
+                        let mut engine = Engine::new();
+                        engine.set_match_detail(detail);
+                        engine.set_include_event(retain_event);
+                        for pipeline in &pipelines {
+                            engine.add_pipeline(pipeline.clone());
+                        }
+                        engine
+                            .add_collection(&collection)
+                            .map_err(|e| invalid(format!("rule compile error: {e}")))?;
+                        UnitEngine::Detection(Box::new(engine))
+                    } else {
+                        let mut config = CorrelationConfig {
+                            emit_detections: input.emit_detections,
+                            ..Default::default()
+                        };
+                        if !input.timestamp_fields.is_empty() {
+                            let mut fields = input.timestamp_fields.clone();
+                            fields.extend(config.timestamp_fields);
+                            config.timestamp_fields = fields;
+                        }
+                        let mut engine = CorrelationEngine::new(config);
+                        engine.set_match_detail(detail);
+                        engine.set_include_event(retain_event);
+                        for pipeline in &pipelines {
+                            engine.add_pipeline(pipeline.clone());
+                        }
+                        engine
+                            .add_collection(&collection)
+                            .map_err(|e| invalid(format!("rule compile error: {e}")))?;
+                        UnitEngine::Correlation(Box::new(engine))
+                    };
+                    placeholder_rules.extend(engine.rules_with_runtime_placeholders());
+                    stats.push((name.clone(), detection_rules, correlation_rules));
+                    units.push(RulesetUnit {
+                        name: std::sync::Arc::from(name.as_str()),
+                        when_schemas: Vec::new(),
+                        tenants: Vec::new(),
+                        engine,
+                        field_set,
+                    });
+                }
+                let mut engines = RulesetEngines::new(units, None)
+                    .map_err(|e| invalid(format!("ruleset setup error: {e}")))?;
+                let per_event = engines.process_batch(&refs);
+                let mut batches: Vec<(Option<usize>, Vec<EvaluationResult>)> = per_event
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, batch)| (Some(idx), batch))
+                    .collect();
+                let finalized = engines.finalize();
+                if !finalized.is_empty() {
+                    batches.push((None, finalized));
+                }
+                ruleset_summary = Some(
+                    stats
+                        .into_iter()
+                        .map(|(name, detection_rules, correlation_rules)| {
+                            json!({
+                                "name": name,
+                                "detection_rules": detection_rules,
+                                "correlation_rules": correlation_rules,
+                                "matches": 0,
+                            })
+                        })
+                        .collect(),
+                );
+                batches
+            } else {
+                let (collection, ruleset_pipelines) = self.load_collection(
+                    input.yaml.as_deref(),
+                    input.path.as_deref(),
+                    input.ruleset.as_deref(),
+                )?;
                 let pipeline_specs = if input.pipelines.is_empty() {
-                    spec_pipelines
+                    ruleset_pipelines
                 } else {
-                    input.pipelines.clone()
+                    input.pipelines
                 };
                 let pipelines = self.load_pipelines(&pipeline_specs)?;
-                let field_set = RuleFieldSet::collect(&collection, &pipelines, true);
-                let detection_rules = collection.rules.len();
-                let correlation_rules = collection.correlations.len();
-                let engine = if collection.correlations.is_empty() {
+                if collection.correlations.is_empty() {
                     let mut engine = Engine::new();
                     engine.set_match_detail(detail);
                     engine.set_include_event(retain_event);
-                    for pipeline in &pipelines {
-                        engine.add_pipeline(pipeline.clone());
+                    for p in &pipelines {
+                        engine.add_pipeline(p.clone());
                     }
                     engine
                         .add_collection(&collection)
                         .map_err(|e| invalid(format!("rule compile error: {e}")))?;
-                    UnitEngine::Detection(Box::new(engine))
+                    placeholder_rules = engine.rules_with_runtime_placeholders();
+                    engine
+                        .evaluate_batch(&refs)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, batch)| (Some(idx), batch))
+                        .collect()
                 } else {
                     let mut config = CorrelationConfig {
                         emit_detections: input.emit_detections,
@@ -171,91 +259,32 @@ impl RsigmaMcp {
                     let mut engine = CorrelationEngine::new(config);
                     engine.set_match_detail(detail);
                     engine.set_include_event(retain_event);
-                    for pipeline in &pipelines {
-                        engine.add_pipeline(pipeline.clone());
+                    for p in &pipelines {
+                        engine.add_pipeline(p.clone());
                     }
                     engine
                         .add_collection(&collection)
                         .map_err(|e| invalid(format!("rule compile error: {e}")))?;
-                    UnitEngine::Correlation(Box::new(engine))
-                };
-                stats.push((name.clone(), detection_rules, correlation_rules));
-                units.push(RulesetUnit {
-                    name: std::sync::Arc::from(name.as_str()),
-                    when_schemas: Vec::new(),
-                    tenants: Vec::new(),
-                    engine,
-                    field_set,
-                });
-            }
-            let mut engines = RulesetEngines::new(units, None)
-                .map_err(|e| invalid(format!("ruleset setup error: {e}")))?;
-            let batches = engines.process_batch(&refs);
-            ruleset_summary = Some(
-                stats
-                    .into_iter()
-                    .map(|(name, detection_rules, correlation_rules)| {
-                        json!({
-                            "name": name,
-                            "detection_rules": detection_rules,
-                            "correlation_rules": correlation_rules,
-                            "matches": 0,
-                        })
-                    })
-                    .collect(),
-            );
-            batches
-        } else {
-            let (collection, ruleset_pipelines) = self.load_collection(
-                input.yaml.as_deref(),
-                input.path.as_deref(),
-                input.ruleset.as_deref(),
-            )?;
-            let pipeline_specs = if input.pipelines.is_empty() {
-                ruleset_pipelines
-            } else {
-                input.pipelines
+                    placeholder_rules = engine.rules_with_runtime_placeholders();
+                    let per_event: Vec<Vec<EvaluationResult>> = engine
+                        .process_batch(&refs)
+                        .into_iter()
+                        .map(|pr| pr.to_vec())
+                        .collect();
+                    let mut batches: Vec<(Option<usize>, Vec<EvaluationResult>)> = per_event
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, batch)| (Some(idx), batch))
+                        .collect();
+                    let finalized = engine.finalize();
+                    if !finalized.is_empty() {
+                        batches.push((None, finalized));
+                    }
+                    batches
+                }
             };
-            let pipelines = self.load_pipelines(&pipeline_specs)?;
-            if collection.correlations.is_empty() {
-                let mut engine = Engine::new();
-                engine.set_match_detail(detail);
-                engine.set_include_event(retain_event);
-                for p in &pipelines {
-                    engine.add_pipeline(p.clone());
-                }
-                engine
-                    .add_collection(&collection)
-                    .map_err(|e| invalid(format!("rule compile error: {e}")))?;
-                engine.evaluate_batch(&refs)
-            } else {
-                let mut config = CorrelationConfig {
-                    emit_detections: input.emit_detections,
-                    ..Default::default()
-                };
-                if !input.timestamp_fields.is_empty() {
-                    let mut fields = input.timestamp_fields.clone();
-                    fields.extend(config.timestamp_fields);
-                    config.timestamp_fields = fields;
-                }
-                let mut engine = CorrelationEngine::new(config);
-                engine.set_match_detail(detail);
-                engine.set_include_event(retain_event);
-                for p in &pipelines {
-                    engine.add_pipeline(p.clone());
-                }
-                engine
-                    .add_collection(&collection)
-                    .map_err(|e| invalid(format!("rule compile error: {e}")))?;
-                engine
-                    .process_batch(&refs)
-                    .into_iter()
-                    .map(|pr| pr.to_vec())
-                    .collect()
-            }
-        };
 
-        for (idx, mut per_event) in batches.into_iter().enumerate() {
+        for (event_index, mut per_event) in batches {
             if let Some(pipeline) = &enrichment {
                 pipeline.run(&mut per_event).await;
             }
@@ -273,10 +302,23 @@ impl RsigmaMcp {
                 if let Some(name) = &r.header.ruleset {
                     *ruleset_matches.entry(name.to_string()).or_default() += 1;
                 }
-                results.push(json!({ "event_index": idx, "result": to_value(r) }));
+                results.push(json!({ "event_index": event_index, "result": to_value(r) }));
             }
         }
 
+        let warnings: Vec<Value> = rsigma_eval::RuntimePlaceholderRule::merge([placeholder_rules])
+            .iter()
+            .map(|rule| {
+                json!({
+                    "rule_title": rule.title,
+                    "rule_id": rule.id,
+                    "warning": format!(
+                        "fills {} from event fields at match time; an event without those fields does not match the item. Define them with a value_placeholders pipeline to use fixed values.",
+                        rsigma_eval::error::format_placeholders(&rule.placeholders)
+                    ),
+                })
+            })
+            .collect();
         let mut envelope = json!({
             "ok": true,
             "summary": {
@@ -286,6 +328,7 @@ impl RsigmaMcp {
                 "enriched": enrichment.is_some(),
             },
             "results": results,
+            "warnings": warnings,
         });
         if let Some(mut summary) = ruleset_summary {
             for entry in &mut summary {
@@ -406,6 +449,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evaluate_events_warns_about_runtime_placeholders() {
+        let rule = "title: Known\nid: k-1\nlogsource: {category: test}\ndetection:\n  selection:\n    EventID: 1\n  filter:\n    Host|contains|expand: '%known%'\n  condition: selection and not filter\n";
+        let v = handler()
+            .run_evaluate_events(EvaluateInput {
+                yaml: Some(rule.to_string()),
+                path: None,
+                ruleset: None,
+                rulesets: None,
+                events: Some(vec![
+                    json!({ "EventID": 1, "Host": "dc1" }),
+                    json!({ "EventID": 1, "Host": "dc1", "known": "dc1" }),
+                ]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: None,
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v["summary"]["detection_matches"], 1, "{v}");
+        assert_eq!(v["warnings"][0]["rule_title"], "Known");
+        assert_eq!(v["warnings"][0]["rule_id"], "k-1");
+        assert!(
+            v["warnings"][0]["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("fills %known% from event fields at match time"),
+            "{v}"
+        );
+        let plain = handler()
+            .run_evaluate_events(EvaluateInput {
+                yaml: Some(VALID_RULE.to_string()),
+                path: None,
+                ruleset: None,
+                rulesets: None,
+                events: Some(vec![json!({ "CommandLine": "x" })]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: None,
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(plain["warnings"], json!([]));
+    }
+
+    #[tokio::test]
     async fn evaluate_events_requires_events() {
         let err = handler()
             .run_evaluate_events(EvaluateInput {
@@ -473,6 +569,54 @@ correlation:
         let emitted = handler().run_evaluate_events(input(true)).await.unwrap();
         assert_eq!(emitted["summary"]["detection_matches"], 2);
         assert_eq!(emitted["summary"]["correlation_matches"], 1);
+    }
+
+    #[test]
+    fn evaluate_events_loads_long_correlation_chain_on_small_stack() {
+        // Each correlation references the one after it in the document.
+        let len = 100_000;
+        let mut yaml = String::from(
+            "title: Base\nname: base\nlogsource:\n    category: test\ndetection:\n    selection:\n        EventID: 1\n    condition: selection\n",
+        );
+        for i in (0..len).rev() {
+            let target = if i == 0 {
+                "base".to_string()
+            } else {
+                format!("c{}", i - 1)
+            };
+            yaml.push_str(&format!(
+                "---\ntitle: C{i}\nname: c{i}\ncorrelation:\n    type: event_count\n    rules: [{target}]\n    group-by: [Host]\n    timespan: 1m\n    condition:\n        gte: 1\n"
+            ));
+        }
+        let input = EvaluateInput {
+            yaml: Some(yaml),
+            path: None,
+            ruleset: None,
+            rulesets: None,
+            events: Some(vec![
+                json!({"EventID": 1, "Host": "h1", "timestamp": "2025-01-01T00:00:00Z"}),
+            ]),
+            events_path: None,
+            pipelines: vec![],
+            match_detail: None,
+            timestamp_fields: vec![],
+            emit_detections: false,
+            enrichers: None,
+            enrichers_path: None,
+        };
+        let v = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(handler().run_evaluate_events(input))
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["ok"], true, "{v}");
     }
 
     #[tokio::test]
@@ -943,5 +1087,117 @@ enrichers:
             .await
             .unwrap_err();
         assert!(format!("{error:?}").contains("unknown ruleset 'nope'"));
+    }
+
+    const ABSENCE_YAML: &str = r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+id: login-without-mfa
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#;
+
+    #[tokio::test]
+    async fn evaluate_events_fires_an_absence_at_the_end_of_input() {
+        let enrichers = r#"
+enrichers:
+  - id: runbook
+    kind: correlation
+    type: template
+    inject_field: runbook_url
+    template: "https://wiki/${correlation.rule.id}"
+"#;
+        let v = handler()
+            .run_evaluate_events(EvaluateInput {
+                yaml: Some(ABSENCE_YAML.to_string()),
+                path: None,
+                ruleset: None,
+                rulesets: None,
+                events: Some(vec![json!({
+                    "@timestamp": 1_735_689_600,
+                    "EventType": "login",
+                    "User": "alice",
+                })]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: Some(enrichers.to_string()),
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["summary"]["correlation_matches"], 1);
+        assert_eq!(v["results"][0]["event_index"], serde_json::Value::Null);
+        assert_eq!(
+            v["results"][0]["result"]["absence"]["missing"][0],
+            "mfa-rule"
+        );
+        assert_eq!(
+            v["results"][0]["result"]["enrichments"]["runbook_url"],
+            "https://wiki/login-without-mfa"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_events_rulesets_fire_an_absence_at_the_end_of_input() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("absence.yml"), ABSENCE_YAML).unwrap();
+        let rulesets = BTreeMap::from([(
+            "absence".to_string(),
+            ruleset_spec(dir.path(), &["absence.yml"], &[]),
+        )]);
+        let v = ruleset_handler(Some(dir.path().to_path_buf()), rulesets)
+            .run_evaluate_events(EvaluateInput {
+                yaml: None,
+                path: None,
+                ruleset: None,
+                rulesets: Some(vec!["absence".to_string()]),
+                events: Some(vec![json!({
+                    "@timestamp": 1_735_689_600,
+                    "EventType": "login",
+                    "User": "alice",
+                })]),
+                events_path: None,
+                pipelines: vec![],
+                match_detail: None,
+                timestamp_fields: vec![],
+                emit_detections: false,
+                enrichers: None,
+                enrichers_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["summary"]["correlation_matches"], 1);
+        assert_eq!(v["results"][0]["event_index"], serde_json::Value::Null);
+        assert_eq!(v["results"][0]["result"]["ruleset"], "absence");
+        assert_eq!(
+            v["results"][0]["result"]["absence"]["missing"][0],
+            "mfa-rule"
+        );
     }
 }

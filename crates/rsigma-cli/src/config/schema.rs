@@ -9,7 +9,7 @@
 //! TLS key password) are deliberately absent: they stay env/flag-only so that
 //! a version-controlled config file never carries secrets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use rsigma_parser::ruleset::RulesetSpec;
@@ -89,11 +89,84 @@ pub(crate) struct RsigmaConfigPartial {
     /// `rsigma backend build` conversion groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub convert: Option<ConvertPartial>,
+    /// Which values came from a project file. Never read from or written to
+    /// YAML.
+    #[serde(skip)]
+    pub origin: ProjectOrigin,
+}
+
+/// The values a project file (`.rsigmarc`, `./rsigma.yaml`) supplied, each
+/// with the directory holding that file. A value from a higher layer clears
+/// the mark, since the merged value then no longer comes from the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectOrigin {
+    /// `eval.output`.
+    pub eval_output: Option<PathBuf>,
+    /// `backtest.findings`.
+    pub backtest_findings: Option<PathBuf>,
+    /// `scorecard.report`.
+    pub scorecard_report: Option<PathBuf>,
+    /// `mcp.lint_config`, whose pipeline files `mcp serve` keeps inside
+    /// the project.
+    pub mcp_lint_config: Option<PathBuf>,
+    /// Named rulesets a project file defined.
+    pub rulesets: BTreeMap<String, PathBuf>,
+}
+
+impl ProjectOrigin {
+    fn merge(self, over: Self, over_config: &RsigmaConfigPartial) -> Self {
+        let pick = |base: Option<PathBuf>, over_root: Option<PathBuf>, set: bool| {
+            if set { over_root } else { base }
+        };
+        let mut rulesets = self.rulesets;
+        for name in over_config.rulesets.iter().flatten().map(|(name, _)| name) {
+            rulesets.remove(name);
+        }
+        rulesets.extend(over.rulesets);
+        Self {
+            eval_output: pick(
+                self.eval_output,
+                over.eval_output,
+                over_config
+                    .eval
+                    .as_ref()
+                    .is_some_and(|e| e.output.is_some()),
+            ),
+            backtest_findings: pick(
+                self.backtest_findings,
+                over.backtest_findings,
+                over_config
+                    .backtest
+                    .as_ref()
+                    .is_some_and(|b| b.findings.is_some()),
+            ),
+            scorecard_report: pick(
+                self.scorecard_report,
+                over.scorecard_report,
+                over_config
+                    .scorecard
+                    .as_ref()
+                    .is_some_and(|s| s.report.is_some()),
+            ),
+            mcp_lint_config: pick(
+                self.mcp_lint_config,
+                over.mcp_lint_config,
+                over_config
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|m| m.lint_config.is_some()),
+            ),
+            rulesets,
+        }
+    }
 }
 
 impl Merge for RsigmaConfigPartial {
-    fn merge(self, over: Self) -> Self {
+    fn merge(mut self, mut over: Self) -> Self {
+        let origin =
+            std::mem::take(&mut self.origin).merge(std::mem::take(&mut over.origin), &over);
         Self {
+            origin,
             version: over.version.or(self.version),
             global: merge_opt(self.global, over.global),
             daemon: merge_opt(self.daemon, over.daemon),
@@ -124,6 +197,10 @@ pub(crate) struct GlobalPartial {
     /// `tsv` (maps to `--output-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
+    /// Let outputs a project file names replace existing files rsigma did
+    /// not write. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_project_overwrite: Option<bool>,
 }
 
 impl Merge for GlobalPartial {
@@ -132,6 +209,9 @@ impl Merge for GlobalPartial {
             log_format: over.log_format.or(self.log_format),
             color: over.color.or(self.color),
             output_format: over.output_format.or(self.output_format),
+            allow_project_overwrite: over
+                .allow_project_overwrite
+                .or(self.allow_project_overwrite),
         }
     }
 }
@@ -277,6 +357,10 @@ pub(crate) struct TenantQuotasPartial {
     pub inhibition_sources: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_sessions: Option<usize>,
+    /// Bytes of completed capture bundles one tenant may hold in the spool.
+    /// Over it, the tenant's own oldest bundles are evicted first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_spool_bytes: Option<usize>,
 }
 
 impl Merge for TenantQuotasPartial {
@@ -289,6 +373,7 @@ impl Merge for TenantQuotasPartial {
             silences: over.silences.or(self.silences),
             inhibition_sources: over.inhibition_sources.or(self.inhibition_sources),
             stream_sessions: over.stream_sessions.or(self.stream_sessions),
+            capture_spool_bytes: over.capture_spool_bytes.or(self.capture_spool_bytes),
         }
     }
 }
@@ -350,12 +435,30 @@ pub(crate) struct ApiPartial {
     /// when a state database is configured; tune retention or disable here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<AuditPartial>,
+    /// Extra `Host` header values a TCP listener accepts (host names or
+    /// `host:port`), on top of `localhost`, `127.0.0.1`, `::1`, and a
+    /// specific bind IP. `"*"` accepts every host and needs every route
+    /// except `/healthz` and `/readyz` to require credentials. Without it, a
+    /// non-loopback listener that requires them everywhere (no
+    /// `anonymous_permissions`) accepts every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_hosts: Option<Vec<String>>,
+    /// Open connections the API serves at once. Default: 1024.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    /// How long the API waits for a client's first bytes, each request head,
+    /// and each chunk of a request body (e.g. `30s`). Default: 30s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_timeout: Option<String>,
 }
 
 impl Merge for ApiPartial {
     fn merge(self, over: Self) -> Self {
         Self {
             addr: over.addr.or(self.addr),
+            allowed_hosts: over.allowed_hosts.or(self.allowed_hosts),
+            max_connections: over.max_connections.or(self.max_connections),
+            read_timeout: over.read_timeout.or(self.read_timeout),
             tls: merge_opt(self.tls, over.tls),
             // An auth block replaces a lower-precedence one wholesale: deep
             // list merges across layers would be surprising for a security
@@ -388,6 +491,21 @@ pub(crate) struct AuditPartial {
     /// absent). The SQLite table is always written when audit is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
+    /// Per-token limit on audited writes. Default: 600 per `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<AuditRateLimitPartial>,
+}
+
+/// Per-token limit on audited API writes (`daemon.api.audit.rate_limit`).
+#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
+pub(crate) struct AuditRateLimitPartial {
+    /// Writes each token may make per `per`, also the burst. `0` disables the
+    /// limit. Default: 600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u32>,
+    /// Window length (e.g. `1m`, `30s`). Default: `1m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per: Option<String>,
 }
 
 /// Bearer-token authentication for the daemon API. Token secrets never live
@@ -451,6 +569,10 @@ pub(crate) struct TlsPartial {
     /// with or without `daemon-tls`. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_plaintext: Option<bool>,
+    /// How long a client may take to complete the TLS handshake (e.g. `10s`).
+    /// Default: 10s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_timeout: Option<String>,
 }
 
 impl Merge for TlsPartial {
@@ -461,6 +583,7 @@ impl Merge for TlsPartial {
             client_ca: over.client_ca.or(self.client_ca),
             min_version: over.min_version.or(self.min_version),
             allow_plaintext: over.allow_plaintext.or(self.allow_plaintext),
+            handshake_timeout: over.handshake_timeout.or(self.handshake_timeout),
         }
     }
 }
@@ -489,6 +612,10 @@ pub(crate) struct InputPartial {
     pub buffer_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
+    /// Most log records one OTLP request may carry; a request with more is
+    /// refused before it is decoded (default 10,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otlp_max_records: Option<usize>,
     /// jq filter to extract the event payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jq: Option<String>,
@@ -527,6 +654,7 @@ impl Merge for InputPartial {
             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
             buffer_size: over.buffer_size.or(self.buffer_size),
             batch_size: over.batch_size.or(self.batch_size),
+            otlp_max_records: over.otlp_max_records.or(self.otlp_max_records),
             jq: over.jq.or(self.jq),
             jsonpath: over.jsonpath.or(self.jsonpath),
             tenant: over.tenant.or(self.tenant),
@@ -611,13 +739,25 @@ pub(crate) struct CorrelationPartial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_events: Option<usize>,
     /// Hard cap on `(correlation, group-key)` state entries before
-    /// stalest-first eviction (default 100,000).
+    /// stalest-first eviction (default 100,000). Absence groups with a
+    /// pending deadline do not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_state_entries: Option<usize>,
+    /// Hard cap on absence groups with a pending obligation or an armed
+    /// deadman (default 100,000, or `max_state_entries` when that is lower).
+    /// Must not be larger than `max_state_entries`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_absence_entries: Option<usize>,
     /// Cap on retained entries within a single group's window state.
-    /// Unset means unbounded (the historical behavior).
+    /// Unset means 10,000, raised for count conditions with a larger
+    /// threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_group_entries: Option<usize>,
+    /// How far an event timestamp may be ahead of the wall clock (e.g. `5m`).
+    /// Events further ahead are skipped for correlation; a smaller lead is
+    /// clamped to the wall clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_future_skew: Option<String>,
     /// Extra event field names for timestamp extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_fields: Option<Vec<String>>,
@@ -641,7 +781,9 @@ impl Merge for CorrelationPartial {
             event_mode: over.event_mode.or(self.event_mode),
             max_events: over.max_events.or(self.max_events),
             max_state_entries: over.max_state_entries.or(self.max_state_entries),
+            max_absence_entries: over.max_absence_entries.or(self.max_absence_entries),
             max_group_entries: over.max_group_entries.or(self.max_group_entries),
+            max_future_skew: over.max_future_skew.or(self.max_future_skew),
             timestamp_fields: over.timestamp_fields.or(self.timestamp_fields),
             timestamp_fallback: over.timestamp_fallback.or(self.timestamp_fallback),
             // A layer that only sets the legacy inverse key still overrides
@@ -692,6 +834,16 @@ pub(crate) struct EnginePartial {
     /// which every rule fails is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict_rules: Option<bool>,
+    /// What a rule load does with rules that fill `expand` placeholders from
+    /// event fields at match time: `allow`, `warn` (default), or `reject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholders: Option<String>,
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// fieldref comparisons; one that runs out is undecided, and an
+    /// undecided rule fires with evaluation undecided_budget (default
+    /// 1000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholder_budget: Option<u64>,
     /// Cross-rule Aho-Corasick pre-filter. Ignored unless built with `daachorse-index`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_rule_ac: Option<bool>,
@@ -718,6 +870,10 @@ impl Merge for EnginePartial {
                 .or(self.observe_fields_max_keys),
             allow_remote_include: over.allow_remote_include.or(self.allow_remote_include),
             strict_rules: over.strict_rules.or(self.strict_rules),
+            runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
+            runtime_placeholder_budget: over
+                .runtime_placeholder_budget
+                .or(self.runtime_placeholder_budget),
             cross_rule_ac: over.cross_rule_ac.or(self.cross_rule_ac),
             match_detail: over.match_detail.or(self.match_detail),
             egress_policy: over.egress_policy.or(self.egress_policy),
@@ -828,6 +984,16 @@ pub(crate) struct DispositionsPartial {
     /// published (so a single false positive cannot publish a misleading 100%).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_sample: Option<u64>,
+    /// Most rules the store counts for each tenant (and for the untenanted
+    /// set). A disposition for a rule new to a tenant at the ceiling is
+    /// refused. Default 10000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rules: Option<usize>,
+    /// Most rules the store counts across every tenant together. A
+    /// disposition for a new `(tenant, rule)` pair is refused once it is
+    /// reached. Default 100000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rules_total: Option<usize>,
 }
 
 impl Merge for DispositionsPartial {
@@ -838,6 +1004,8 @@ impl Merge for DispositionsPartial {
             window: over.window.or(self.window),
             numerator: over.numerator.or(self.numerator),
             min_sample: over.min_sample.or(self.min_sample),
+            max_rules: over.max_rules.or(self.max_rules),
+            max_rules_total: over.max_rules_total.or(self.max_rules_total),
         }
     }
 }
@@ -938,6 +1106,10 @@ pub(crate) struct ConvertPartial {
     /// Named conversion groups, keyed by group name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<BTreeMap<String, ConvertGroupPartial>>,
+    /// Let groups that delegate to sigma-cli use a target, format, pipeline,
+    /// or option a project file set. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_delegation: Option<bool>,
 }
 
 impl Merge for ConvertPartial {
@@ -945,6 +1117,7 @@ impl Merge for ConvertPartial {
         Self {
             defaults: merge_opt(self.defaults, over.defaults),
             groups: merge_named(self.groups, over.groups),
+            allow_delegation: over.allow_delegation.or(self.allow_delegation),
         }
     }
 }
@@ -958,10 +1131,12 @@ impl ConvertPartial {
         }
     }
 
-    /// Groups whose query output or manifest lands on a path another group
-    /// already writes, as `(group, message)` in group name order.
+    /// Groups whose query output or manifest is the same file another group
+    /// already writes, as `(group, message)` in group name order. Paths are
+    /// compared by the file they name: after `.` and `..`, through symlinks,
+    /// and ignoring ASCII case where the filesystem usually does.
     pub(crate) fn output_collisions(&self) -> Vec<(String, String)> {
-        let mut claimed: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut claimed: BTreeMap<std::ffi::OsString, String> = BTreeMap::new();
         let mut collisions = Vec::new();
         for (name, group) in self.groups.iter().flatten() {
             let Some(output) = self.effective(group).output else {
@@ -969,15 +1144,12 @@ impl ConvertPartial {
             };
             let manifest = manifest_path(&output);
             for path in [output, manifest] {
-                let key: PathBuf = path
-                    .components()
-                    .filter(|component| *component != std::path::Component::CurDir)
-                    .collect();
+                let key = physical_key(&path);
                 if let Some(owner) = claimed.get(&key) {
                     collisions.push((
                         name.clone(),
                         format!(
-                            "convert groups '{owner}' and '{name}' both write {}",
+                            "convert groups '{owner}' and '{name}' write the same file {}",
                             path.display()
                         ),
                     ));
@@ -991,11 +1163,26 @@ impl ConvertPartial {
     }
 }
 
+/// The file `path` names, as a comparable key: its physical location (see
+/// [`crate::fsutil::resolve`]), in ASCII lowercase on macOS and Windows,
+/// whose filesystems ignore case by default.
+fn physical_key(path: &Path) -> std::ffi::OsString {
+    let real = crate::fsutil::resolve(path)
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| path.to_path_buf());
+    if cfg!(any(target_os = "macos", windows)) {
+        real.as_os_str().to_ascii_lowercase()
+    } else {
+        real.into_os_string()
+    }
+}
+
+/// Appended to a group's query output path to name its manifest.
+pub(crate) const MANIFEST_SUFFIX: &str = ".manifest.json";
+
 /// The manifest written next to a group's query output.
 pub(crate) fn manifest_path(output: &Path) -> PathBuf {
-    let mut path = output.as_os_str().to_os_string();
-    path.push(".manifest.json");
-    PathBuf::from(path)
+    crate::fsutil::with_suffix(output, MANIFEST_SUFFIX)
 }
 
 /// One conversion group: a ruleset plus the target, format, and options used
@@ -1029,11 +1216,103 @@ pub(crate) struct ConvertGroupPartial {
     /// Opaque values copied verbatim into the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, serde_json::Value>>,
+    /// The project directory `output` must stay inside, when the value came
+    /// from a project file. Never read from or written to YAML.
+    #[serde(skip)]
+    pub output_root: Option<PathBuf>,
+    /// The keys of this group a project file set, among those sigma-cli
+    /// receives: `target`, `format`, `pipelines`, and `options.<key>`. Never
+    /// read from or written to YAML.
+    #[serde(skip)]
+    pub project_values: BTreeSet<String>,
+}
+
+impl ConvertGroupPartial {
+    /// Mark every value this group sets that sigma-cli would receive as
+    /// coming from a project file.
+    pub(crate) fn mark_project_values(&mut self) {
+        let mut marked = BTreeSet::new();
+        for (key, set) in [
+            ("target", self.target.is_some()),
+            ("format", self.format.is_some()),
+            ("pipelines", self.pipelines.is_some()),
+        ] {
+            if set {
+                marked.insert(key.to_string());
+            }
+        }
+        for key in self.options.iter().flatten().map(|(key, _)| key) {
+            marked.insert(format!("options.{key}"));
+        }
+        self.project_values = marked;
+    }
+
+    /// The project-file values sigma-cli would receive for this group, as
+    /// dotted keys. A key counts only when it is set in the merged group.
+    pub(crate) fn delegated_project_values(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        for (key, set) in [
+            ("target", self.target.is_some()),
+            ("format", self.format.is_some()),
+            (
+                "pipelines",
+                self.pipelines.as_ref().is_some_and(|p| !p.is_empty()),
+            ),
+        ] {
+            if set && self.project_values.contains(key) {
+                keys.push(key.to_string());
+            }
+        }
+        for key in self.options.iter().flatten().map(|(key, _)| key) {
+            let dotted = format!("options.{key}");
+            if self.project_values.contains(&dotted) {
+                keys.push(dotted);
+            }
+        }
+        keys
+    }
 }
 
 impl Merge for ConvertGroupPartial {
     fn merge(self, over: Self) -> Self {
+        let mut project_values = BTreeSet::new();
+        for (key, over_set) in [
+            ("target", over.target.is_some()),
+            ("format", over.format.is_some()),
+            ("pipelines", over.pipelines.is_some()),
+        ] {
+            let from = if over_set {
+                &over.project_values
+            } else {
+                &self.project_values
+            };
+            if from.contains(key) {
+                project_values.insert(key.to_string());
+            }
+        }
+        for key in self
+            .options
+            .iter()
+            .flatten()
+            .chain(over.options.iter().flatten())
+            .map(|(key, _)| key)
+        {
+            let dotted = format!("options.{key}");
+            let from = if over.options.as_ref().is_some_and(|o| o.contains_key(key)) {
+                &over.project_values
+            } else {
+                &self.project_values
+            };
+            if from.contains(&dotted) {
+                project_values.insert(dotted);
+            }
+        }
+        let (output, output_root) = match over.output {
+            Some(output) => (Some(output), over.output_root),
+            None => (self.output, self.output_root),
+        };
         Self {
+            project_values,
             ruleset: over.ruleset.or(self.ruleset),
             target: over.target.or(self.target),
             format: over.format.or(self.format),
@@ -1041,7 +1320,8 @@ impl Merge for ConvertGroupPartial {
             options: merge_string_map(self.options, over.options),
             skip_unsupported: over.skip_unsupported.or(self.skip_unsupported),
             without_pipeline: over.without_pipeline.or(self.without_pipeline),
-            output: over.output.or(self.output),
+            output,
+            output_root,
             metadata: over.metadata.or(self.metadata),
         }
     }
@@ -1084,6 +1364,17 @@ pub(crate) struct EvalPartial {
     pub output: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_on_detection: Option<bool>,
+    /// What to do with rules that fill `expand` placeholders from event
+    /// fields at match time: `allow`, `warn` (default), or `reject`
+    /// (`--runtime-placeholders`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholders: Option<String>,
+    /// Steps one rule evaluation may spend on runtime placeholder and
+    /// fieldref comparisons; one that runs out is undecided, and an
+    /// undecided rule fires with evaluation undecided_budget
+    /// (`--runtime-placeholder-budget`, default 1000000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_placeholder_budget: Option<u64>,
     /// Finding wire shape: `native` or `ocsf` (`--finding-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_format: Option<String>,
@@ -1114,6 +1405,10 @@ impl Merge for EvalPartial {
             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
             output: over.output.or(self.output),
             fail_on_detection: over.fail_on_detection.or(self.fail_on_detection),
+            runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
+            runtime_placeholder_budget: over
+                .runtime_placeholder_budget
+                .or(self.runtime_placeholder_budget),
             finding_format: over.finding_format.or(self.finding_format),
             ocsf_version: over.ocsf_version.or(self.ocsf_version),
             schema: merge_opt(self.schema, over.schema),
@@ -1546,6 +1841,9 @@ mod tests {
                     auth: None,
                     allow_unauthenticated: None,
                     audit: None,
+                    allowed_hosts: None,
+                    max_connections: None,
+                    read_timeout: None,
                 }),
                 ..Default::default()
             }),
@@ -1560,6 +1858,9 @@ mod tests {
                     auth: None,
                     allow_unauthenticated: None,
                     audit: None,
+                    allowed_hosts: None,
+                    max_connections: None,
+                    read_timeout: None,
                 }),
                 ..Default::default()
             }),
@@ -1739,5 +2040,51 @@ mod tests {
         assert_eq!(metadata["time_window"], serde_json::json!("1h"));
         assert_eq!(metadata["nested"], serde_json::json!({"owner": "soc"}));
         assert!(!metadata.contains_key("rule_group"));
+    }
+
+    fn collisions(outputs: [String; 2]) -> Vec<(String, String)> {
+        let yaml = format!(
+            "convert:\n  groups:\n    a:\n      output: '{}'\n    b:\n      output: '{}'\n",
+            outputs[0], outputs[1]
+        );
+        let config: RsigmaConfigPartial = yaml_serde::from_str(&yaml).expect("parses convert");
+        config.convert.unwrap().output_collisions()
+    }
+
+    #[test]
+    fn two_groups_same_physical_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let found = collisions([format!("{root}/./x.sql"), format!("{root}/sub/../x.sql")]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "b");
+        assert!(
+            found[0]
+                .1
+                .starts_with("convert groups 'a' and 'b' write the same file "),
+            "{found:?}"
+        );
+
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("alias")).unwrap();
+            let found = collisions([format!("{root}/real/q.sql"), format!("{root}/alias/q.sql")]);
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+        let found = collisions([
+            format!("{root}/x.sql.manifest.json"),
+            format!("{root}/x.sql"),
+        ]);
+        assert_eq!(
+            found.len(),
+            1,
+            "an output on another group's manifest: {found:?}"
+        );
+        if cfg!(any(target_os = "macos", windows)) {
+            let found = collisions([format!("{root}/real/Q.sql"), format!("{root}/REAL/q.sql")]);
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+        assert!(collisions([format!("{root}/a.sql"), format!("{root}/b.sql")]).is_empty());
     }
 }

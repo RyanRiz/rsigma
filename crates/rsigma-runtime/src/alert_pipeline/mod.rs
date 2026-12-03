@@ -21,10 +21,11 @@
 mod config;
 mod dedup;
 mod grouping;
+mod identity;
 mod inhibit;
 mod matcher;
 mod silence;
-mod snapshot;
+pub(crate) mod snapshot;
 mod state;
 
 pub use crate::selector::{Selector, SelectorParseError};
@@ -36,15 +37,23 @@ pub use config::{
 pub use dedup::DedupStore;
 pub use grouping::{
     Caps, GroupMode, IncidentRef, IncidentResult, IncidentStore, IncludeMode, SampleMode,
-    group_fingerprint,
 };
-pub use matcher::{MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec};
+pub use identity::IdentityKey;
+pub use matcher::{MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits};
 pub use silence::{
-    DEFAULT_MAX_SILENCE_DURATION, Silence, SilenceError, SilenceLimits, SilenceOrigin,
-    SilenceRejection, SilenceRemoval, SilenceSpec, SilenceState, SilenceStore, SilenceView,
+    DEFAULT_MAX_SILENCE_DURATION, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
+    MAX_SILENCE_NAME_BYTES, MAX_SILENCE_REGEX_MEMORY, MAX_SILENCE_REGEX_MEMORY_ALL_TENANTS,
+    MAX_SILENCE_REGEX_MEMORY_PER_TENANT, MAX_SILENCE_REGEX_SUBJECT_BYTES,
+    MAX_SILENCE_REQUEST_BYTES, MAX_SILENCE_SELECTOR_BYTES, MAX_SILENCE_VALUE_BYTES,
+    SILENCE_REGEX_LIMITS, SILENCE_REGEX_MEMORY_OPERATOR_RESERVE, Silence, SilenceError,
+    SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec, SilenceState,
+    SilenceStore, SilenceView,
 };
-pub use snapshot::{AlertPipelineSnapshot, SNAPSHOT_VERSION};
+pub use snapshot::{AlertPipelineSnapshot, SNAPSHOT_VERSION, SnapshotSkips};
 pub use state::AlertPipelineState;
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use rsigma_eval::{EvaluationResult, ProcessResult};
 use serde_json::Value;
@@ -81,11 +90,17 @@ pub struct AlertPipeline {
     strip_event: bool,
     dedup: Option<DedupConfig>,
     group: Option<GroupConfig>,
+    /// Names of the `dedup.fingerprint` and `group.by` selectors, shared by
+    /// every identity key the pipeline builds.
+    dedup_names: Arc<[String]>,
+    group_names: Arc<[String]>,
     static_silences: Vec<StaticSilence>,
     inhibit: Option<InhibitConfig>,
     max_silences: usize,
     silence_limits: SilenceLimits,
     tenant_quotas: AlertTenantQuotas,
+    /// The enricher id behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
 }
 
 /// Per-tenant caps on alert-pipeline state. `None` leaves only the global cap
@@ -114,10 +129,18 @@ impl AlertPipeline {
         inhibit: Option<InhibitConfig>,
         max_silences: usize,
         silence_limits: SilenceLimits,
+        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
     ) -> Self {
         AlertPipeline {
             scope,
             strip_event,
+            dedup_names: dedup.as_ref().map_or_else(
+                || Arc::from([]),
+                |d| identity::selector_names(&d.fingerprint),
+            ),
+            group_names: group
+                .as_ref()
+                .map_or_else(|| Arc::from([]), |g| identity::selector_names(&g.by)),
             dedup,
             group,
             static_silences,
@@ -125,6 +148,7 @@ impl AlertPipeline {
             max_silences,
             silence_limits,
             tenant_quotas: AlertTenantQuotas::default(),
+            enrichment_fields,
         }
     }
 
@@ -322,42 +346,86 @@ impl AlertPipeline {
                 continue;
             }
 
+            let dedup_key = self.dedup.as_ref().map(|cfg| {
+                let key = IdentityKey::dedup_named(
+                    &self.dedup_names,
+                    &cfg.fingerprint,
+                    &result,
+                    &self.enrichment_fields,
+                );
+                if key.is_incomplete() {
+                    metrics.on_alert_identity_incomplete("dedup");
+                }
+                key
+            });
+            // Capture needs the group identity before dedup; otherwise grouping
+            // computes it only for results that survive dedup.
+            let group_slot_for = |result: &EvaluationResult| {
+                self.group
+                    .as_ref()
+                    .filter(|g| g.mode == GroupMode::GroupBy)
+                    .map(|g| {
+                        let key = IdentityKey::group_named(
+                            &self.group_names,
+                            &g.by,
+                            result,
+                            &self.enrichment_fields,
+                        );
+                        if key.is_incomplete() {
+                            metrics.on_alert_identity_incomplete("group");
+                        }
+                        grouping::GroupSlot {
+                            key: Arc::new(key),
+                            id: None,
+                        }
+                    })
+            };
+            let mut group_slot = if capturing {
+                group_slot_for(&result)
+            } else {
+                None
+            };
+            let mut new_fingerprint = None;
             if capturing {
-                self.offer_capture(&result, &state.incidents, capture_ok, &mut pending);
+                new_fingerprint = self.offer_capture(
+                    &result,
+                    state,
+                    dedup_key.as_ref(),
+                    group_slot.as_mut(),
+                    capture_ok,
+                    &mut pending,
+                );
             }
 
-            // Dedup: fold duplicates into the active alert. When the store is at
-            // its cap, a first-fire for a new fingerprint passes through
-            // un-deduped rather than opening another alert, bounding memory; the
-            // store-entries gauge plateauing at the cap signals saturation.
-            if let Some(cfg) = self.dedup.as_ref() {
-                let fingerprint = dedup::fingerprint(&cfg.fingerprint, &result);
-                if state.dedup.contains(&fingerprint) {
-                    state.dedup.fold(&fingerprint, now);
+            // Dedup: fold duplicates into the active alert. A tenant at its
+            // quota first makes room by evicting its own oldest alert. When the
+            // store is still at its global cap, a first-fire for a new
+            // fingerprint passes through un-deduped rather than opening another
+            // alert, bounding memory, and counts as a cap refusal.
+            if let (Some(cfg), Some(key)) = (self.dedup.as_ref(), dedup_key) {
+                if state.dedup.fold(&key, now) {
                     metrics.on_alert_pipeline_result("folded");
                     continue;
                 }
-                if state.dedup.len() < cfg.max_active_alerts {
-                    if let Some(cap) = self.tenant_quotas.active_alerts
-                        && state
-                            .dedup
-                            .count_for_tenant(result.header.tenant_id.as_ref())
-                            >= cap
-                        && state
-                            .dedup
-                            .evict_tenant_oldest(result.header.tenant_id.as_ref())
-                    {
-                        metrics.on_tenant_quota_eviction("active_alerts");
-                    }
-                    let fields = dedup::resolve_fields(&cfg.fingerprint, &result);
+                if let Some(cap) = self.tenant_quotas.active_alerts
+                    && state
+                        .dedup
+                        .count_for_tenant(result.header.tenant_id.as_ref())
+                        >= cap
+                    && state
+                        .dedup
+                        .evict_tenant_oldest(result.header.tenant_id.as_ref())
+                {
+                    metrics.on_tenant_quota_eviction("active_alerts");
+                }
+                if state.dedup.len() >= cfg.max_active_alerts {
+                    metrics.on_alert_pipeline_cap_refused("active_alerts");
+                } else {
+                    let fingerprint =
+                        new_fingerprint.unwrap_or_else(|| state.dedup.allocate_fingerprint(&key));
+                    let fields = identity::display_values(key.names(), &cfg.fingerprint, &result);
                     let sample = dedup::sample_of(&result);
-                    state.dedup.insert(
-                        fingerprint,
-                        now,
-                        sample,
-                        fields,
-                        result.header.tenant_id.clone(),
-                    );
+                    state.dedup.insert(key, fingerprint, now, sample, fields);
                 }
                 metrics.on_alert_pipeline_result("emitted");
             }
@@ -370,9 +438,11 @@ impl AlertPipeline {
                     max: self.tenant_quotas.incidents,
                     on_evict: || metrics.on_tenant_quota_eviction("incidents"),
                 };
+                let slot = group_slot.or_else(|| group_slot_for(&result));
                 if let Some(id) = state.incidents.assign_with_finding_uid(
                     gcfg,
                     &result,
+                    slot,
                     finding_uid.as_deref().filter(|uid| !uid.is_empty()),
                     now,
                     |guard| {
@@ -387,6 +457,7 @@ impl AlertPipeline {
                     keep(result, finding_uid);
                     continue;
                 }
+                metrics.on_alert_pipeline_cap_refused("incidents");
             }
 
             if self.strip_event {
@@ -409,46 +480,68 @@ impl AlertPipeline {
         (kept, kept_uids)
     }
 
+    /// Offer a result to capture. Resolves the display ids the result's
+    /// incident and dedup alert have or would take, recording a new incident
+    /// id on `group` so grouping assigns the same one. Returns the dedup
+    /// fingerprint allocated for an alert that is not yet open.
     fn offer_capture(
         &self,
         result: &EvaluationResult,
-        incidents: &IncidentStore,
+        state: &AlertPipelineState,
+        dedup_key: Option<&IdentityKey>,
+        group: Option<&mut grouping::GroupSlot>,
         capture_ok: bool,
         pending: &mut Vec<crate::capture::PendingCapture>,
-    ) {
+    ) -> Option<String> {
         use crate::capture::{AdmittedMatch, CaptureReject, PendingAdmit, PendingCapture};
 
         if !result.is_detection() {
             pending.push(PendingCapture::Reject(CaptureReject::UnsupportedResultKind));
-            return;
+            return None;
         }
         if !capture_ok {
-            return;
+            return None;
         }
         let Some(event) = result.as_detection().and_then(|d| d.event.clone()) else {
             pending.push(PendingCapture::Reject(CaptureReject::MissingEvent));
-            return;
+            return None;
         };
-        let Some(gcfg) = self.group.as_ref() else {
-            return;
+        let (Some(gcfg), Some(slot)) = (self.group.as_ref(), group) else {
+            return None;
         };
-        let (incident_id, _) = grouping::group_fingerprint(&gcfg.by, result);
-        if !incidents.can_assign(&incident_id, gcfg.caps.max_open_incidents) {
+        if !state
+            .incidents
+            .can_assign(&slot.key, gcfg.caps.max_open_incidents)
+        {
             pending.push(PendingCapture::Reject(CaptureReject::NotAssignable));
-            return;
+            return None;
         }
-        let fingerprint = self
-            .dedup
-            .as_ref()
-            .map(|cfg| dedup::fingerprint(&cfg.fingerprint, result));
+        let open_id = state.incidents.incident_id_for(&slot.key);
+        let is_fresh_generation = open_id.is_none();
+        let incident_id = match open_id {
+            Some(id) => id.to_string(),
+            None => {
+                let id = state.incidents.allocate_id(&slot.key);
+                slot.id = Some(id.clone());
+                id
+            }
+        };
+        let mut new_fingerprint = None;
+        let fingerprint = dedup_key.map(|key| match state.dedup.fingerprint_of(key) {
+            Some(fingerprint) => fingerprint.to_string(),
+            None => new_fingerprint
+                .insert(state.dedup.allocate_fingerprint(key))
+                .clone(),
+        });
         let rule_id = result
             .header
             .rule_id
             .clone()
             .unwrap_or_else(|| result.header.rule_title.clone());
         pending.push(PendingCapture::Admit(PendingAdmit {
-            is_fresh_generation: !incidents.contains(&incident_id),
+            is_fresh_generation,
             incident_id,
+            incident_key: Arc::clone(&slot.key),
             tenant: result.header.tenant_id.clone(),
             event,
             match_: AdmittedMatch {
@@ -457,6 +550,7 @@ impl AlertPipeline {
                 fingerprint,
             },
         }));
+        new_fingerprint
     }
 
     /// Advance time: emit due dedup `repeat` / `resolved` records and incident
@@ -531,9 +625,11 @@ impl AlertPipeline {
     }
 
     /// Like [`restore`](Self::restore), returning the restored and discarded
-    /// counts. Accepts versions 1 and 2 and applies the tenant attribution rule
+    /// counts. Accepts versions 1 to 3 and applies the tenant attribution rule
     /// to every store: with `tenancy`, untenanted entries are discarded; without
-    /// it, tenanted ones are.
+    /// it, tenanted ones are. Dedup alerts and `group_by` incidents from
+    /// versions 1 and 2 have their identity keys rebuilt from their stored
+    /// values and keep their old ids.
     pub fn restore_detailed(
         &self,
         state: &mut AlertPipelineState,
@@ -541,9 +637,24 @@ impl AlertPipeline {
         now: i64,
         tenancy: bool,
     ) -> Option<rsigma_eval::ImportStats> {
-        if !matches!(snap.version, 1 | 2) {
+        self.restore_report(state, snap, now, tenancy)
+            .map(|report| report.stats)
+    }
+
+    /// Like [`restore_detailed`](Self::restore_detailed), also counting the
+    /// silences left out because they exceed the API's size, regex, or count
+    /// limits.
+    pub fn restore_report(
+        &self,
+        state: &mut AlertPipelineState,
+        snap: AlertPipelineSnapshot,
+        now: i64,
+        tenancy: bool,
+    ) -> Option<RestoreReport> {
+        if !matches!(snap.version, 1..=SNAPSHOT_VERSION) {
             return None;
         }
+        let version = snap.version;
         let mut stats = rsigma_eval::ImportStats::default();
         let keep = |tenant: Option<&rsigma_eval::TenantId>| {
             if tenancy {
@@ -571,15 +682,20 @@ impl AlertPipeline {
                 keep(s.tenant.as_ref())
             })
             .collect();
-        state.silences.restore_api(silences, now);
+        let silences_skipped = state.silences.restore_api(
+            silences,
+            now,
+            self.max_silences,
+            self.tenant_quotas.silences,
+        );
         self.warn_over_limit_silences(state, now, "restore");
 
         let dedup: Vec<_> = snap
             .dedup
             .into_iter()
-            .filter(|(_, alert)| {
-                count(alert.tenant.as_ref());
-                keep(alert.tenant.as_ref())
+            .filter(|alert| {
+                count(alert.tenant());
+                keep(alert.tenant())
             })
             .collect();
         let incidents: Vec<_> = snap
@@ -607,9 +723,16 @@ impl AlertPipeline {
         );
         let mut trim = CapTrim::default();
         if let Some(cfg) = self.dedup.as_ref() {
-            state
-                .dedup
-                .restore(dedup, now, cfg.resolve_timeout.as_secs() as i64);
+            let unrebuildable =
+                state
+                    .dedup
+                    .restore(dedup, now, cfg.resolve_timeout.as_secs() as i64);
+            if unrebuildable > 0 {
+                tracing::warn!(
+                    count = unrebuildable,
+                    "Dropped restored dedup alerts whose sample names no rule"
+                );
+            }
             trim.dedup_alerts = state.dedup.enforce_cap(cfg.max_active_alerts);
         }
         if let Some(g) = self.group.as_ref() {
@@ -621,7 +744,7 @@ impl AlertPipeline {
             );
         }
         if let Some(icfg) = self.inhibit.as_ref() {
-            state.inhibit.restore(inhibit_sources, icfg, now);
+            state.inhibit.restore(inhibit_sources, icfg, now, version);
             trim.inhibit_sources = state.inhibit.enforce_cap(icfg.max_sources);
         }
         self.trim_tenants(state, &mut trim);
@@ -629,7 +752,10 @@ impl AlertPipeline {
             + state.incidents.len().saturating_sub(before.1)
             + state.inhibit.snapshot().len().saturating_sub(before.2);
         trim.log("restore");
-        Some(stats)
+        Some(RestoreReport {
+            stats,
+            silences_skipped,
+        })
     }
 
     /// Trim carried-over state to this pipeline's caps: the least recently
@@ -693,6 +819,16 @@ impl AlertPipeline {
             );
         }
     }
+}
+
+/// What [`AlertPipeline::restore_report`] restored and left out.
+#[derive(Debug, Default, Clone)]
+pub struct RestoreReport {
+    /// Restored and tenancy-discarded counts.
+    pub stats: rsigma_eval::ImportStats,
+    /// Silences left out because they exceed the API's size, regex, or count
+    /// limits.
+    pub silences_skipped: usize,
 }
 
 /// What [`AlertPipeline::enforce_caps`] evicted.
@@ -788,6 +924,7 @@ pub fn strip_auto_retained_event(result: &mut EvaluationResult) {
 
 #[cfg(test)]
 mod tests {
+    use super::silence::SilenceSnap;
     use super::*;
     use crate::NoopMetrics;
     use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
@@ -797,7 +934,7 @@ mod tests {
 
     fn pipeline(yaml: &str) -> AlertPipeline {
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
-        build_alert_pipeline(file).unwrap()
+        build_alert_pipeline(file, Arc::default()).unwrap()
     }
 
     fn detection(ip: &str, level: Level) -> EvaluationResult {
@@ -816,7 +953,9 @@ mod tests {
                 matched_selections: vec![],
                 matched_fields: vec![FieldMatch::new("SourceIp", serde_json::json!(ip))],
                 event: Some(serde_json::json!({"raw": "event"})),
+                evaluation: None,
             }),
+            enrichment_status: Default::default(),
         }
     }
 
@@ -906,6 +1045,96 @@ mod tests {
         assert_eq!(out.incidents[0].trigger, "group_wait");
     }
 
+    fn enriched_pipeline(yaml: &str) -> AlertPipeline {
+        let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
+        let fields = HashMap::from([
+            (vec!["geo".to_string()], "geoip".to_string()),
+            (vec!["asn".to_string()], "asn_lookup".to_string()),
+        ]);
+        build_alert_pipeline(file, Arc::new(fields)).unwrap()
+    }
+
+    /// A detection from `ip` whose `geoip` enricher was shed and whose
+    /// `asn_lookup` enricher wrote AS 64500.
+    fn geo_shed(ip: &str) -> EvaluationResult {
+        let mut r = detection(ip, Level::High);
+        r.enrichment_status.insert("geoip".to_string(), "shed");
+        r.header.enrichments = Some(serde_json::Map::from_iter([(
+            "asn".to_string(),
+            serde_json::json!(64500),
+        )]));
+        r
+    }
+
+    #[test]
+    fn shed_identity_field_prevents_fold() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 2, "two hosts with no country are two alerts");
+        assert_eq!(st.dedup.len(), 2);
+        assert_eq!(metrics.count("dedup"), 2);
+
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline("group:\n  by: [enrichment.geo.country]\n");
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        let incident =
+            |r: &EvaluationResult| r.header.enrichments.as_ref().unwrap()["incident_id"].clone();
+        assert_ne!(incident(&kept[0]), incident(&kept[1]));
+        assert_eq!(st.incidents.len(), 2);
+        assert_eq!(metrics.count("group"), 2);
+    }
+
+    #[test]
+    fn identical_shed_results_fold() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.1")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 1, "the same result twice is one alert");
+        assert_eq!(st.dedup.len(), 1);
+        assert_eq!(metrics.count("dedup"), 2);
+    }
+
+    #[test]
+    fn unrelated_shed_enricher_does_not_break_identity() {
+        let metrics = crate::metrics::IncompleteIdentities::default();
+        let p = enriched_pipeline(
+            "dedup:\n  fingerprint: [rule, enrichment.asn]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![geo_shed("10.0.0.1"), geo_shed("10.0.0.2")],
+            &mut st,
+            0,
+            &metrics,
+        );
+        assert_eq!(kept.len(), 1, "both share the AS the asn enricher found");
+        assert_eq!(st.dedup.len(), 1);
+        assert_eq!(metrics.count("dedup"), 0);
+    }
+
     #[test]
     fn dedup_then_group_compose() {
         let p = pipeline(
@@ -956,7 +1185,9 @@ mod tests {
                 events: None,
                 event_refs: Some(vec![]),
                 event_sources: Some(vec![]),
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();
@@ -1022,7 +1253,9 @@ mod tests {
                     rule: Some("rule-1".to_string()),
                     via: None,
                 }]),
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         let before = serde_json::to_value(&result.body).unwrap();
         strip_auto_retained_event(&mut result);
@@ -1041,6 +1274,139 @@ mod tests {
         assert!(run(&p, "10.0.0.1", Level::High, &mut st, 1).is_empty());
         // High target on a different IP passes.
         assert_eq!(run(&p, "10.0.0.2", Level::High, &mut st, 2).len(), 1);
+    }
+
+    /// The deepest JSON value event ingest parses.
+    fn ingest_maximum_value() -> serde_json::Value {
+        let nest = |depth: usize| {
+            let mut text = String::from("\"leaf\"");
+            for _ in 0..depth {
+                text = format!("{{\"k\":{text}}}");
+            }
+            text
+        };
+        let mut depth = 1;
+        while serde_json::from_str::<serde_json::Value>(&nest(depth + 1)).is_ok() {
+            depth += 1;
+        }
+        serde_json::from_str(&nest(depth)).unwrap()
+    }
+
+    fn snapshot_json(p: &AlertPipeline, st: &AlertPipelineState) -> String {
+        serde_json::to_string(&p.snapshot(st)).unwrap()
+    }
+
+    #[test]
+    fn a_value_nested_at_the_ingest_maximum_survives_save_and_restore() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [match.Deep]\n  resolve_timeout: 1h\ngroup:\n  by: [match.Deep]\n  include: results\n  group_wait: 1h\n  resolve_timeout: 1h\n",
+        );
+        let deep = ingest_maximum_value();
+        let mut result = detection("10.0.0.1", Level::High);
+        if let ResultBody::Detection(body) = &mut result.body {
+            body.matched_fields
+                .push(FieldMatch::new("Deep", deep.clone()));
+        }
+        let mut st = AlertPipelineState::default();
+        p.process(vec![result], &mut st, 100, &NoopMetrics);
+        assert_eq!((st.dedup.len(), st.incidents.len()), (1, 1));
+
+        let json = snapshot_json(&p, &st);
+        let (snap, skips) = AlertPipelineSnapshot::from_json(&json).unwrap();
+        assert_eq!(skips, SnapshotSkips::default(), "every entry reads back");
+        let mut fresh = AlertPipelineState::default();
+        assert!(p.restore(&mut fresh, snap, 200, false));
+        assert_eq!(
+            snapshot_json(&p, &fresh),
+            json,
+            "the restored state is the saved state"
+        );
+        assert!(
+            json.contains(&deep.to_string()),
+            "the value is not rewritten"
+        );
+    }
+
+    #[test]
+    fn one_corrupt_dedup_entry_leaves_the_rest_restorable() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [match.SourceIp]\n  resolve_timeout: 1h\ngroup:\n  by: [match.SourceIp]\n  group_wait: 1h\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        let _ = run(&p, "10.0.0.1", Level::High, &mut st, 100);
+        let _ = run(&p, "10.0.0.2", Level::High, &mut st, 100);
+        st.silences.add(
+            Silence::build(
+                SilenceSpec {
+                    id: Some("keep".into()),
+                    matchers: vec![MatcherSpec {
+                        selector: "rule".to_string(),
+                        op: MatchOp::Eq,
+                        value: "other".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                SilenceOrigin::Api,
+            )
+            .unwrap(),
+        );
+        let mut value: serde_json::Value = serde_json::from_str(&snapshot_json(&p, &st)).unwrap();
+        value["dedup"][0] = serde_json::json!({"fingerprint": 7, "alert": "broken"});
+
+        let (snap, skips) = AlertPipelineSnapshot::from_json(&value.to_string()).unwrap();
+        assert_eq!(
+            skips,
+            SnapshotSkips {
+                dedup: 1,
+                ..Default::default()
+            }
+        );
+        let mut fresh = AlertPipelineState::default();
+        assert!(p.restore(&mut fresh, snap, 200, false));
+        assert_eq!(fresh.dedup.len(), 1, "the readable alert restores");
+        assert_eq!(fresh.incidents.len(), 2);
+        assert_eq!(fresh.silences.api_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn restore_applies_the_silence_api_limits() {
+        let p = pipeline("max_silences: 2\n");
+        let silence = |id: &str, value: &str| SilenceSnap {
+            id: id.to_string(),
+            matchers: vec![MatcherSpec {
+                selector: "rule".to_string(),
+                op: MatchOp::ReMatch,
+                value: value.to_string(),
+            }],
+            starts_at: None,
+            ends_at: None,
+            created_by: None,
+            comment: None,
+            tenant: None,
+        };
+        let mut oversize = silence("many", "r");
+        oversize.matchers = vec![oversize.matchers[0].clone(); MAX_SILENCE_MATCHERS + 1];
+        let snap = AlertPipelineSnapshot {
+            silences: vec![
+                oversize,
+                silence("huge", "a{5000}"),
+                silence("a", "a"),
+                silence("a", "dup"),
+                silence("b", "b"),
+                silence("c", "over-cap"),
+            ],
+            ..AlertPipelineSnapshot::empty()
+        };
+        let mut st = AlertPipelineState::default();
+        let report = p.restore_report(&mut st, snap, 0, false).unwrap();
+        let ids: Vec<String> = st
+            .silences
+            .api_snapshot()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(report.silences_skipped, 4);
     }
 
     #[test]
@@ -1337,6 +1703,89 @@ mod tests {
     }
 
     #[test]
+    fn colliding_display_ids_keep_alerts_incidents_and_captures_apart() {
+        let _forced = identity::force_display_id(identity::colliding_display_id);
+        let p = capture_pipeline();
+        let mut st = AlertPipelineState::default();
+        let mut ring = crate::CaptureRing::new(crate::CaptureConfig::default());
+        let mut kept = Vec::new();
+        for (now, batch) in [
+            vec!["10.0.0.1", "10.0.0.2"],
+            vec!["10.0.0.2"],
+            vec!["10.0.0.1"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut sink = crate::CaptureRingSink {
+                ring: &mut ring,
+                metrics: &NoopMetrics,
+            };
+            kept.extend(
+                p.process_with_capture(
+                    batch
+                        .into_iter()
+                        .map(|ip| {
+                            let mut d = detection(ip, Level::High);
+                            d.as_detection_mut().unwrap().event =
+                                Some(serde_json::json!({"SourceIp": ip}));
+                            d
+                        })
+                        .collect(),
+                    &mut st,
+                    now as i64,
+                    &NoopMetrics,
+                    Some(&mut sink),
+                ),
+            );
+        }
+
+        assert_eq!(kept.len(), 2, "each identity emits once, then folds");
+        assert_eq!((st.dedup.len(), st.incidents.len()), (2, 2));
+        let ids: Vec<String> = kept
+            .iter()
+            .map(|r| {
+                r.header.enrichments.as_ref().unwrap()["incident_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1], "the second incident takes the next id");
+
+        assert_eq!(ring.stats().incidents, 2);
+        let mut fingerprints = Vec::new();
+        for (result, id) in kept.iter().zip(&ids) {
+            let ip = &result.as_detection().unwrap().matched_fields[0].value;
+            let snap = ring
+                .snapshot_incident(None, id)
+                .expect("each incident has its own capture generation");
+            assert_eq!(snap.events.len(), 2);
+            assert!(snap.events.iter().all(|e| &e.event["SourceIp"] == ip));
+            fingerprints.push(snap.events[0].matches[0].fingerprint.clone().unwrap());
+        }
+        assert_ne!(fingerprints[0], fingerprints[1]);
+
+        let out = p.tick(&mut st, 10_000, &NoopMetrics);
+        let mut resolved: Vec<String> = out
+            .dedup_lines
+            .iter()
+            .map(|line| {
+                line["enrichments"]["dedup_fingerprint"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        resolved.sort();
+        fingerprints.sort();
+        assert_eq!(
+            resolved, fingerprints,
+            "captured fingerprints name the alerts dedup emits"
+        );
+    }
+
+    #[test]
     fn capture_rejects_correlation_results() {
         let p = capture_pipeline();
         let mut st = AlertPipelineState::default();
@@ -1360,7 +1809,9 @@ mod tests {
                 events: None,
                 event_refs: None,
                 event_sources: None,
+                absence: None,
             }),
+            enrichment_status: Default::default(),
         };
         p.process_with_capture(vec![correlation], &mut st, 0, &NoopMetrics, Some(&mut sink));
         assert_eq!(
@@ -1574,6 +2025,70 @@ mod tests {
                 .all(|inc| inc.first_seen != 0),
             "the least recently seen incident of tenant a went first"
         );
+    }
+
+    #[derive(Default)]
+    struct RefusalMetrics(std::sync::Mutex<Vec<&'static str>>);
+
+    impl MetricsHook for RefusalMetrics {
+        fn on_parse_error(&self) {}
+        fn on_events_processed(&self, _count: u64) {}
+        fn on_detection_matches(&self, _count: u64) {}
+        fn on_correlation_matches(&self, _count: u64) {}
+        fn observe_processing_latency(&self, _seconds: f64) {}
+        fn observe_batch_size(&self, _size: u64) {}
+        fn on_input_queue_depth_change(&self, _delta: i64) {}
+        fn on_back_pressure(&self) {}
+        fn on_output_queue_depth_change(&self, _delta: i64) {}
+        fn observe_pipeline_latency(&self, _seconds: f64) {}
+        fn set_correlation_state_entries(&self, _count: u64) {}
+        fn on_alert_pipeline_cap_refused(&self, store: &'static str) {
+            self.0.lock().unwrap().push(store);
+        }
+    }
+
+    #[test]
+    fn results_refused_by_a_full_global_cap_are_counted_per_store() {
+        let p = capped();
+        let metrics = RefusalMetrics::default();
+        let mut st = AlertPipelineState::default();
+        for i in 0..3 {
+            p.process(vec![detection(&ip(i), Level::High)], &mut st, i, &metrics);
+        }
+        assert!(metrics.0.lock().unwrap().is_empty());
+        let out = p.process(vec![detection(&ip(9), Level::High)], &mut st, 5, &metrics);
+        assert_eq!(out.len(), 1, "the refused result is still delivered");
+        assert_eq!(*metrics.0.lock().unwrap(), ["active_alerts", "incidents"]);
+        // Joining an open alert and incident refuses nothing.
+        p.process(vec![detection(&ip(0), Level::High)], &mut st, 6, &metrics);
+        assert_eq!(metrics.0.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_tenant_at_its_quota_reclaims_its_own_alert_when_the_global_cap_is_full() {
+        let mut p = pipeline(
+            "dedup:\n  fingerprint: [match.SourceIp]\n  resolve_timeout: 1h\n  max_active_alerts: 2\n",
+        );
+        p.set_tenant_quotas(AlertTenantQuotas {
+            active_alerts: Some(1),
+            ..Default::default()
+        });
+        let mut st = AlertPipelineState::default();
+        tenant_run(&p, &ip(0), "a", &mut st, 0);
+        tenant_run(&p, &ip(1), "b", &mut st, 1);
+        assert_eq!(st.dedup.len(), 2);
+        assert_eq!(tenant_run(&p, &ip(2), "a", &mut st, 2).len(), 1);
+        assert_eq!(
+            tenant_run(&p, &ip(2), "a", &mut st, 3).len(),
+            0,
+            "tenant a's new alert is tracked and folds"
+        );
+        assert_eq!(
+            tenant_run(&p, &ip(1), "b", &mut st, 4).len(),
+            0,
+            "tenant b keeps its alert"
+        );
+        assert_eq!(st.dedup.len(), 2);
     }
 
     #[test]

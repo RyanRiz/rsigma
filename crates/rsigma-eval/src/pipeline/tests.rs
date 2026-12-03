@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rsigma_parser::{CorrelationRule, SigmaString, SigmaValue};
+use rsigma_parser::{CorrelationRule, Modifier, SigmaString, SigmaValue};
 
 use super::*;
 
@@ -240,6 +240,7 @@ fn test_merge_pipelines_sorts_by_priority() {
             name: "C".to_string(),
             priority: 30,
             vars: HashMap::new(),
+            apply_modifiers: Default::default(),
             transformations: vec![],
             finalizers: vec![],
             source_refs: vec![],
@@ -248,6 +249,7 @@ fn test_merge_pipelines_sorts_by_priority() {
             name: "A".to_string(),
             priority: 10,
             vars: HashMap::new(),
+            apply_modifiers: Default::default(),
             transformations: vec![],
             finalizers: vec![],
             source_refs: vec![],
@@ -256,6 +258,7 @@ fn test_merge_pipelines_sorts_by_priority() {
             name: "B".to_string(),
             priority: 20,
             vars: HashMap::new(),
+            apply_modifiers: Default::default(),
             transformations: vec![],
             finalizers: vec![],
             source_refs: vec![],
@@ -832,6 +835,108 @@ transformations:
 }
 
 #[test]
+fn test_correlation_pipeline_sets_window_attributes() {
+    // The mode and the gap come from separate items, so the window is only
+    // consistent once every pipeline has run.
+    let yaml = r#"
+name: Sessionize
+transformations:
+  - type: set_custom_attribute
+    attribute: rsigma.window
+    value: session
+  - type: set_custom_attribute
+    attribute: rsigma.gap
+    value: 5m
+"#;
+    let pipeline = parse_pipeline(yaml).unwrap();
+    let mut corr = make_test_correlation();
+    assert_eq!(corr.window, rsigma_parser::WindowMode::Sliding);
+
+    apply_pipelines_to_correlation(&[pipeline], &mut corr).unwrap();
+
+    assert_eq!(corr.window, rsigma_parser::WindowMode::Session);
+    assert_eq!(corr.gap.as_ref().map(|g| g.seconds), Some(300));
+}
+
+#[test]
+fn test_correlation_pipeline_window_override_drops_session_gap() {
+    let rule = r#"
+title: Corr
+correlation:
+    type: event_count
+    rules:
+        - rule_a
+    group-by:
+        - User
+    timespan: 1h
+    condition:
+        gte: 3
+rsigma.window: session
+rsigma.gap: 5m
+"#;
+    let pipeline = parse_pipeline(
+        r#"
+name: Force sliding
+transformations:
+  - type: set_custom_attribute
+    attribute: rsigma.window
+    value: sliding
+"#,
+    )
+    .unwrap();
+    let mut corr = rsigma_parser::parse_sigma_yaml(rule)
+        .unwrap()
+        .correlations
+        .remove(0);
+
+    apply_pipelines_to_correlation(&[pipeline], &mut corr).unwrap();
+
+    assert_eq!(corr.window, rsigma_parser::WindowMode::Sliding);
+    assert!(corr.gap.is_none());
+    assert!(!corr.custom_attributes.contains_key("rsigma.gap"));
+}
+
+#[test]
+fn test_correlation_pipeline_session_without_gap_is_error() {
+    let pipeline = parse_pipeline(
+        r#"
+name: Sessionize without gap
+transformations:
+  - type: set_custom_attribute
+    attribute: rsigma.window
+    value: session
+"#,
+    )
+    .unwrap();
+    let mut corr = make_test_correlation();
+
+    let err = apply_pipelines_to_correlation(&[pipeline], &mut corr)
+        .expect_err("a session window needs a gap");
+    let msg = err.to_string();
+    assert!(msg.contains("requires a gap"), "{msg}");
+    assert!(msg.contains(&corr.title), "{msg}");
+}
+
+#[test]
+fn test_correlation_pipeline_invalid_window_value_is_error() {
+    let pipeline = parse_pipeline(
+        r#"
+name: Bad window
+transformations:
+  - type: set_custom_attribute
+    attribute: rsigma.window
+    value: hopping
+"#,
+    )
+    .unwrap();
+    let mut corr = make_test_correlation();
+
+    let err = apply_pipelines_to_correlation(&[pipeline], &mut corr)
+        .expect_err("an unknown window mode must error");
+    assert!(err.to_string().contains("Unknown window mode"), "{err}");
+}
+
+#[test]
 fn test_correlation_field_mapping_threshold_field_rejects_one_to_many() {
     let yaml = r#"
 name: Threshold conflict
@@ -1090,8 +1195,10 @@ sources:
             collection,
             auth,
             page_size,
+            poll_timeout,
             stix,
         } => {
+            assert_eq!(*poll_timeout, sources::DEFAULT_TAXII_POLL_TIMEOUT);
             assert_eq!(url, "https://taxii.example/api/");
             assert_eq!(collection, "91a7b528-80eb-42ed-a74d-c6fbd5a26116");
             assert_eq!(auth.bearer_token_env.as_deref(), Some("TAXII_TOKEN"));
@@ -1120,8 +1227,27 @@ sources:
 }
 
 #[test]
+fn test_parse_taxii_poll_timeout() {
+    let yaml = "sources:\n  - id: ti\n    type: taxii\n    url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116\n    poll_timeout: 90s\n";
+    match &parse_source_list(yaml).unwrap()[0].source_type {
+        sources::SourceType::Taxii { poll_timeout, .. } => {
+            assert_eq!(*poll_timeout, std::time::Duration::from_secs(90));
+        }
+        other => panic!("expected Taxii, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_parse_taxii_and_stix_rejections() {
     let cases = [
+        (
+            "type: taxii\n    url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116\n    poll_timeout: 0s\n",
+            "invalid poll_timeout '0s'",
+        ),
+        (
+            "type: taxii\n    url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116\n    poll_timeout: soon\n",
+            "invalid poll_timeout 'soon'",
+        ),
         (
             "type: taxii\n    url: https://taxii.example/api/\n    collection: not-a-uuid\n",
             "collection must be a UUID",
@@ -2327,7 +2453,7 @@ fn test_parse_source_accepts_every_key_its_type_lists() {
         ),
         (
             "taxii",
-            "url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116\n    auth: { bearer_token_env: TOKEN }\n    page_size: 100\n    stix: { max_indicators: 10 }\n    refresh: 1h\n    timeout: 30s\n",
+            "url: https://taxii.example/api/\n    collection: 91a7b528-80eb-42ed-a74d-c6fbd5a26116\n    auth: { bearer_token_env: TOKEN }\n    page_size: 100\n    poll_timeout: 10m\n    stix: { max_indicators: 10 }\n    refresh: 1h\n    timeout: 30s\n",
         ),
     ];
     let common = "on_error: use_default\n    required: false\n    default: []\n";
@@ -2372,6 +2498,40 @@ sources:
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].id, "infra_src");
     assert_eq!(sources[1].id, "threat_src");
+}
+
+#[cfg(unix)]
+#[test]
+fn sources_dir_refuses_links_out_of_it_unless_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let source =
+        "sources:\n  - id: linked\n    type: file\n    path: /tmp/x.json\n    format: json\n";
+    std::fs::write(outside.path().join("linked.yml"), source).unwrap();
+    std::fs::write(dir.path().join("own.yml"), source.replace("linked", "own")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("linked.yml"),
+        dir.path().join("linked.yml"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.path().join("own.yml"), dir.path().join("own-again.yml"))
+        .unwrap();
+    std::fs::create_dir(dir.path().join("nested")).unwrap();
+    std::fs::write(
+        dir.path().join("nested/deep.yml"),
+        source.replace("linked", "deep"),
+    )
+    .unwrap();
+
+    let error = parsing::parse_sources_dir(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("linked.yml"), "{error}");
+    assert!(error.contains("--follow-external-links"), "{error}");
+
+    let sources = parsing::parse_sources_dir_with(dir.path(), true).unwrap();
+    let ids: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["linked", "own"]);
 }
 
 // =============================================================================
@@ -3666,4 +3826,351 @@ fn field_name_processing_item_applied_survives_later_renames() {
     .unwrap();
     let transformed = transform_rule(&[pipeline], &rule).unwrap();
     assert_eq!(transformed.rule.fields, ["p.G2_s", "p.H"]);
+}
+
+fn apply_first(detection: &str, transformations: &str) -> rsigma_parser::SigmaRule {
+    let pipeline = parse_pipeline(&format!(
+        "name: first\napply_modifiers: first\ntransformations:\n{transformations}"
+    ))
+    .unwrap();
+    transform_rule(&[pipeline], &conformance_rule(detection))
+        .unwrap()
+        .rule
+}
+
+fn item_texts(item: &rsigma_parser::DetectionItem) -> Vec<String> {
+    item.values
+        .iter()
+        .map(|value| match value {
+            SigmaValue::String(s) => s.original.clone(),
+            other => panic!("expected a string, got {other:?}"),
+        })
+        .collect()
+}
+
+const NO_TRANSFORMATIONS: &str = "  - type: field_name_suffix\n    suffix: ''\n";
+
+#[test]
+fn apply_modifiers_parses_first_and_last_and_defaults_to_last() {
+    let parse = |line: &str| parse_pipeline(&format!("name: p\n{line}transformations: []\n"));
+    assert_eq!(parse("").unwrap().apply_modifiers, ApplyModifiers::Last);
+    assert_eq!(
+        parse("apply_modifiers: last\n").unwrap().apply_modifiers,
+        ApplyModifiers::Last
+    );
+    assert_eq!(
+        parse("apply_modifiers: first\n").unwrap().apply_modifiers,
+        ApplyModifiers::First
+    );
+    for invalid in ["early", "true", "[first]"] {
+        let error = parse(&format!("apply_modifiers: {invalid}\n")).unwrap_err();
+        assert!(
+            error.to_string().contains("(supported: first, last)"),
+            "{invalid}: {error}"
+        );
+    }
+}
+
+#[test]
+fn apply_modifiers_last_keeps_modifiers_on_the_item() {
+    let rule = conformance_rule("  sel:\n    F|contains: foo");
+    let pipeline = parse_pipeline(&format!(
+        "name: last\ntransformations:\n{NO_TRANSFORMATIONS}"
+    ))
+    .unwrap();
+    let transformed = transform_rule(&[pipeline], &rule).unwrap();
+    let item = &conformance_items(&transformed.rule)[0];
+    assert_eq!(item.field.modifiers, [Modifier::Contains]);
+    assert_eq!(item_texts(item), ["foo"]);
+}
+
+#[test]
+fn apply_modifiers_first_turns_string_operators_into_wildcards() {
+    let cases = [
+        ("F|contains: foo", vec!["*foo*"], vec![]),
+        ("F|startswith: foo", vec!["foo*"], vec![]),
+        ("F|endswith: foo", vec!["*foo"], vec![]),
+        (
+            "F|contains|cased: Foo",
+            vec!["*Foo*"],
+            vec![Modifier::Cased],
+        ),
+        ("F|contains|neq: foo", vec!["*foo*"], vec![Modifier::Neq]),
+        (
+            "F|contains|all: [a, b]",
+            vec!["*a*", "*b*"],
+            vec![Modifier::All],
+        ),
+        ("F|contains: 'a\\*b?'", vec!["*a\\*b?*"], vec![]),
+        ("F|contains: ''", vec!["*"], vec![]),
+        ("F|contains: '*'", vec!["*"], vec![]),
+        ("F|contains: 'foo*'", vec!["*foo*"], vec![]),
+        ("F|startswith: '*a'", vec!["*a*"], vec![]),
+        ("F|endswith: '*a'", vec!["*a"], vec![]),
+        ("F|contains: 'a\\*'", vec!["*a\\**"], vec![]),
+        ("F|endswith: '\\\\'", vec!["*\\\\"], vec![]),
+    ];
+    for (detection, values, modifiers) in cases {
+        let rule = apply_first(&format!("  sel:\n    {detection}"), NO_TRANSFORMATIONS);
+        let item = &conformance_items(&rule)[0];
+        assert_eq!(item_texts(item), values, "{detection}");
+        assert_eq!(item.field.modifiers, modifiers, "{detection}");
+    }
+}
+
+#[test]
+fn apply_modifiers_first_encodes_values() {
+    let cases = [
+        ("F|base64: foo", vec!["Zm9v"]),
+        ("F|base64|contains: foo", vec!["*Zm9v*"]),
+        (
+            "F|base64offset|contains: foo",
+            vec!["*Zm9v*", "*Zvb*", "*mb2*"],
+        ),
+        ("F|utf16be|base64: ab", vec!["AGEAYg=="]),
+        ("F|wide|contains: ab", vec!["*a\u{0}b\u{0}*"]),
+        (
+            "F|windash|contains: ' -a'",
+            vec![
+                "* -a*",
+                "* /a*",
+                "* \u{2013}a*",
+                "* \u{2014}a*",
+                "* \u{2015}a*",
+            ],
+        ),
+    ];
+    for (detection, values) in cases {
+        let rule = apply_first(&format!("  sel:\n    {detection}"), NO_TRANSFORMATIONS);
+        let item = &conformance_items(&rule)[0];
+        assert_eq!(item_texts(item), values, "{detection}");
+        assert!(item.field.modifiers.is_empty(), "{detection}");
+    }
+}
+
+#[test]
+fn apply_modifiers_first_splits_all_when_values_have_several_variants() {
+    let rule = apply_first(
+        "  sel:\n    F|base64offset|contains|all: [foo, bar]",
+        NO_TRANSFORMATIONS,
+    );
+    let items = conformance_items(&rule);
+    assert_eq!(items.len(), 2);
+    assert_eq!(item_texts(&items[0]), ["*Zm9v*", "*Zvb*", "*mb2*"]);
+    assert_eq!(item_texts(&items[1]), ["*YmFy*", "*Jhc*", "*iYX*"]);
+    assert!(items.iter().all(|item| item.field.modifiers.is_empty()));
+}
+
+#[test]
+fn apply_modifiers_first_leaves_items_it_cannot_express() {
+    for detection in [
+        "F: foo",
+        "F|re: 'f.o'",
+        "F|cidr: 10.0.0.0/8",
+        "F|fieldref|contains: G",
+        "F|contains|expand: '%x%'",
+        "F|exists: true",
+        "F|gt: 5",
+        "'|contains': foo",
+        "'|endswith': foo",
+        "'|base64offset|contains': foo",
+        "F|base64offset|contains|all|neq: [foo, bar]",
+    ] {
+        let original = conformance_rule(&format!("  sel:\n    {detection}"));
+        let rule = apply_first(&format!("  sel:\n    {detection}"), NO_TRANSFORMATIONS);
+        assert_eq!(
+            conformance_items(&rule),
+            conformance_items(&original),
+            "{detection}"
+        );
+    }
+}
+
+#[test]
+fn apply_modifiers_first_keeps_unresolved_placeholders_for_compilation_to_reject() {
+    for detection in [
+        "F|base64: '${source.x}'",
+        "F|wide|base64offset: 'a${source.'",
+        "F|utf16|contains: [ok, '${source.feed.ips}']",
+    ] {
+        let original = conformance_rule(&format!("  sel:\n    {detection}"));
+        let rule = apply_first(&format!("  sel:\n    {detection}"), NO_TRANSFORMATIONS);
+        assert_eq!(
+            conformance_items(&rule),
+            conformance_items(&original),
+            "{detection}"
+        );
+        let collection = rsigma_parser::parse_sigma_yaml(&format!(
+            "title: t\nlogsource:\n  category: test\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        ))
+        .unwrap();
+        for mode in ["first", "last"] {
+            let pipeline = parse_pipeline(&format!(
+                "name: p\napply_modifiers: {mode}\ntransformations: []\n"
+            ))
+            .unwrap();
+            let error = crate::Engine::new_with_pipeline(pipeline)
+                .add_collection(&collection)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("unresolved source placeholder"),
+                "{detection} ({mode}): {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn apply_modifiers_first_lets_value_transformations_see_the_modified_value() {
+    let replaced = apply_first(
+        "  sel:\n    F|contains: foo",
+        "  - type: replace_string\n    regex: '^f'\n    replacement: b\n",
+    );
+    assert_eq!(item_texts(&conformance_items(&replaced)[0]), ["*foo*"]);
+
+    let set = apply_first(
+        "  sel:\n    F|contains: foo",
+        "  - type: set_value\n    value: bar\n",
+    );
+    let item = &conformance_items(&set)[0];
+    assert_eq!(item_texts(item), ["bar"]);
+    assert!(item.field.modifiers.is_empty());
+
+    let encoded = apply_first(
+        "  sel:\n    F|base64: foo",
+        "  - type: replace_string\n    regex: Zm\n    replacement: XX\n",
+    );
+    assert_eq!(item_texts(&conformance_items(&encoded)[0]), ["XX9v"]);
+}
+
+#[test]
+fn apply_modifiers_first_matches_the_same_events_without_transformations() {
+    let detections = [
+        "F|contains: foo",
+        "F|startswith|cased: Foo",
+        "F|endswith|neq: foo",
+        "F|contains|all: [foo, bar]",
+        "F|base64offset|contains|all: [foo, bar]",
+        "F|base64|contains: foo",
+        "F|windash|contains: ' -a'",
+        "F|wide|base64offset|contains: foo",
+        "F|contains: ''",
+        "F|startswith: 'f*'",
+    ];
+    let events = [
+        "foo",
+        "Foo bar",
+        "xfoobarx",
+        "barfoo",
+        "Zm9vYmFy",
+        "xxZm9vxx",
+        "cmd /a",
+        "cmd \u{2013}a",
+        "ZgBvAG8A",
+        "",
+    ];
+    for detection in detections {
+        let collection = rsigma_parser::parse_sigma_yaml(&format!(
+            "title: t\nlogsource:\n  category: test\ndetection:\n  sel:\n    {detection}\n  condition: sel\n"
+        ))
+        .unwrap();
+        let matches = |mode: &str| {
+            let pipeline = parse_pipeline(&format!(
+                "name: p\napply_modifiers: {mode}\ntransformations:\n{NO_TRANSFORMATIONS}"
+            ))
+            .unwrap();
+            let mut engine = crate::Engine::new();
+            engine.add_pipeline(pipeline);
+            engine.add_collection(&collection).unwrap();
+            events
+                .iter()
+                .map(|value| {
+                    let event = serde_json::json!({ "F": value });
+                    !engine
+                        .evaluate(&crate::event::JsonEvent::borrow(&event))
+                        .is_empty()
+                })
+                .collect::<Vec<_>>()
+        };
+        let last = matches("last");
+        assert!(last.contains(&true), "{detection} matches nothing");
+        assert_eq!(matches("first"), last, "{detection}");
+    }
+}
+
+#[test]
+fn apply_modifiers_first_leaves_values_an_encoding_cannot_represent() {
+    let rule = conformance_rule("  sel:\n    F|base64|contains: ab\n    G|wide: ab");
+    let earlier = parse_pipeline(
+        "name: earlier\ntransformations:\n  - type: replace_string\n    regex: b\n    replacement: '*'\n    field_name_conditions:\n      - type: include_fields\n        fields: [F]\n  - type: replace_string\n    regex: b\n    replacement: é\n    field_name_conditions:\n      - type: include_fields\n        fields: [G]\n",
+    )
+    .unwrap();
+    let first = parse_pipeline(&format!(
+        "name: first\napply_modifiers: first\ntransformations:\n{NO_TRANSFORMATIONS}"
+    ))
+    .unwrap();
+    let transformed = transform_rule(&[earlier, first], &rule).unwrap();
+    let items = conformance_items(&transformed.rule);
+    assert_eq!(
+        items[0].field.modifiers,
+        [Modifier::Base64, Modifier::Contains]
+    );
+    assert_eq!(item_texts(&items[0]), ["a*"]);
+    assert_eq!(items[1].field.modifiers, [Modifier::Wide]);
+    assert_eq!(item_texts(&items[1]), ["aé"]);
+}
+
+#[test]
+fn a_pipeline_file_is_read_through_a_symlink_up_to_the_size_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.yml");
+    std::fs::write(&path, "name: P\ntransformations: []\n").unwrap();
+    assert_eq!(parse_pipeline_file(&path).unwrap().name, "P");
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.yml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(parse_pipeline_file(&link).unwrap().name, "P");
+    }
+
+    let big = dir.path().join("big.yml");
+    let mut body = String::from("name: Big\nvars:\n  pad:\n");
+    while body.len() as u64 <= MAX_PIPELINE_FILE_BYTES {
+        body.push_str("    - padding padding padding padding padding\n");
+    }
+    std::fs::write(&big, &body).unwrap();
+    let error = parse_pipeline_file(&big).unwrap_err().to_string();
+    assert!(error.contains("pipeline file larger than 1 MiB"), "{error}");
+
+    let error = parse_pipeline_file(dir.path()).unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_zero_rejected() {
+    let error = parse_pipeline_file(std::path::Path::new("/dev/zero"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_pipeline_bounded_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipeline.yml");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(parse_pipeline_file(&fifo).map(|_| ()));
+    });
+    let result = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("reading a FIFO pipeline path returned instead of blocking");
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("not a regular file"), "{error}");
 }

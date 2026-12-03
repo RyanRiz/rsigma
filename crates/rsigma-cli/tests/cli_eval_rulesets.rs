@@ -1,6 +1,6 @@
 //! End-to-end coverage for multi-ruleset evaluation.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -406,4 +406,183 @@ fn config_validate_reports_ruleset_list_errors() {
             "{section}: expected {expected:?} in: {text}"
         );
     }
+}
+
+#[test]
+fn absence_result_carries_the_ruleset_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules_dir = dir.path().join("rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::write(
+        rules_dir.join("absence.yml"),
+        r#"
+title: Login
+id: login-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: login
+    condition: selection
+---
+title: MFA
+id: mfa-rule
+logsource:
+    category: auth
+detection:
+    selection:
+        EventType: mfa
+    condition: selection
+---
+title: Login without MFA
+correlation:
+    type: temporal_ordered
+    rules: [login-rule, mfa-rule]
+    group-by: [User]
+    timespan: 5m
+    condition: login-rule and not mfa-rule
+"#,
+    )
+    .unwrap();
+    let config = dir.path().join("rsigma.yaml");
+    fs::write(
+        &config,
+        format!(
+            "rulesets:\n  absence:\n    sources: ['{}']\n",
+            rules_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let output = rsigma()
+        .current_dir(&dir)
+        .args([
+            "engine",
+            "eval",
+            "--config",
+            config.to_str().unwrap(),
+            "--ruleset",
+            "absence",
+            "--output-format",
+            "ndjson",
+        ])
+        .write_stdin(
+            r#"{"EventType": "login", "User": "alice", "@timestamp": 1735689600}
+"#,
+        )
+        .output()
+        .expect("run rsigma");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Login without MFA"), "{text}");
+    assert!(text.contains("\"ruleset\":\"absence\""), "{text}");
+}
+
+const ECS_RULESET_CONFIG: &str = "rulesets:
+  ecs:
+    sources: ['{root}/rules']
+    include:
+      - id: [11111111-1111-4111-8111-111111111111]
+eval:
+  rulesets:
+    - name: ecs
+      when:
+        schemas: [ecs]
+";
+
+/// `ecs_windows` and `ecs_linux` are ECS specializations that alias to `ecs`,
+/// so a ruleset bound to `ecs` evaluates them in both the single-event and the
+/// streaming paths and skips none of them.
+#[test]
+fn when_ecs_admits_ecs_platform_specializations() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, ECS_RULESET_CONFIG);
+
+    let single = eval_with_config(
+        &config,
+        &[
+            "--event",
+            r#"{"ecs":{"version":"8.11.0"},"host":{"os":{"type":"windows"}},"Image":"whoami"}"#,
+            "--output-format",
+            "ndjson",
+        ],
+    );
+    assert!(single.status.success(), "{}", stderr(&single));
+    assert_eq!(stdout(&single).matches("\"ruleset\":\"ecs\"").count(), 1);
+    assert!(
+        stats_lines(&stderr(&single)).contains("0 events skipped by when"),
+        "{}",
+        stderr(&single)
+    );
+
+    let events = dir.path().join("ecs.ndjson");
+    fs::write(
+        &events,
+        concat!(
+            r#"{"ecs":{"version":"8.11.0"},"winlog":{"channel":"Security"},"Image":"whoami"}"#,
+            "\n",
+            r#"{"ecs.version":"8.11.0","host.os.type":"windows","Image":"whoami"}"#,
+            "\n",
+            r#"{"ecs.version":"8.11.0","host.os.type":"linux","Image":"whoami"}"#,
+            "\n",
+            r#"{"ecs.version":"8.11.0","Image":"whoami"}"#,
+            "\n",
+            r#"{"Image":"whoami"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let batch = eval_with_config(
+        &config,
+        &[
+            "--event",
+            &format!("@{}", events.display()),
+            "--output-format",
+            "ndjson",
+        ],
+    );
+    assert!(batch.status.success(), "{}", stderr(&batch));
+    assert_eq!(stdout(&batch).matches("\"ruleset\":\"ecs\"").count(), 4);
+    assert!(
+        stats_lines(&stderr(&batch)).contains(
+            "ruleset ecs: 4 detection matches, 0 correlation matches, 1 events skipped by when"
+        ),
+        "only the non-ECS event is skipped: {}",
+        stderr(&batch)
+    );
+}
+
+/// `routing.aliases` in `--schema-config` count for `when` as well as for
+/// schema routing.
+#[test]
+fn when_honours_schema_config_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, ECS_RULESET_CONFIG);
+    let schema = dir.path().join("schemas.yaml");
+    fs::write(
+        &schema,
+        "schemas:
+  - name: vendor_edr
+    specificity: 120
+    match:
+      - field_present: vendor.edr_marker
+routing:
+  aliases:
+    vendor_edr: ecs_windows
+",
+    )
+    .unwrap();
+    let output = eval_with_config(
+        &config,
+        &[
+            "--schema-config",
+            schema.to_str().unwrap(),
+            "--event",
+            r#"{"vendor":{"edr_marker":1},"Image":"whoami"}"#,
+            "--output-format",
+            "ndjson",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).matches("\"ruleset\":\"ecs\"").count(), 1);
 }

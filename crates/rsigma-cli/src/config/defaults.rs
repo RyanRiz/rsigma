@@ -21,6 +21,8 @@ pub(crate) const INPUT_FORMAT: &str = "auto";
 pub(crate) const SYSLOG_TZ: &str = "+00:00";
 pub(crate) const SYSLOG_STRIP_BOM: bool = true;
 pub(crate) const BUFFER_SIZE: usize = 10_000;
+/// Most log records one OTLP request may carry.
+pub(crate) const OTLP_MAX_RECORDS: usize = 10_000;
 pub(crate) const BATCH_SIZE: usize = 128;
 pub(crate) const DRAIN_TIMEOUT: u64 = 5;
 pub(crate) const CORRELATION_ACTION: &str = "alert";
@@ -30,6 +32,14 @@ pub(crate) const MAX_CORRELATION_EVENTS: usize = 10;
 /// `CorrelationConfig::default().max_state_entries` in rsigma-eval; a
 /// drift-guard test pins the two together.
 pub(crate) const MAX_STATE_ENTRIES: usize = 100_000;
+/// Default cap on absence groups with a pending obligation or an armed
+/// deadman. Must match `CorrelationConfig::default().max_absence_entries` in
+/// rsigma-eval; a drift-guard test pins the two together.
+pub(crate) const MAX_ABSENCE_ENTRIES: usize = 100_000;
+/// Default bound on how far an event timestamp may run ahead of the wall
+/// clock. Must parse to `CorrelationConfig::default().max_future_skew` in
+/// rsigma-eval; a drift-guard test pins the two together.
+pub(crate) const MAX_FUTURE_SKEW: &str = "5m";
 pub(crate) const TIMESTAMP_FALLBACK: &str = "wallclock";
 pub(crate) const STATE_SAVE_INTERVAL: u64 = 30;
 pub(crate) const OBSERVE_FIELDS_MAX_KEYS: usize = 10_000;
@@ -56,6 +66,8 @@ pub(crate) const DISPOSITIONS_ENABLED: bool = false;
 pub(crate) const DISPOSITIONS_WINDOW: &str = "30d";
 pub(crate) const DISPOSITIONS_NUMERATOR: &str = "fp_only";
 pub(crate) const DISPOSITIONS_MIN_SAMPLE: u64 = 5;
+pub(crate) const DISPOSITIONS_MAX_RULES: usize = 10_000;
+pub(crate) const DISPOSITIONS_MAX_RULES_TOTAL: usize = 100_000;
 /// Verdict-driven evidence capture (`daemon.capture.*`). Off by default and
 /// startup-only: enabling it or changing bounds requires a daemon restart.
 pub(crate) const CAPTURE_ENABLED: bool = false;
@@ -96,11 +108,21 @@ pub(crate) const EGRESS_POLICY: &str = "default";
 /// Default match-detail verbosity for detection output. `off` preserves the
 /// historical `{ field, value }` wire shape.
 pub(crate) const MATCH_DETAIL: &str = "off";
+/// Default policy for rules that fill `expand` placeholders from event fields
+/// at match time: load them with a warning.
+pub(crate) const RUNTIME_PLACEHOLDERS: &str = "warn";
 /// Default minimum TLS version for the daemon API listener. Only consumed by
 /// the `--tls-min-version` flag, so it is gated on the same `daemon-tls`
 /// feature to avoid a dead-code warning in builds without it.
 #[cfg(feature = "daemon-tls")]
 pub(crate) const TLS_MIN_VERSION: &str = "1.3";
+/// Default TLS handshake deadline for the daemon API listener.
+#[cfg(feature = "daemon-tls")]
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: &str = "10s";
+/// API listener connection cap and read timeout (`daemon.api.max_connections`,
+/// `daemon.api.read_timeout`).
+pub(crate) const API_MAX_CONNECTIONS: usize = 1024;
+pub(crate) const API_READ_TIMEOUT: &str = "30s";
 /// `rule scorecard` verdict thresholds, the SOC quality-metrics defaults from
 /// the hackforlab detection-quality writeup. A drift-guard test pins the clap
 /// flag defaults to these constants.
@@ -133,6 +155,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             log_format: Some(LOG_FORMAT.to_string()),
             color: None,
             output_format: None,
+            allow_project_overwrite: None,
         }),
         daemon: Some(DaemonPartial {
             rules: None,
@@ -150,6 +173,9 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 auth: None,
                 allow_unauthenticated: Some(false),
                 audit: None,
+                allowed_hosts: None,
+                max_connections: Some(API_MAX_CONNECTIONS),
+                read_timeout: Some(API_READ_TIMEOUT.to_string()),
             }),
             input: Some(InputPartial {
                 source: Some(INPUT_SOURCE.to_string()),
@@ -159,6 +185,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
                 buffer_size: Some(BUFFER_SIZE),
                 batch_size: Some(BATCH_SIZE),
+                otlp_max_records: Some(OTLP_MAX_RECORDS),
                 jq: None,
                 jsonpath: None,
                 tenant: None,
@@ -183,7 +210,9 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 event_mode: Some(CORRELATION_EVENT_MODE.to_string()),
                 max_events: Some(MAX_CORRELATION_EVENTS),
                 max_state_entries: Some(MAX_STATE_ENTRIES),
+                max_absence_entries: Some(MAX_ABSENCE_ENTRIES),
                 max_group_entries: None,
+                max_future_skew: Some(MAX_FUTURE_SKEW.to_string()),
                 timestamp_fields: None,
                 timestamp_fallback: Some(TIMESTAMP_FALLBACK.to_string()),
                 emit_detections: Some(false),
@@ -200,6 +229,10 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 observe_fields_max_keys: Some(OBSERVE_FIELDS_MAX_KEYS),
                 allow_remote_include: Some(false),
                 strict_rules: Some(false),
+                runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
+                runtime_placeholder_budget: Some(
+                    rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+                ),
                 cross_rule_ac: Some(false),
                 match_detail: Some(MATCH_DETAIL.to_string()),
                 egress_policy: Some(EGRESS_POLICY.to_string()),
@@ -222,6 +255,8 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 window: Some(DISPOSITIONS_WINDOW.to_string()),
                 numerator: Some(DISPOSITIONS_NUMERATOR.to_string()),
                 min_sample: Some(DISPOSITIONS_MIN_SAMPLE),
+                max_rules: Some(DISPOSITIONS_MAX_RULES),
+                max_rules_total: Some(DISPOSITIONS_MAX_RULES_TOTAL),
             }),
             capture: Some(CapturePartial {
                 enabled: Some(CAPTURE_ENABLED),
@@ -260,6 +295,10 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
             output: None,
             fail_on_detection: Some(false),
+            runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
+            runtime_placeholder_budget: Some(
+                rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
+            ),
             finding_format: None,
             ocsf_version: None,
             schema: Some(SchemaPartial {
@@ -348,5 +387,6 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
         rulesets: None,
         // Conversion groups are declared in config files only.
         convert: None,
+        origin: Default::default(),
     }
 }

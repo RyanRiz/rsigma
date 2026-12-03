@@ -799,3 +799,304 @@ fn strip_entry_keys(value: &mut serde_json::Value) {
         _ => {}
     }
 }
+
+// =============================================================================
+// Version 3: absence state and tenant clocks
+// =============================================================================
+
+const ABSENCE_YAML: &str = r#"
+title: A
+id: a-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b-rule
+logsource:
+    category: test
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+id: missing
+correlation:
+    type: temporal
+    rules: [a-rule, b-rule]
+    group-by: [User]
+    timespan: 60s
+    condition: a-rule and not b-rule
+---
+title: Silent
+id: silent
+correlation:
+    type: temporal
+    group-by: [User]
+    timespan: 60s
+    condition: not a-rule
+"#;
+
+fn action_event(action: &str, user: &str) -> serde_json::Value {
+    json!({"Action": action, "User": user})
+}
+
+#[test]
+fn a_v3_snapshot_round_trips_absence_state_and_clocks() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    process(&mut engine, action_event("a", "alice"), 1000);
+    process(&mut engine, action_event("a", "bob"), 1010);
+
+    let snapshot = engine.export_state();
+    assert_eq!(snapshot.version, 3);
+    assert!(
+        snapshot
+            .tenants
+            .iter()
+            .any(|tenant| tenant.clock == Some(1010)),
+        "clock is exported"
+    );
+
+    let json = serde_json::to_string(&snapshot).unwrap();
+    let restored: CorrelationSnapshot = serde_json::from_str(&json).unwrap();
+    let mut engine2 = corr_engine(ABSENCE_YAML);
+    assert!(engine2.import_state(restored));
+    assert_eq!(engine2.absence_pending(), 4);
+
+    let fired = engine2.advance_clock(None, 1071);
+    let titles: Vec<&str> = fired.iter().map(|r| r.header.rule_title.as_str()).collect();
+    assert_eq!(titles, ["Missing", "Silent", "Missing", "Silent"]);
+}
+
+#[test]
+fn a_snapshot_without_absence_state_stays_version_two() {
+    let mut engine = corr_engine(EVENT_COUNT_YAML);
+    process(&mut engine, login_event("admin"), 1000);
+    assert_eq!(engine.export_state().version, 2);
+}
+
+#[test]
+fn a_kind_mismatch_drops_the_group_only() {
+    let threshold_yaml = ABSENCE_YAML.replace(
+        "condition: a-rule and not b-rule",
+        "condition:\n        gte: 1",
+    );
+    let mut threshold = corr_engine(&threshold_yaml);
+    process(&mut threshold, action_event("a", "alice"), 1000);
+    process(&mut threshold, action_event("a", "bob"), 1010);
+    let snapshot = threshold.export_state();
+    assert_eq!(snapshot.window_entries(), 4);
+
+    let mut absence = corr_engine(ABSENCE_YAML);
+    let stats = absence.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 2, "the two threshold windows are dropped");
+    assert_eq!(absence.state_count(), 2, "the two deadman windows remain");
+}
+
+#[test]
+fn a_pending_obligation_survives_hot_reload_and_fires() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    process(&mut engine, action_event("a", "alice"), 1000);
+
+    let snapshot = engine.export_state();
+    let mut reloaded = corr_engine(ABSENCE_YAML);
+    assert!(reloaded.import_state(snapshot));
+    let fired = reloaded.advance_clock(None, 1061);
+    assert_eq!(
+        fired
+            .iter()
+            .filter(|r| r.header.rule_title == "Missing")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_v2_fixture_without_a_clock_imports_unchanged() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    let snapshot: CorrelationSnapshot = serde_json::from_str(
+        r#"{"version":2,"tenants":[{"tenant":null,"windows":{"missing":[[["alice"],{"Absence":{"positive_hits":{"a-rule":[1000]},"obligations":[{"key":1000,"s_min":1000,"s_max":1000,"cancel_lo":940,"deadline":1060,"positives":1}]}}]]},"last_alert":{},"event_buffers":{},"event_ref_buffers":{}}]}"#,
+    )
+    .unwrap();
+    let stats = engine.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 1);
+    let fired = engine.advance_clock(None, 1061);
+    assert_eq!(fired.len(), 1);
+}
+
+/// `ABSENCE_YAML` with windows longer than `max_future_skew`, so a deadline
+/// for an event at the wall clock lies past the skew bound.
+fn long_absence_yaml() -> String {
+    ABSENCE_YAML.replace("timespan: 60s", "timespan: 2h")
+}
+
+fn reload(engine: &rsigma_eval::CorrelationEngine, yaml: &str) -> rsigma_eval::CorrelationEngine {
+    let json = serde_json::to_string(&engine.export_state()).unwrap();
+    let snapshot: CorrelationSnapshot = serde_json::from_str(&json).unwrap();
+    let mut reloaded = corr_engine(yaml);
+    assert!(reloaded.import_state(snapshot));
+    reloaded
+}
+
+fn fired_titled(
+    engine: &mut rsigma_eval::CorrelationEngine,
+    title: &str,
+    clock: i64,
+) -> Vec<rsigma_eval::EvaluationResult> {
+    engine
+        .advance_clock(None, clock)
+        .into_iter()
+        .filter(|r| r.header.rule_title == title)
+        .collect()
+}
+
+fn absence_deadline(result: &rsigma_eval::EvaluationResult) -> i64 {
+    result
+        .as_correlation()
+        .and_then(|body| body.absence.as_ref())
+        .expect("absence result")
+        .deadline
+}
+
+#[test]
+fn absence_obligation_survives_reload_with_long_timespan() {
+    let yaml = long_absence_yaml();
+    let now = chrono::Utc::now().timestamp();
+    let mut engine = corr_engine(&yaml);
+    process(&mut engine, action_event("a", "alice"), now);
+
+    let mut reloaded = reload(&engine, &yaml);
+    assert!(fired_titled(&mut reloaded, "Missing", now + 7200).is_empty());
+    let fired = fired_titled(&mut reloaded, "Missing", now + 7201);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(absence_deadline(&fired[0]), now + 7200);
+}
+
+#[test]
+fn negated_hit_after_reload_cancels() {
+    let yaml = long_absence_yaml();
+    let now = chrono::Utc::now().timestamp();
+    let mut engine = corr_engine(&yaml);
+    process(&mut engine, action_event("a", "alice"), now);
+
+    let mut reloaded = reload(&engine, &yaml);
+    assert_eq!(reloaded.absence_pending(), 2);
+    process(&mut reloaded, action_event("b", "alice"), now);
+    assert!(fired_titled(&mut reloaded, "Missing", now + 7201).is_empty());
+}
+
+#[test]
+fn deadman_survives_reload() {
+    let yaml = long_absence_yaml();
+    let now = chrono::Utc::now().timestamp();
+    let mut engine = corr_engine(&yaml);
+    process(&mut engine, action_event("a", "alice"), now);
+
+    let mut reloaded = reload(&engine, &yaml);
+    assert_eq!(reloaded.absence_pending(), 2);
+    assert!(fired_titled(&mut reloaded, "Silent", now + 7200).is_empty());
+    let fired = fired_titled(&mut reloaded, "Silent", now + 7201);
+    assert_eq!(fired.len(), 1);
+    assert_eq!(absence_deadline(&fired[0]), now + 7200);
+}
+
+#[test]
+fn obligation_only_group_restores_and_fires() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    let snapshot: CorrelationSnapshot = serde_json::from_str(
+        r#"{"version":3,"tenants":[{"tenant":null,"windows":{"missing":[[["alice"],{"Absence":{"obligations":[{"key":1000,"s_min":1000,"s_max":1000,"cancel_lo":940,"deadline":1060,"positives":1}]}}]]},"last_alert":{},"event_buffers":{},"event_ref_buffers":{}}]}"#,
+    )
+    .unwrap();
+    let stats = engine.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 1);
+    assert_eq!(stats.discarded_future, 0);
+    assert_eq!(engine.absence_pending(), 1);
+    assert_eq!(fired_titled(&mut engine, "Missing", 1061).len(), 1);
+}
+
+#[test]
+fn a_restored_clock_ahead_of_the_wall_clock_is_clamped() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    let now = chrono::Utc::now().timestamp();
+    let json = format!(
+        r#"{{"version":3,"tenants":[{{"tenant":null,"windows":{{}},"last_alert":{{}},"event_buffers":{{}},"event_ref_buffers":{{}},"clock":{}}}]}}"#,
+        now + 3600
+    );
+    let snapshot: CorrelationSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(engine.import_state(snapshot));
+    let clock = engine.clock(None).expect("clock restored");
+    assert!(clock <= chrono::Utc::now().timestamp(), "{clock}");
+    assert!(clock >= now);
+}
+
+#[test]
+fn obligation_anchored_past_the_skew_bound_is_dropped() {
+    let mut engine = corr_engine(ABSENCE_YAML);
+    let ahead = chrono::Utc::now().timestamp() + 3600;
+    let json = format!(
+        r#"{{"version":3,"tenants":[{{"tenant":null,"windows":{{"missing":[[["alice"],{{"Absence":{{"obligations":[{{"key":{ahead},"s_min":{ahead},"s_max":{ahead},"cancel_lo":{lo},"deadline":{hi},"positives":1}}]}}}}]]}},"last_alert":{{}},"event_buffers":{{}},"event_ref_buffers":{{}}}}]}}"#,
+        lo = ahead - 60,
+        hi = ahead + 60,
+    );
+    let snapshot: CorrelationSnapshot = serde_json::from_str(&json).unwrap();
+    let stats = engine.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 0);
+    assert_eq!(stats.discarded_future, 1);
+    assert_eq!(engine.absence_pending(), 0);
+}
+
+const SUM_YAML: &str = r#"
+title: Upload
+id: upload
+logsource:
+    category: web
+detection:
+    selection:
+        action: upload
+    condition: selection
+---
+title: Large Upload
+id: large-upload
+correlation:
+    type: value_sum
+    rules: [upload]
+    group-by: [User]
+    timespan: 300s
+    condition:
+        field: bytes
+        gte: 100
+"#;
+
+#[test]
+fn snapshot_with_null_numeric_entry_restores_other_groups() {
+    let snapshot: CorrelationSnapshot = serde_json::from_str(
+        r#"{"version":2,"tenants":[{"tenant":null,"windows":{"large-upload":[
+            [["alice"],{"NumericAgg":{"entries":[[1000,null],[1001,50.0]]}}],
+            [["bob"],{"NumericAgg":{"entries":[[1000,60.0]]}}]
+        ]},"last_alert":{},"event_buffers":{},"event_ref_buffers":{}}]}"#,
+    )
+    .unwrap();
+    let mut engine = corr_engine(SUM_YAML);
+    let stats = engine.import_state_detailed(snapshot).unwrap();
+    assert_eq!(stats.restored, 2);
+
+    let upload = |user: &str, bytes: i64| json!({"action": "upload", "User": user, "bytes": bytes});
+    let sum = |result: &rsigma_eval::ProcessResult| {
+        result
+            .correlations()
+            .next()
+            .map(|r| r.as_correlation().unwrap().aggregated_value)
+    };
+    assert_eq!(
+        sum(&process(&mut engine, upload("alice", 50), 1002)),
+        Some(100.0)
+    );
+    assert_eq!(
+        sum(&process(&mut engine, upload("bob", 40), 1002)),
+        Some(100.0)
+    );
+}

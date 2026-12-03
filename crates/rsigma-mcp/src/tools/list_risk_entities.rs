@@ -17,7 +17,7 @@ impl RsigmaMcp {
     }
 
     pub(crate) async fn run_list_risk_entities(&self) -> Value {
-        let mut value = self.daemon_get("/api/v1/risk").await;
+        let mut value = self.daemon_get(&["api", "v1", "risk"], &[]).await;
         if value.get("ok") == Some(&json!(true))
             && value
                 .get("entities")
@@ -36,8 +36,8 @@ impl RsigmaMcp {
 mod tests {
     use super::*;
     use crate::daemon::spawn_stub;
+    use crate::test_json::Json;
     use crate::tools::{block_on, operate_handler};
-    use axum::Json;
     use axum::routing::get;
 
     async fn empty() -> Json<Value> {
