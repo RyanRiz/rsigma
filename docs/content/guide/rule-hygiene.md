@@ -1,5 +1,6 @@
 ---
 description: "Keep a Sigma rule set healthy with rsigma rule hygiene: find silent, noisy, untagged, and ownerless rules, read the report, and gate retirement in CI."
+sandbox: daemon
 ---
 
 # Rule Hygiene
@@ -43,7 +44,7 @@ rsigma rule hygiene --rules ./rules --metrics http://localhost:9090/metrics
 
 A point-in-time scrape establishes silence by absence: a rule whose counter has never registered has never fired in that process. For a true last-fired timestamp, point `--metrics` at a Prometheus query-API base and pass `--metrics-window`:
 
-```bash
+```bash {sandbox="Queries a Prometheus server, which the sandbox does not run"}
 rsigma rule hygiene --rules ./rules \
     --metrics http://prometheus:9090 --metrics-window 90d \
     --silent-threshold 90d
@@ -98,7 +99,7 @@ Use `--fail-on any` to fail on any finding, or set the policy in the config file
 
 Hygiene is the static, coverage-structural half of the retirement story: it surfaces candidates from owner, tag, status, silence, noise, and field-coverage signals, and stops at flagging them. The [Detection Scorecard](detection-scorecard.md) is the quantitative keep/tune/retire verdict that fuses a backtest and coverage report (and optionally the same Prometheus volume) into a precision-driven decision. Run hygiene for the cheap, no-backtest sweep; run the scorecard when you have the backtest and coverage reports and want the graded verdict.
 
-A `hygiene.metrics` URL is honored from the user or system config, `--config`, or the flag, but not from a project file (`./rsigma.yaml`, `.rsigmarc`), which may name only a local snapshot. Fetches follow the [`default` egress policy](../reference/security.md#cli-downloads), so loopback and private Prometheus addresses work and link-local or cloud-metadata addresses are refused. {{ added "unreleased" }}
+A `hygiene.metrics` URL is honored from the user or system config, `--config`, or the flag, but not from a project file (`./rsigma.yaml`, `.rsigmarc`), which may name only a local snapshot. Fetches follow the [`default` egress policy](../reference/security.md#cli-downloads), so loopback and private Prometheus addresses work and link-local or cloud-metadata addresses are refused. {{ added "0.29.0" }}
 
 ## See also
 

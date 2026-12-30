@@ -14,12 +14,12 @@ From highest to lowest:
 
 1. **CLI flags** on the command line (e.g. `--rules /tmp/r`).
 2. **Environment variables**: uniform `RSIGMA_<SECTION>__<KEY>` (see [Environment layer](#environment-layer)) plus the legacy clap-bound names listed in [Environment Variables](environment-variables.md).
-3. **Project config**: `./rsigma.yaml` (or `./rsigma.yml`) in the current directory, then the nearest `.rsigmarc` found by walking up from the current directory. The walk stops after `$HOME` and does not leave the filesystem the current directory is on. {{ added "unreleased" }} It also stops after the root of the checkout, a directory holding version-control metadata (see [Version-control metadata](#version-control-metadata)), so a `.rsigmarc` above the repository is never read. {{ added "unreleased" }} Project files cannot set the security-sensitive keys listed in [Project config trust](#project-config-trust); those are ignored with a warning and resolve from the other layers. {{ added "0.27.0" }}
+3. **Project config**: `./rsigma.yaml` (or `./rsigma.yml`) in the current directory, then the nearest `.rsigmarc` found by walking up from the current directory. The walk stops after `$HOME` and does not leave the filesystem the current directory is on. {{ added "0.29.0" }} It also stops after the root of the checkout, a directory holding version-control metadata (see [Version-control metadata](#version-control-metadata)), so a `.rsigmarc` above the repository is never read. {{ added "0.29.0" }} Project files cannot set the security-sensitive keys listed in [Project config trust](#project-config-trust); those are ignored with a warning and resolve from the other layers. {{ added "0.27.0" }}
 4. **User config**: `$XDG_CONFIG_HOME/rsigma/config.yaml` (defaulting to `~/.config/rsigma/config.yaml`).
-5. **System config**: `/etc/rsigma/config.yaml` on Linux and macOS, `%ProgramData%\rsigma\config.yaml` (usually `C:\ProgramData\rsigma\config.yaml`) on Windows. {{ added "unreleased" }}
+5. **System config**: `/etc/rsigma/config.yaml` on Linux and macOS, `%ProgramData%\rsigma\config.yaml` (usually `C:\ProgramData\rsigma\config.yaml`) on Windows. {{ added "0.29.0" }}
 6. **Compiled defaults** baked into the binary.
 
-The system, user, and `./rsigma.yaml` layers also accept the `.yml` extension (`config.yml`, `rsigma.yml`); `.yaml` wins when both exist and both pass the [ownership check](#file-ownership). When both exist and either one fails it, the command stops with exit 3 and `error: both <path>.yaml and <path>.yml exist and <path> is not trusted; remove one`, because which file applied would otherwise be up to whoever could write the untrusted one. {{ added "unreleased" }} A discovered file is read only when it passes the ownership check.
+The system, user, and `./rsigma.yaml` layers also accept the `.yml` extension (`config.yml`, `rsigma.yml`); `.yaml` wins when both exist and both pass the [ownership check](#file-ownership). When both exist and either one fails it, the command stops with exit 3 and `error: both <path>.yaml and <path>.yml exist and <path> is not trusted; remove one`, because which file applied would otherwise be up to whoever could write the untrusted one. {{ added "0.29.0" }} A discovered file is read only when it passes the ownership check.
 
 Higher layers override lower ones **per leaf**, not whole sections; a project `.rsigmarc` that only sets `eval.rules` does not erase the rest of the user config. This matches the [clig.dev guidance](https://clig.dev/#configuration) and is what most modern CLIs implement.
 
@@ -29,7 +29,7 @@ Use [`rsigma config show`](../cli/config/show.md) to see the resolved value for 
 
 All layers that exist are loaded and merged. There is no first-match-wins fallback: a system config file is always loaded if it exists and passes the ownership check, even when a project `rsigma.yaml` is also present.
 
-The Windows system directory comes from the `ProgramData` known folder, not from the environment, and is always an absolute path on the system drive. {{ added "unreleased" }} [`rsigma config path`](../cli/config/path.md) prints every location discovery searched, with whether each file was loaded, missing, or skipped.
+The Windows system directory comes from the `ProgramData` known folder, not from the environment, and is always an absolute path on the system drive. {{ added "0.29.0" }} [`rsigma config path`](../cli/config/path.md) prints every location discovery searched, with whether each file was loaded, missing, or skipped.
 
 Passing `--config <PATH>` replaces the discovery chain entirely: only that file is loaded (and a bad path is a hard error, so misspellings surface immediately). It is read without the ownership check.
 
@@ -39,7 +39,7 @@ The `~/.config/rsigma` location is computed by honoring `XDG_CONFIG_HOME` explic
 
 ## File ownership
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 Discovery reads a system, user, or project file only when no other account could have written it. Otherwise it skips the file, prints a warning, and resolves the keys from the other layers:
 
@@ -56,7 +56,7 @@ The Windows rules leave out two write checks on purpose. Every user may create f
 
 Running `rsigma` as root (or from a container as root) in a checkout owned by another user skips that checkout's project files. Pass the file with `--config`, which is read as given, or fix the ownership (`chown`) or mode (`chmod go-w`). [`rsigma config validate`](../cli/config/validate.md) and [`rsigma config show`](../cli/config/show.md) list skipped files under `skipped_files`.
 
-The long-running servers, [`engine daemon`](../cli/engine/daemon.md) and [`mcp serve`](../cli/mcp/serve.md), do not start without the operator's own settings: when discovery skips the system or user config file, they exit with code 3 and `error: refusing to start <command>: the <layer> config <path> was skipped: <reason>`, instead of running on defaults with only a warning. Fix the file's ownership or mode, pass it with `--config`, or pass `--allow-skipped-config` to start without it. {{ added "unreleased" }}
+The long-running servers, [`engine daemon`](../cli/engine/daemon.md) and [`mcp serve`](../cli/mcp/serve.md), do not start without the operator's own settings: when discovery skips the system or user config file, they exit with code 3 and `error: refusing to start <command>: the <layer> config <path> was skipped: <reason>`, instead of running on defaults with only a warning. Fix the file's ownership or mode, pass it with `--config`, or pass `--allow-skipped-config` to start without it. {{ added "0.29.0" }}
 
 ## Project config trust
 
@@ -73,7 +73,7 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `mcp.daemon_ca` | Adds a trusted root CA for the daemon connection. |
 | `mcp.allow_operate_writes` | Registers the mutating operate tools. |
 | `mcp.rules_dir` | Only when it resolves outside the directory holding the project file, following symlinks. A rules directory inside the project is kept. |
-| `mcp.lint_config` | Only when it resolves outside the directory holding the project file, following symlinks, because the server reads it at startup and prints parse errors. A lint config inside the project is kept, and without `--rules-dir` the pipeline files it lists must lie inside the project too. {{ added "unreleased" }} |
+| `mcp.lint_config` | Only when it resolves outside the directory holding the project file, following symlinks, because the server reads it at startup and prints parse errors. A lint config inside the project is kept, and without `--rules-dir` the pipeline files it lists must lie inside the project too. {{ added "0.29.0" }} |
 | `daemon.sources` | Dynamic sources can run `command` sources and make HTTP requests. |
 | `daemon.enrichers` | Enrichers can run `command` enrichers and make HTTP requests. |
 | `daemon.dispositions.source` | A disposition pull source is a dynamic source. |
@@ -86,23 +86,24 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `daemon.input.nats_tenants` | Declares the tenant of each NATS subscription. {{ added "0.28.0" }} |
 | `daemon.nats.consumer_group` | Joins another deployment's durable consumer and pulls its messages. |
 | `daemon.api.addr` | Unless it is a loopback `host:port` (`127.0.0.1`, `::1`, `localhost`) or a `unix://` path inside the project. Client commands such as `engine incidents export` send the API token to this address, and the daemon binds it. |
-| `daemon.state.db` | Always, even inside the project. The daemon restores correlation, alert, and risk state from the database and keeps the audit trail in it, and a database a checkout ships could carry triggers or altered tables. {{ added "unreleased" }} |
-| `daemon.alert_pipeline` | The alert-pipeline file sets the NATS subject incidents are published to and the limits on silences. {{ added "unreleased" }} |
-| `daemon.risk` | The risk file sets the NATS subjects risk events and incidents are published to. {{ added "unreleased" }} |
-| `daemon.api.tls.cert` | A certificate and key a checkout ships are known to whoever wrote them, who could then impersonate the API to its clients. {{ added "unreleased" }} |
-| `daemon.api.tls.key` | The same, for the private key. {{ added "unreleased" }} |
-| `daemon.stix_store` | `type: stix` enrichers read indicators and their markings from this store. {{ added "unreleased" }} |
-| `daemon.stix_store_allow_custom` | Widens what the STIX store loads. {{ added "unreleased" }} |
+| `daemon.state.db` | Always, even inside the project. The daemon restores correlation, alert, and risk state from the database and keeps the audit trail in it, and a database a checkout ships could carry triggers or altered tables. {{ added "0.29.0" }} |
+| `daemon.alert_pipeline` | The alert-pipeline file sets the NATS subject incidents are published to and the limits on silences. {{ added "0.29.0" }} |
+| `daemon.risk` | The risk file sets the NATS subjects risk events and incidents are published to. {{ added "0.29.0" }} |
+| `daemon.correlation.maintenance` | The maintenance file suppresses correlations and sets the limits on API maintenance windows. {{ added "0.30.0" }} |
+| `daemon.api.tls.cert` | A certificate and key a checkout ships are known to whoever wrote them, who could then impersonate the API to its clients. {{ added "0.29.0" }} |
+| `daemon.api.tls.key` | The same, for the private key. {{ added "0.29.0" }} |
+| `daemon.stix_store` | `type: stix` enrichers read indicators and their markings from this store. {{ added "0.29.0" }} |
+| `daemon.stix_store_allow_custom` | Widens what the STIX store loads. {{ added "0.29.0" }} |
 | `eval.output` | Only when it resolves outside the project. `engine eval` creates or truncates the file. |
-| `backtest.findings` | Only when it resolves outside the project. `rule backtest` creates or truncates the file. {{ added "unreleased" }} |
+| `backtest.findings` | Only when it resolves outside the project. `rule backtest` creates or truncates the file. {{ added "0.29.0" }} |
 | `scorecard.report` | Only when it resolves outside the project. `rule scorecard` creates or truncates the file. |
-| `convert.defaults.output` | Only when it, or the `<output>.manifest.json` written next to it, resolves outside the project. `backend build` creates or replaces both files. {{ added "unreleased" }} |
-| `convert.groups.*.output` | The same check for each group's `output`. The warning names the group, such as `convert.groups.linux_edge.output`. {{ added "unreleased" }} |
-| `rulesets.*.output` | Only when it resolves outside the project. `ruleset build` writes the directory and deletes stale generated files in it. The warning names the ruleset. {{ added "unreleased" }} |
-| `convert.allow_delegation` | Lets `backend build` hand sigma-cli a target, format, pipeline, or option a project file set. {{ added "unreleased" }} |
-| `global.allow_project_overwrite` | Lets an output a project file names replace a file rsigma did not write. {{ added "unreleased" }} |
+| `convert.defaults.output` | Only when it, or the `<output>.manifest.json` written next to it, resolves outside the project. `backend build` creates or replaces both files. {{ added "0.29.0" }} |
+| `convert.groups.*.output` | The same check for each group's `output`. The warning names the group, such as `convert.groups.linux_edge.output`. {{ added "0.29.0" }} |
+| `rulesets.*.output` | Only when it resolves outside the project. `ruleset build` writes the directory and deletes stale generated files in it. The warning names the ruleset. {{ added "0.29.0" }} |
+| `convert.allow_delegation` | Lets `backend build` hand sigma-cli a target, format, pipeline, or option a project file set. {{ added "0.29.0" }} |
+| `global.allow_project_overwrite` | Lets an output a project file names replace a file rsigma did not write. {{ added "0.29.0" }} |
 | `daemon.api.auth` | A planted token could name any environment variable, such as `HOME`, as its secret, and a project `auth` block replaces the operator's. |
-| `daemon.api.allowed_hosts` | Widens the `Host` headers the API accepts, which reopens the API to DNS-rebinding pages. {{ added "unreleased" }} |
+| `daemon.api.allowed_hosts` | Widens the `Host` headers the API accepts, which reopens the API to DNS-rebinding pages. {{ added "0.29.0" }} |
 | `daemon.api.allow_unauthenticated` | Serves the API without authentication on a non-loopback address. |
 | `daemon.api.tls.allow_plaintext` | Serves plaintext on a non-loopback address. |
 | `daemon.api.tls.client_ca` | Decides which client certificates the API accepts. |
@@ -113,35 +114,35 @@ A project file (`./rsigma.yaml`, `./rsigma.yml`, or the nearest `.rsigmarc` abov
 | `daemon.capture.spool_dir` | Decides where retained payloads are written. |
 | `daemon.engine.egress_policy` | Can turn off the SSRF defense for HTTP sources and enrichers. |
 | `daemon.engine.allow_remote_include` | Lets pipelines include remote (HTTP or NATS) sources. |
-| `coverage.atomics` | Only when it is an `http://` or `https://` URL, which `rule coverage` downloads. A local index or `atomics/` directory is kept. {{ added "unreleased" }} |
-| `coverage.baseline` | Only when it is a URL, which `rule coverage` downloads. A local Navigator layer is kept. {{ added "unreleased" }} |
-| `visibility.mapping` | Only when it is a URL, which `rule visibility` downloads. A local mapping table is kept. {{ added "unreleased" }} |
-| `scorecard.metrics` | Only when it is a URL, which `rule scorecard` fetches. A local exposition snapshot is kept. {{ added "unreleased" }} |
-| `hygiene.metrics` | Only when it is a URL, which `rule hygiene` fetches. A local exposition snapshot is kept. {{ added "unreleased" }} |
+| `coverage.atomics` | Only when it is an `http://` or `https://` URL, which `rule coverage` downloads. A local index or `atomics/` directory is kept. {{ added "0.29.0" }} |
+| `coverage.baseline` | Only when it is a URL, which `rule coverage` downloads. A local Navigator layer is kept. {{ added "0.29.0" }} |
+| `visibility.mapping` | Only when it is a URL, which `rule visibility` downloads. A local mapping table is kept. {{ added "0.29.0" }} |
+| `scorecard.metrics` | Only when it is a URL, which `rule scorecard` fetches. A local exposition snapshot is kept. {{ added "0.29.0" }} |
+| `hygiene.metrics` | Only when it is a URL, which `rule hygiene` fetches. A local exposition snapshot is kept. {{ added "0.29.0" }} |
 
-The boolean opt-ins in the table (`mcp.allow_unconfined_paths`, `mcp.allow_sigma_cli`, `mcp.allow_operate_writes`, `daemon.api.allow_unauthenticated`, `daemon.api.tls.allow_plaintext`, `daemon.tap.enabled`, `daemon.tail.enabled`, `daemon.capture.enabled`, and `daemon.engine.allow_remote_include`) are ignored only when a project file sets them to `true`. A project file may still set them to `false`. {{ added "0.27.0" }} The same holds for `daemon.stix_store_allow_custom`, `convert.allow_delegation`, and `global.allow_project_overwrite`. {{ added "unreleased" }}
+The boolean opt-ins in the table (`mcp.allow_unconfined_paths`, `mcp.allow_sigma_cli`, `mcp.allow_operate_writes`, `daemon.api.allow_unauthenticated`, `daemon.api.tls.allow_plaintext`, `daemon.tap.enabled`, `daemon.tail.enabled`, `daemon.capture.enabled`, and `daemon.engine.allow_remote_include`) are ignored only when a project file sets them to `true`. A project file may still set them to `false`. {{ added "0.27.0" }} The same holds for `daemon.stix_store_allow_custom`, `convert.allow_delegation`, and `global.allow_project_overwrite`. {{ added "0.29.0" }}
 
-A path is inside the project when it resolves under the directory holding the project file. Relative paths resolve against the working directory, as the commands that open them do. Every existing component is resolved as it is reached, so `..`, absolute paths, and symlinks (or Windows junctions) anywhere along the path count, and `..` after a directory that does not exist yet folds back into its parent the way it will once the directory is created. On Windows the path is first normalized the way Win32 opens it, so another drive, a drive-relative path such as `D:out`, a `\\?\` or `\\.\` prefix, and legacy device names such as `NUL` are judged by what they name. {{ added "unreleased" }}
+A path is inside the project when it resolves under the directory holding the project file. Relative paths resolve against the working directory, as the commands that open them do. Every existing component is resolved as it is reached, so `..`, absolute paths, and symlinks (or Windows junctions) anywhere along the path count, and `..` after a directory that does not exist yet folds back into its parent the way it will once the directory is created. On Windows the path is first normalized the way Win32 opens it, so another drive, a drive-relative path such as `D:out`, a `\\?\` or `\\.\` prefix, and legacy device names such as `NUL` are judged by what they name. {{ added "0.29.0" }}
 
-A symlink whose target does not exist yet counts as its target, so a dangling link inside the project that points outside it is outside. A path is also refused when it lies in version-control metadata: any directory or file name below the project directory listed in [Version-control metadata](#version-control-metadata) (in any letter case, and on Windows with trailing dots or spaces or an alternate data stream such as `.git::$INDEX_ALLOCATION`), a directory that holds a Git repository under another name (a `HEAD` file next to an `objects` directory or a worktree's `commondir` file), or the target of a `gitdir:` line in a `.git` file above the path. These keys are ignored with the usual warning. {{ added "unreleased" }}
+A symlink whose target does not exist yet counts as its target, so a dangling link inside the project that points outside it is outside. A path is also refused when it lies in version-control metadata: any directory or file name below the project directory listed in [Version-control metadata](#version-control-metadata) (in any letter case, and on Windows with trailing dots or spaces or an alternate data stream such as `.git::$INDEX_ALLOCATION`), a directory that holds a Git repository under another name (a `HEAD` file next to an `objects` directory or a worktree's `commondir` file), or the target of a `gitdir:` line in a `.git` file above the path. These keys are ignored with the usual warning. {{ added "0.29.0" }}
 
-A path-typed key in a project file that names a Windows network or device path, a UNC share such as `\\host\share\x` or `//host/share/x`, or a `\\?\` or `\\.\` path, is ignored with the usual warning on every platform, before anything resolves it: resolving a UNC path on Windows connects to the host it names. This covers rule, pipeline, corpus, source, overlay, schema, and lint config paths, the local form of the inputs commands download when given a URL, every write path above, the `unix://` path of `daemon.input.source` and `daemon.api.addr`, and `mcp.rules_dir`. A list such as `eval.pipelines` is dropped whole when any entry is such a path, and a ruleset whose `sources` list held one is left with no sources, so it fails to resolve. `rule lint` likewise ignores, with a warning, a pipeline of that form that a discovered `.rsigma-lint.yml` lists. {{ added "unreleased" }}
+A path-typed key in a project file that names a Windows network or device path, a UNC share such as `\\host\share\x` or `//host/share/x`, or a `\\?\` or `\\.\` path, is ignored with the usual warning on every platform, before anything resolves it: resolving a UNC path on Windows connects to the host it names. This covers rule, pipeline, corpus, source, overlay, schema, and lint config paths, the local form of the inputs commands download when given a URL, every write path above, the `unix://` path of `daemon.input.source` and `daemon.api.addr`, and `mcp.rules_dir`. A list such as `eval.pipelines` is dropped whole when any entry is such a path, and a ruleset whose `sources` list held one is left with no sources, so it fails to resolve. `rule lint` likewise ignores, with a warning, a pipeline of that form that a discovered `.rsigma-lint.yml` lists. {{ added "0.29.0" }}
 
-Outputs a project file named (`eval.output`, `backtest.findings`, `scorecard.report`, `convert.*.output` and its manifest, and `rulesets.*.output`) are checked again when they are written, and written through directories held open from the project directory down: on Unix through directory descriptors opened without following links, on Windows through handles that keep each directory from being renamed or replaced. A directory swapped for a symlink after the check therefore cannot redirect the write, and a symlink or hard link at the output path is replaced instead of written through. {{ added "unreleased" }}
+Outputs a project file named (`eval.output`, `backtest.findings`, `scorecard.report`, `convert.*.output` and its manifest, and `rulesets.*.output`) are checked again when they are written, and written through directories held open from the project directory down: on Unix through directory descriptors opened without following links, on Windows through handles that keep each directory from being renamed or replaced. A directory swapped for a symlink after the check therefore cannot redirect the write, and a symlink or hard link at the output path is replaced instead of written through. {{ added "0.29.0" }}
 
-Such an output also does not replace an existing file that is not an earlier run's output. rsigma records a SHA-256 of every file it writes at a path a project file chose in its [artifact registry](#artifact-registry), and replaces or removes a file whose bytes still match that record. A manifest or lockfile in the checkout is not evidence, since a checkout can hold any file: `backend build` replaces a query file or manifest only when the registry recorded it, and `ruleset build` writes into a non-empty directory only when the registry recorded its `ruleset.lock.json`, and then replaces or removes each generated file only when the registry recorded that file too. Every file is checked before any is touched, so a refused build leaves the files as they were. A file that already holds exactly what the build produces is recorded as is. Pass `backend build --overwrite-untracked` or `ruleset build --force` to write anyway, for example when CI rebuilds outputs committed to the repository in a fresh checkout. {{ added "unreleased" }} `eval.output`, `backtest.findings`, and `scorecard.report` are also replaced when it holds output of the same kind: an empty file; for `eval.output` and `backtest.findings`, a table, CSV, or TSV that starts with the header row `engine eval` prints, or JSON values (one per line or pretty-printed) that are each an rsigma detection, correlation, or OCSF finding, with a cut-off last value accepted when a complete one precedes it or it opens with `rule_title`; for `scorecard.report`, a Markdown or HTML scorecard report, or the start of one. So a committed result file regenerated in CI, or one an interrupted run left half-written, is replaced, while source files, dotfiles, and documents are not. Anything else fails with `refusing to replace <path>` (or `refusing to remove <path>` for a stale generated file) and leaves the file alone. To let project outputs replace any file, set `global.allow_project_overwrite: true` in `--config`, the user or system config, or `RSIGMA_GLOBAL__ALLOW_PROJECT_OVERWRITE=true`. Outputs from flags and operator layers are written as before. {{ added "unreleased" }}
+Such an output also does not replace an existing file that is not an earlier run's output. rsigma records a SHA-256 of every file it writes at a path a project file chose in its [artifact registry](#artifact-registry), and replaces or removes a file whose bytes still match that record. A manifest or lockfile in the checkout is not evidence, since a checkout can hold any file: `backend build` replaces a query file or manifest only when the registry recorded it, and `ruleset build` writes into a non-empty directory only when the registry recorded its `ruleset.lock.json`, and then replaces or removes each generated file only when the registry recorded that file too. Every file is checked before any is touched, so a refused build leaves the files as they were. A file that already holds exactly what the build produces is recorded as is. Pass `backend build --overwrite-untracked` or `ruleset build --force` to write anyway, for example when CI rebuilds outputs committed to the repository in a fresh checkout. {{ added "0.29.0" }} `eval.output`, `backtest.findings`, and `scorecard.report` are also replaced when it holds output of the same kind: an empty file; for `eval.output` and `backtest.findings`, a table, CSV, or TSV that starts with the header row `engine eval` prints, or JSON values (one per line or pretty-printed) that are each an rsigma detection, correlation, or OCSF finding, with a cut-off last value accepted when a complete one precedes it or it opens with `rule_title`; for `scorecard.report`, a Markdown or HTML scorecard report, or the start of one. So a committed result file regenerated in CI, or one an interrupted run left half-written, is replaced, while source files, dotfiles, and documents are not. Anything else fails with `refusing to replace <path>` (or `refusing to remove <path>` for a stale generated file) and leaves the file alone. To let project outputs replace any file, set `global.allow_project_overwrite: true` in `--config`, the user or system config, or `RSIGMA_GLOBAL__ALLOW_PROJECT_OVERWRITE=true`. Outputs from flags and operator layers are written as before. {{ added "0.29.0" }}
 
-A `backend build` group whose target has no native backend runs sigma-cli. When sigma-cli would receive a `target`, `format`, `pipelines`, or `options` value a project file set (in the group or through `convert.defaults`), the group fails with `refusing to run sigma-cli` before anything is spawned, in `build` and `build --check` alike. Native targets are unaffected. To allow it, set `convert.allow_delegation: true` in `--config`, the user or system config, or `RSIGMA_CONVERT__ALLOW_DELEGATION=true`, or pass `--allow-delegation`. [`rsigma config validate`](../cli/config/validate.md) and [`rsigma config show`](../cli/config/show.md) list such groups under `refused_delegations`. {{ added "unreleased" }}
+A `backend build` group whose target has no native backend runs sigma-cli. When sigma-cli would receive a `target`, `format`, `pipelines`, or `options` value a project file set (in the group or through `convert.defaults`), the group fails with `refusing to run sigma-cli` before anything is spawned, in `build` and `build --check` alike. Native targets are unaffected. To allow it, set `convert.allow_delegation: true` in `--config`, the user or system config, or `RSIGMA_CONVERT__ALLOW_DELEGATION=true`, or pass `--allow-delegation`. [`rsigma config validate`](../cli/config/validate.md) and [`rsigma config show`](../cli/config/show.md) list such groups under `refused_delegations`. {{ added "0.29.0" }}
 
 ### Version-control metadata
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 These directory and file names mark version-control metadata: `.git`, `.hg` (Mercurial), `.svn` (Subversion), `.jj` (Jujutsu), `.sl` (Sapling), `.bzr` (Bazaar), `_darcs` (Darcs), `.pijul` (Pijul), `.fslckout` and `_FOSSIL_` (the files a Fossil checkout keeps), and `CVS`. A directory holding any of them, as a directory or a file, is the root of a checkout for the `.rsigmarc` walk and for `.rsigma-lint.yml` discovery, and no write path a project file names may lie in or under one.
 
 ### Artifact registry
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 The artifact registry is how rsigma knows a file at a project-chosen path is its own output. Each file it writes there (`eval.output`, `backtest.findings`, `scorecard.report`, a `backend build` query file and manifest, and every file `ruleset build` writes) gets a record holding the SHA-256 of its contents, named by the SHA-256 of the file's physical path. The records live in `$XDG_STATE_HOME/rsigma/artifacts`, defaulting to `~/.local/state/rsigma/artifacts` on Linux and macOS and to the local application data folder (`%LOCALAPPDATA%\rsigma\artifacts`) on Windows. The directory is created private to you (mode `0700`, records `0600`) and lives outside any checkout, so a repository cannot forge a record. A record stops matching as soon as the file is edited, and a stale generated file `ruleset build` removes loses its record. Deleting the directory only makes the next build ask for `--overwrite-untracked`, `--force`, or `global.allow_project_overwrite` once.
 
@@ -167,6 +168,7 @@ global:
   log_format: text         # text | json (maps to --log-format)
   output_format: json      # json | ndjson | table | csv | tsv (maps to --output-format)
   color: auto              # auto | always | never (maps to --color)
+  # tls_client_kx_policy: prefer-pq   # prefer-pq | require-pq | cnsa2; every outbound TLS connection
   # allow_project_overwrite: false   # let project-file outputs replace files rsigma did not write
 
 rulesets:
@@ -209,8 +211,9 @@ daemon:
   sources: [/etc/rsigma/sources]
   # alert_pipeline: /etc/rsigma/alert-pipeline.yml   # dedup (see the Alert Pipeline guide)
   # risk: /etc/rsigma/risk.yml                       # risk-based alerting (see the Risk-Based Alerting guide)
+  # stall_after: 5m        # stall a watched tenant with no input for this long (must be > 0)
   api:
-    addr: "0.0.0.0:9090"   # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
+    addr: "127.0.0.1:9090" # TCP host:port, or unix:///run/rsigma/api.sock (Unix; no TLS)
                            # non-loopback TCP needs TLS (or tls.allow_plaintext) and auth, tls.client_ca, or allow_unauthenticated
     # allow_unauthenticated: false
     # allowed_hosts: [rsigma.internal]   # extra Host values; "*" accepts any host and needs auth without anonymous_permissions
@@ -218,6 +221,7 @@ daemon:
     read_timeout: 30s      # first bytes, each request head, and each request body chunk
     # tls:
     #   handshake_timeout: 10s
+    #   kx_policy: prefer-pq   # prefer-pq | require-pq | cnsa2; the API listener
   input:
     source: stdin          # stdin | http | nats://... | unix:///run/rsigma/ingest.sock (Unix)
     format: auto
@@ -240,8 +244,18 @@ daemon:
     # max_group_entries: 10000  # per-group window-state cap; unset = 10000, raised for larger count thresholds
     max_future_skew: 5m         # timestamps further ahead of the wall clock skip correlation
     emit_detections: false      # include detection and correlation matches that only feed correlations
+    absence_max_lag: 0s         # hold an absence deadline this long while its negated sources lag; 0s fires on the tenant clock
+    # absence_retract: 1h       # let a late negated hit retract a fired absence alert within this long after its deadline
+    reorder_window: 0s          # event-time window for reordering correlation input; 0s applies it as it arrives
+    max_reorder_events: 100000  # events held for reordering across all tenants
+    # maintenance: /etc/rsigma/maintenance.yml   # maintenance file (see Maintenance file below)
   state:
     save_interval: 30
+    watchlist_archive_max_age: 90d  # retention for saved indicators of removed watchlists
+  # tenancy:
+  #   enabled: true
+  #   quotas:
+  #     maintenance: 100    # API maintenance windows per tenant
   runtime:                  # thread pools; unset keys keep the environment variable or default
     # worker_threads: 4     # Tokio workers (--worker-threads)
     # detect_threads: 8     # parsing and detection pool (--detect-threads, else RAYON_NUM_THREADS)
@@ -291,7 +305,9 @@ eval:
   #     when: { schemas: [aws_cloudtrail] }
   pipelines: [sysmon]
   input_format: auto
+  evtx_shape: flat      # flat, nested, or both for .evtx files
   fail_on_detection: false
+  strict_rules: false   # refuse to evaluate when any rule fails to parse (or --strict-rules)
   runtime_placeholders: warn  # allow | warn | reject rules that fill expand placeholders at match time (or --runtime-placeholders)
   runtime_placeholder_budget: 1000000  # steps one rule evaluation may spend on expand and fieldref comparisons (or --runtime-placeholder-budget)
   # finding_format: native   # native | ocsf. ocsf composes with json/ndjson output.
@@ -375,9 +391,9 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 
 | Section | Used by | Notes |
 |---------|---------|-------|
-| `global` | every subcommand | `global.log_format`, `global.output_format`, and `global.color`. See [Output Formats](output.md) for the format/color semantics. `global.allow_project_overwrite` lets outputs a project file names replace files rsigma did not write (see [Project config trust](#project-config-trust)). {{ added "unreleased" }} |
+| `global` | every subcommand | `global.log_format`, `global.output_format`, and `global.color`. See [Output Formats](output.md) for the format/color semantics. `global.allow_project_overwrite` lets outputs a project file names replace files rsigma did not write (see [Project config trust](#project-config-trust)). {{ added "0.29.0" }} |
 | `rulesets` | `ruleset`, `--ruleset` commands, MCP tools | Named curation of Sigma rules: sources, selectors, dependency policy, overlays, pipelines, and build output. File-only; environment variables are ignored. See [Rulesets](../guide/rulesets.md). {{ added "0.28.0" }} |
-| `convert` | `backend build` | Named conversion groups: `ruleset`, `target`, `format`, `pipelines`, `options`, `skip_unsupported`, `without_pipeline`, `output`, and opaque `metadata` copied into the manifest. `defaults` fills unset group fields. Groups are file-only; `RSIGMA_CONVERT__DEFAULTS__*` works, but `convert.groups.*` is ignored. See [`backend build`](../cli/backend/build.md). {{ added "0.28.0" }} `convert.allow_delegation` lets sigma-cli receive a target, format, pipeline, or option a project file set (see [Project config trust](#project-config-trust)). {{ added "unreleased" }} |
+| `convert` | `backend build` | Named conversion groups: `ruleset`, `target`, `format`, `pipelines`, `options`, `skip_unsupported`, `without_pipeline`, `output`, and opaque `metadata` copied into the manifest. `defaults` fills unset group fields. Groups are file-only; `RSIGMA_CONVERT__DEFAULTS__*` works, but `convert.groups.*` is ignored. See [`backend build`](../cli/backend/build.md). {{ added "0.28.0" }} `convert.allow_delegation` lets sigma-cli receive a target, format, pipeline, or option a project file set (see [Project config trust](#project-config-trust)). {{ added "0.29.0" }} |
 | `daemon` | `engine daemon` | Mirrors every non-secret daemon flag. |
 | `daemon.rulesets` | `engine daemon` | Several named rulesets evaluated side by side. Each entry is a name or `{name, when: {schemas: [...]}}`. Conflicts with `daemon.rules`. Read once at startup. See [Rulesets](../guide/rulesets.md#several-rulesets-side-by-side). {{ added "0.28.0" }} |
 | `daemon.api.tls` | `engine daemon` | Inert unless the binary is built with the `daemon-tls` feature; otherwise `config validate` warns. |
@@ -392,8 +408,18 @@ Run [`rsigma config init`](../cli/config/init.md) to scaffold a full, commented 
 | `daemon.runtime` | `engine daemon` | Thread pool sizing: `worker_threads`, `detect_threads`, and `detect_inflight` (1 to 8), each at least 1. A flag beats the key, and the key beats `RAYON_NUM_THREADS` and `RSIGMA_DETECT_INFLIGHT`. See [`engine daemon`: Throughput](../cli/engine/daemon.md#throughput). {{ added "0.28.0" }} |
 | `daemon.schema` | `engine daemon` | Schema classification and routing (`observe`, `discover`, `routing`, `partition_rules`, `config`, `on_unknown`). All opt-in. See [Schema Routing](../guide/schema-routing.md). |
 | `daemon.logsource_routing` | `engine daemon` | Conflict-based logsource pruning (`enabled`, `field_map`, `event_logsource`). `strict` is accepted and ignored. Opt-in. See [Logsource-Aware Evaluation](../guide/logsource-routing.md). |
-| `eval` | `engine eval` | Mirrors the eval flag surface. |
+| `daemon.stall_after` | `engine daemon` | How long a watched tenant may deliver no input before the daemon stalls it, emitting one `rsigma-input-stalled` result and freezing its absence clock. Must be greater than zero. Unset turns the watch off. Same as `--stall-after`. {{ added "0.30.0" }} |
+| `daemon.correlation.absence_max_lag` | `engine daemon` | How long an absence deadline is held while the sources of its negated rules lag. Default `0s`, which fires on the tenant clock. A correlation's `rsigma.absence_max_lag` overrides it. Same as `--absence-max-lag`. {{ added "0.30.0" }} |
+| `daemon.correlation.absence_retract` | `engine daemon` | How long after its deadline a fired absence alert can be retracted by a late negated hit. Unset never retracts. A correlation's `rsigma.absence_retract` overrides it. Same as `--absence-retract`. {{ added "0.30.0" }} |
+| `daemon.correlation.reorder_window` | `engine daemon` | Event-time window over which correlation input is held and released in event-time order. Default `0s`, which applies it as it arrives. Same as `--reorder-window`. {{ added "0.30.0" }} |
+| `daemon.correlation.max_reorder_events` | `engine daemon` | Most correlation events held for reordering across all tenants. Default `100000`; must be at least 1 when `reorder_window` is set. Same as `--max-reorder-events`. {{ added "0.30.0" }} |
+| `daemon.correlation.maintenance` | `engine daemon` | Path to the [maintenance file](#maintenance-file). Ignored in a project config file (see [Project config trust](#project-config-trust)). Same as `--maintenance`. {{ added "0.30.0" }} |
+| `daemon.tenancy.quotas.maintenance` | `engine daemon` | Most API maintenance windows one tenant may hold. At the quota, `POST /api/v1/maintenance` returns `429`. Requires `daemon.tenancy.enabled`. {{ added "0.30.0" }} |
+| `eval` | `engine eval` | Mirrors the eval flag surface. `--absence-max-lag`, `--absence-retract`, `--reorder-window`, `--max-reorder-events`, and `--maintenance` have no `eval` key and are set on the command line only. {{ added "0.30.0" }} |
 | `eval.ruleset`, `eval.rulesets` | `engine eval` | One named ruleset, or several evaluated side by side with optional `when` schema bindings. Set at most one of them, and neither with `eval.rules`. An empty `eval.rulesets` list counts as unset. {{ added "0.28.0" }} |
+| `eval.evtx_shape` | `engine eval` | [EVTX record shape](../guide/input-formats.md#choose-a-record-shape): `flat` (default), `nested` for the previous `Event.*` paths, or `both` for mixed rules. `--evtx-shape` takes precedence. This key does not apply to `rule backtest`, `rule draft`, or `rule tune`. {{ added "unreleased" }} |
+| `eval.timestamp_fields` | `engine eval` | List of timestamp fields to try before the defaults, in order. Repeated `--timestamp-field` flags replace this list. {{ added "unreleased" }} |
+| `eval.timestamp_fallback` | `engine eval` | If no timestamp parses, use the current time (`wallclock`, the default) or skip correlation for that event (`skip`). `--timestamp-fallback` takes precedence. {{ added "unreleased" }} |
 | `eval.output` | `engine eval` | Write results to this file instead of stdout (`-o, --output`). The CLI flag takes precedence. {{ added "0.25.0" }} |
 | `eval.schema` | `engine eval` | Schema routing for one-shot eval (`routing`, `config`, `on_unknown`). `observe`/`discover` have no effect here. |
 | `eval.logsource_routing` | `engine eval` | Conflict-based logsource pruning for one-shot eval (`enabled`, `field_map`, `event_logsource`). `strict` is accepted and ignored. |
@@ -453,6 +479,57 @@ In `config show` output the layer is one of `default`, `file`, or `env`. In a co
 ## Format versioning
 
 Every config carries `version: 1` at the top level. The loader currently accepts any value (the field is informational), but future migrations will gate on it; treat it as required when authoring new files.
+
+## Maintenance file
+
+{{ added "0.30.0" }}
+
+A maintenance file declares static maintenance windows, which suppress correlation alerts while a host or service is under planned work, and sets the limits on windows created through [`POST /api/v1/maintenance`](http-api-state.md#maintenance-windows). [`engine eval`](../cli/engine/eval.md) and [`engine daemon`](../cli/engine/daemon.md) load it with `--maintenance <PATH>`; the daemon also reads it from `daemon.correlation.maintenance`, which a project config file cannot set, because the file mutes correlations and widens what API callers may mute.
+
+```yaml
+max_maintenance_duration: 720h   # longest API window; 0 lifts the limit
+max_maintenance_windows: 1000    # most API windows across all tenants
+windows:
+  # One-off window: both starts_at and ends_at.
+  - id: db-01-patching
+    rules: ["Host stopped sending heartbeats"]
+    group:
+      host.id: db-01
+    starts_at: 2026-12-12T02:00:00Z
+    ends_at: 2026-12-12T04:00:00Z
+    comment: monthly patching
+    created_by: ops
+  # Recurring window: every Sunday 01:00 to 04:00 Berlin time, until the end of June.
+  - id: sunday-backups
+    tenant: acme
+    rules: [backup-heartbeat-missing]
+    schedule:
+      cron: "0 1 * * SUN"
+      duration: 3h
+      timezone: Europe/Berlin
+    ends_at: 2027-06-30T00:00:00Z
+```
+
+| Key | Description |
+|-----|-------------|
+| `max_maintenance_duration` | Longest API window: `ends_at` may be at most this far from the time of the request, and a schedule's `duration` at most this long. A duration string such as `720h` or `30d`. Default `720h`. `0` (also `"0"` or `0s`) lifts both bounds; any other bare number is rejected, so write `3600s` rather than `3600`. {{ added "0.30.0" }} |
+| `max_maintenance_windows` | Most API windows the daemon holds, counted across all tenants. A `POST` at the limit returns `429`. Default `1000`. `daemon.tenancy.quotas.maintenance` adds a per-tenant limit. {{ added "0.30.0" }} |
+| `windows[].id` | Required. The window's id, at most 256 bytes. An API window cannot reuse the id of a window, static or API, with the same `tenant`. {{ added "0.30.0" }} |
+| `windows[].tenant` | Tenant the window applies to. Unset applies it to every tenant. {{ added "0.30.0" }} |
+| `windows[].rules` | Correlation ids, names, or titles the window applies to, at most 32. Empty matches every correlation. {{ added "0.30.0" }} |
+| `windows[].group` | Map of group-by field to exact value, at most 32 pairs. Empty matches every group. {{ added "0.30.0" }} |
+| `windows[].starts_at`, `windows[].ends_at` | RFC 3339 times. A one-off window needs both, with `ends_at` after `starts_at`. With a `schedule`, either or both bound the series. {{ added "0.30.0" }} |
+| `windows[].schedule.cron` | Cron expression for the start of each occurrence: five fields (minute, hour, day of month, month, day of week), with day and month names allowed. A leading seconds field (six fields) and a trailing year field (seven) are also accepted. {{ added "0.30.0" }} |
+| `windows[].schedule.duration` | How long each occurrence lasts, as a duration string such as `3h`. Must be greater than zero. {{ added "0.30.0" }} |
+| `windows[].schedule.timezone` | IANA time zone the cron expression is read in, such as `Europe/Berlin`. Default UTC. {{ added "0.30.0" }} |
+| `windows[].comment` | Free text, at most 4096 bytes. {{ added "0.30.0" }} |
+| `windows[].created_by` | Who created the window, at most 256 bytes. {{ added "0.30.0" }} |
+
+A window matches a correlation alert when one of its `rules` names the correlation and every `group` pair is in the alert's group key; with both set, it covers only those groups of those correlations. At least one of the two must be set. A matching window suppresses alerts of every correlation type. For absence correlations it drops a pending obligation whose window overlaps an occurrence, and pushes an armed deadman's deadline out to at least the end of the occurrence plus the correlation's timespan. Times are compared with the tenant's event-time clock, so a replay through `engine eval` honors the windows that applied when the events happened. The [Correlation Rules](../guide/correlations.md#late-and-delayed-events) guide describes the effect on absence alerts in detail.
+
+Each string field is at most 256 bytes (the `comment` aside), and unknown keys are rejected. Recurring schedules need the `maintenance-schedules` feature of `rsigma-eval`, which the `rsigma` CLI enables by default. A file that fails to parse or validate stops `engine eval` and `engine daemon` at startup with exit code 3.
+
+The daemon re-reads the file on every reload (`SIGHUP`, `POST /api/v1/reload`, or a change the file watcher picks up). The watcher does not follow the maintenance file's own directory, so after editing the file, trigger a reload. When the file loads, its limits apply at once and its windows replace the static windows once the reload applies; API windows are kept. A file that fails to load logs a warning and keeps the previous windows and limits. The limits apply to API windows only; static windows are not bounded by them.
 
 ## See also
 

@@ -41,6 +41,7 @@ use crate::pipeline::transformations::Transformation;
 use crate::result::MatchDetailLevel;
 use crate::rule_metadata::RuleMetadataLookup;
 use crate::schema::{OnUnknown, RouteDecision, RoutingPlan, SchemaClassifier};
+use crate::source_key::LogSourceKey;
 use crate::tenant::{TenantId, tenant_at};
 
 /// Per-schema logsource pruning summary: how many rules a schema's events
@@ -101,11 +102,15 @@ fn collect_field_map(pipelines: &[Pipeline]) -> HashMap<String, Vec<String>> {
 /// Outcome of the stateless phase for one event in [`SchemaRouter::process_batch`].
 enum Routed1 {
     /// Dropped or errored (`on_unknown`): no results.
-    Skip,
+    Skip(RouteOutcome),
     /// Evaluate detections against the shared correlation store under set `set`.
     Eval {
         set: usize,
+        unknown: bool,
         detections: Vec<IdentifiedEvaluation>,
+        /// The event logsource the router resolved, when an extractor is
+        /// configured, for advancing per-source clocks.
+        logsource: Option<LogSource>,
     },
 }
 
@@ -334,7 +339,7 @@ impl<L> RouteCtx<'_, L> {
         set: usize,
         classified: &Classified<'_>,
         event: &E,
-    ) -> Vec<IdentifiedEvaluation>
+    ) -> (Vec<IdentifiedEvaluation>, Option<LogSource>)
     where
         L: ExtractLogSource<E>,
     {
@@ -348,16 +353,16 @@ impl<L> RouteCtx<'_, L> {
                 {
                     detections.extend(fallback.engine().evaluate_pruned_identified(event, &ls));
                 }
-                detections
+                (detections, Some(ls))
             }
             None => {
-                let mut detections = self.engines[set].evaluate_identified(event);
+                let mut detections = self.engines[set].evaluate_identified(event).0;
                 if classified.ambiguous
                     && let Some(fallback) = fallback
                 {
-                    detections.extend(fallback.engine().evaluate_identified(event));
+                    detections.extend(fallback.engine().evaluate_identified(event).0);
                 }
-                detections
+                (detections, None)
             }
         }
     }
@@ -370,11 +375,17 @@ impl<L> RouteCtx<'_, L> {
 fn detect_one<E: Event, L: ExtractLogSource<E>>(ctx: &RouteCtx<'_, L>, event: &E) -> Routed1 {
     let classified = ctx.classify(event);
     match ctx.plan.decide(classified.schema.as_deref()) {
-        RouteDecision::Drop | RouteDecision::Error => Routed1::Skip,
-        RouteDecision::Evaluate { set, .. } => Routed1::Eval {
-            set,
-            detections: ctx.evaluate(set, &classified, event),
-        },
+        RouteDecision::Drop => Routed1::Skip(RouteOutcome::Dropped),
+        RouteDecision::Error => Routed1::Skip(RouteOutcome::Errored),
+        RouteDecision::Evaluate { set, unknown } => {
+            let (detections, logsource) = ctx.evaluate(set, &classified, event);
+            Routed1::Eval {
+                set,
+                unknown,
+                detections,
+                logsource,
+            }
+        }
     }
 }
 
@@ -391,7 +402,7 @@ pub struct SchemaRouter<L = LogSourceExtractor> {
     /// One detection engine per pipeline-set (index = set index).
     engines: Vec<Engine>,
     /// `Sigma -> event field` map per pipeline-set, for correlation group-by.
-    field_maps: Vec<HashMap<String, Vec<String>>>,
+    field_maps: Vec<Arc<HashMap<String, Vec<String>>>>,
     /// Shared correlation store; `None` when there are no correlation rules.
     correlation: Option<CorrelationEngine>,
     /// Event-logsource extractor for conflict-based pruning; `None` disables
@@ -556,7 +567,7 @@ impl<L> SchemaRouter<L> {
             }
             engines.push(engine);
             fallbacks.push(fallback);
-            field_maps.push(collect_field_map(set));
+            field_maps.push(Arc::new(collect_field_map(set)));
         }
 
         // The shared correlation store is Sigma-native (no pipeline): group-by
@@ -569,6 +580,25 @@ impl<L> SchemaRouter<L> {
             ce.set_include_event(include_event);
             ce.set_match_detail(match_detail);
             ce.add_collection(collection)?;
+            let copies: Vec<_> = engines
+                .iter()
+                .flat_map(|engine| {
+                    engine
+                        .rules()
+                        .iter()
+                        .zip(engine.rule_sources())
+                        .map(|(rule, source)| {
+                            (
+                                rule.id.clone(),
+                                rule.name.clone(),
+                                *source,
+                                LogSourceKey::of(&rule.logsource),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            ce.register_rule_sources(copies);
             Some(ce)
         };
 
@@ -683,6 +713,41 @@ impl<L> SchemaRouter<L> {
     /// Whether this router has a correlation store.
     pub fn has_correlations(&self) -> bool {
         self.correlation.is_some()
+    }
+
+    /// Check post-pipeline rules, including partition fallbacks, without
+    /// populating the lazy fallback caches.
+    pub fn any_detection_rule(&self, matches: impl Fn(&crate::CompiledRule) -> bool) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.rules().iter().any(&matches))
+            || self
+                .fallbacks
+                .iter()
+                .flatten()
+                .any(|fallback| match fallback.engine.get() {
+                    Some(engine) => engine.rules().iter().any(&matches),
+                    None => fallback.build_engine().rules().iter().any(&matches),
+                })
+    }
+
+    /// Check the shared correlations with each pipeline set's logical-to-event field mapping.
+    pub fn any_correlation_binding(
+        &self,
+        matches: impl Fn(&[crate::CompiledCorrelation], &HashMap<String, Vec<String>>) -> bool,
+    ) -> bool {
+        self.correlation.as_ref().is_some_and(|engine| {
+            self.field_maps
+                .iter()
+                .any(|map| matches(engine.correlations(), map))
+        })
+    }
+
+    /// Timestamp lookup order in the shared correlation store, if present.
+    pub fn timestamp_fields_mut(&mut self) -> Option<&mut Vec<String>> {
+        self.correlation
+            .as_mut()
+            .map(CorrelationEngine::timestamp_fields_mut)
     }
 
     /// The rules that fill `expand` placeholders from event fields at match
@@ -985,6 +1050,100 @@ impl<L> SchemaRouter<L> {
             })
     }
 
+    /// Drain the correlation outcome counters from the shared store.
+    pub fn take_correlation_counters(&mut self) -> crate::CorrelationCounters {
+        self.correlation
+            .as_mut()
+            .map_or_else(crate::CorrelationCounters::default, |c| {
+                c.take_correlation_counters()
+            })
+    }
+
+    /// Every tracked source clock for `tenant` in the shared store.
+    pub fn source_clocks(
+        &self,
+        tenant: Option<&crate::tenant::TenantId>,
+    ) -> Vec<(crate::LogSourceKey, i64)> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.source_clocks(tenant))
+    }
+
+    /// The tenant's reorder watermark in the shared store.
+    pub fn watermark(&self, tenant: Option<&crate::tenant::TenantId>) -> Option<i64> {
+        self.correlation.as_ref().and_then(|c| c.watermark(tenant))
+    }
+
+    /// Correlation events held for reordering in the shared store.
+    pub fn reorder_held(&self) -> usize {
+        self.correlation.as_ref().map_or(0, |c| c.reorder_held())
+    }
+
+    /// Tenants with correlation events held for reordering in the shared
+    /// store.
+    pub fn reorder_tenants(&self) -> Vec<Option<crate::tenant::TenantId>> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.reorder_tenants())
+    }
+
+    /// Whether the shared store holds correlation input for reordering.
+    pub fn reorders(&self) -> bool {
+        self.correlation.as_ref().is_some_and(|c| c.reorders())
+    }
+
+    /// Replace every window of `origin` in the shared store.
+    pub fn set_maintenance_windows(
+        &mut self,
+        origin: crate::MaintenanceOrigin,
+        windows: Vec<crate::MaintenanceWindow>,
+    ) {
+        if let Some(correlation) = &mut self.correlation {
+            correlation.set_maintenance_windows(origin, windows);
+        }
+    }
+
+    /// Add one maintenance window to the shared store.
+    pub fn add_maintenance_window(
+        &mut self,
+        window: crate::MaintenanceWindow,
+    ) -> std::result::Result<(), crate::MaintenanceError> {
+        match &mut self.correlation {
+            Some(correlation) => correlation.add_maintenance_window(window),
+            None => {
+                window.validate()?;
+                Err(crate::MaintenanceError::NoCorrelations)
+            }
+        }
+    }
+
+    /// Remove `tenant`'s window with `id` from the shared store.
+    pub fn remove_maintenance_window(&mut self, tenant: Option<&TenantId>, id: &str) -> bool {
+        self.correlation
+            .as_mut()
+            .is_some_and(|c| c.remove_maintenance_window(tenant, id))
+    }
+
+    /// Every maintenance window in the shared store.
+    pub fn maintenance_windows(&self) -> Vec<crate::MaintenanceWindow> {
+        self.correlation
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.maintenance_windows())
+    }
+
+    /// The shared store's maintenance windows, borrowed.
+    pub(crate) fn maintenance_slice(&self) -> &[crate::MaintenanceWindow] {
+        self.correlation
+            .as_ref()
+            .map_or(&[], |c| c.maintenance_slice())
+    }
+
+    /// How many maintenance windows came from config and from the API, as
+    /// `(static, api)`.
+    pub fn maintenance_window_counts(&self) -> (usize, usize) {
+        crate::correlation_engine::origin_counts(self.maintenance_slice().iter())
+    }
+
     /// Import previously exported correlation state into the shared store.
     /// No-op (returns `true`) when there is no correlation store.
     pub fn import_state(&mut self, snapshot: CorrelationSnapshot) -> bool {
@@ -1014,7 +1173,7 @@ impl<L> SchemaRouter<L> {
         phase1
             .into_iter()
             .map(|routed| match routed {
-                Routed1::Skip => Vec::new(),
+                Routed1::Skip(_) => Vec::new(),
                 Routed1::Eval { detections, .. } => detections
                     .into_iter()
                     .map(|identified| identified.result)
@@ -1050,6 +1209,33 @@ impl<L> SchemaRouter<L> {
     where
         L: ExtractLogSource<E> + Sync,
     {
+        if self.correlation.is_none() && (tenants.is_empty() || tenants.len() == events.len()) {
+            return self.detect_batch(events);
+        }
+        self.reduce_batch(events, tenants, |results, _| results)
+    }
+
+    /// Like [`Self::process_batch`], retaining the routing decision even for
+    /// events that produced no results. Outcomes follow the input order.
+    pub fn process_batch_with_outcomes<E: Event + Sync>(
+        &mut self,
+        events: &[&E],
+    ) -> Vec<(ProcessResult, RouteOutcome)>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
+        self.reduce_batch(events, &[], |results, outcome| (results, outcome))
+    }
+
+    fn reduce_batch<E: Event + Sync, T>(
+        &mut self,
+        events: &[&E],
+        tenants: &[Option<TenantId>],
+        mut emit: impl FnMut(ProcessResult, RouteOutcome) -> T,
+    ) -> Vec<T>
+    where
+        L: ExtractLogSource<E> + Sync,
+    {
         if !tenants.is_empty() && tenants.len() != events.len() {
             debug_assert!(
                 false,
@@ -1062,10 +1248,10 @@ impl<L> SchemaRouter<L> {
                 tenants.len(),
                 events.len()
             );
-            return vec![ProcessResult::new(); events.len()];
-        }
-        if self.correlation.is_none() {
-            return self.detect_batch(events);
+            return events
+                .iter()
+                .map(|_| emit(Vec::new(), RouteOutcome::Errored))
+                .collect();
         }
 
         // Stateless phase: classify + route + detect. Borrows only `&self`
@@ -1077,19 +1263,38 @@ impl<L> SchemaRouter<L> {
         // event order. Disjoint field borrows let the field maps and the
         // correlation store be held at once.
         let field_maps = &self.field_maps;
-        let correlation = self.correlation.as_mut().expect("checked above");
+        let correlation = &mut self.correlation;
         phase1
             .into_iter()
             .zip(events)
             .enumerate()
             .map(|(index, (routed, event))| match routed {
-                Routed1::Skip => Vec::new(),
-                Routed1::Eval { set, detections } => {
-                    let mapped = MappedEvent::new(*event, &field_maps[set]);
-                    correlation.correlate_identified_detections_for_tenant(
-                        &mapped,
-                        detections,
-                        tenant_at(tenants, index),
+                Routed1::Skip(outcome) => emit(Vec::new(), outcome),
+                Routed1::Eval {
+                    set,
+                    unknown,
+                    detections,
+                    logsource,
+                } => {
+                    let results = if let Some(store) = correlation.as_mut() {
+                        let mapped = MappedEvent::new(*event, &field_maps[set]);
+                        store.correlate_identified_detections_for_tenant(
+                            &mapped,
+                            detections,
+                            tenant_at(tenants, index),
+                            logsource.as_ref(),
+                            Some(&field_maps[set]),
+                        )
+                    } else {
+                        detections.into_iter().map(|d| d.result).collect()
+                    };
+                    emit(
+                        results,
+                        if unknown {
+                            RouteOutcome::EvaluatedUnknown
+                        } else {
+                            RouteOutcome::Evaluated
+                        },
                     )
                 }
             })
@@ -1116,9 +1321,9 @@ impl<L> SchemaRouter<L> {
         let ctx = self.route_ctx();
         let classified = ctx.classify(event);
         let decision = self.plan.decide(classified.schema.as_deref());
-        let detections = match decision {
+        let (detections, logsource) = match decision {
             RouteDecision::Evaluate { set, .. } => ctx.evaluate(set, &classified, event),
-            RouteDecision::Drop | RouteDecision::Error => Vec::new(),
+            RouteDecision::Drop | RouteDecision::Error => (Vec::new(), None),
         };
         let schema = classified.schema;
         match decision {
@@ -1136,7 +1341,13 @@ impl<L> SchemaRouter<L> {
                 let results = match &mut self.correlation {
                     Some(ce) => {
                         let mapped = MappedEvent::new(event, &self.field_maps[set]);
-                        ce.correlate_identified_detections_for_tenant(&mapped, detections, tenant)
+                        ce.correlate_identified_detections_for_tenant(
+                            &mapped,
+                            detections,
+                            tenant,
+                            logsource.as_ref(),
+                            Some(&self.field_maps[set]),
+                        )
                     }
                     None => detections
                         .into_iter()
@@ -1758,5 +1969,127 @@ correlation:
         assert_eq!(router.absence_pending(), 0);
         assert_eq!(router.finalize().len(), 0);
         assert_eq!(router.take_absence_counters().fired, 1);
+    }
+
+    #[test]
+    fn a_routed_event_without_a_match_advances_a_schema_source_clock() {
+        let rules = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+        let collection = parse_sigma_yaml(rules).unwrap();
+        let mut router = SchemaRouter::build(
+            &collection,
+            SchemaClassifier::builtin(),
+            plan(&[]),
+            vec![vec![]],
+            CorrelationConfig::default(),
+            false,
+            MatchDetailLevel::Off,
+            Some(LogSourceExtractor::new()),
+            false,
+        )
+        .unwrap();
+        let event = json!({
+            "product": "beta",
+            "Action": "z",
+            "@timestamp": "2025-01-01T00:00:00Z"
+        });
+        let result = router.route(&JsonEvent::borrow(&event));
+        assert_eq!(result.outcome, RouteOutcome::Evaluated);
+        let clocks = router.correlation.as_ref().unwrap().source_clocks(None);
+        assert_eq!(clocks.len(), 1);
+        assert_eq!(clocks[0].0.to_string(), "beta//");
+        assert_eq!(clocks[0].1, 1735689600);
+    }
+
+    #[test]
+    fn the_new_correlation_api_is_forwarded_to_the_shared_store() {
+        let rules = r#"
+title: A
+id: a
+logsource:
+    product: alpha
+detection:
+    selection:
+        Action: a
+    condition: selection
+---
+title: B
+id: b
+logsource:
+    product: beta
+detection:
+    selection:
+        Action: b
+    condition: selection
+---
+title: Missing
+correlation:
+    type: temporal
+    rules: [a, b]
+    timespan: 60s
+    condition: a and not b
+rsigma.absence_max_lag: 10m
+"#;
+        let collection = parse_sigma_yaml(rules).unwrap();
+        let mut router = SchemaRouter::build(
+            &collection,
+            SchemaClassifier::builtin(),
+            plan(&[]),
+            vec![vec![]],
+            CorrelationConfig::default(),
+            false,
+            MatchDetailLevel::Off,
+            None,
+            false,
+        )
+        .unwrap();
+        let window = crate::MaintenanceWindow {
+            id: "w".into(),
+            tenant: None,
+            rules: vec!["Missing".into()],
+            group: Vec::new(),
+            starts_at: Some(0),
+            ends_at: Some(10),
+            schedule: None,
+            comment: None,
+            created_by: None,
+            origin: crate::MaintenanceOrigin::Api,
+        };
+        router.add_maintenance_window(window).unwrap();
+        assert_eq!(router.maintenance_windows().len(), 1);
+        assert!(router.remove_maintenance_window(None, "w"));
+        assert!(router.maintenance_windows().is_empty());
+        assert_eq!(router.reorder_held(), 0);
+        assert!(router.source_clocks(None).is_empty());
+        assert!(router.watermark(None).is_none());
+        assert_eq!(
+            router.take_correlation_counters(),
+            crate::CorrelationCounters::default()
+        );
     }
 }

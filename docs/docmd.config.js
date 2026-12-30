@@ -18,7 +18,11 @@ export default {
   favicon: "/assets/images/favicon.svg",
   theme: {
     appearance: "dark",
-    customCss: ["/assets/css/extra.css"],
+    // The home page diagram, built from home-diagram/ into assets/home-diagram/
+    // by `npm run diagram:build`, and the browser sandbox, built from sandbox/
+    // into assets/sandbox/ by `npm run sandbox:build`.
+    customCss: ["/assets/css/extra.css", "/assets/home-diagram/home-diagram.css", "/assets/sandbox/sandbox.css"],
+    customJs: ["/assets/home-diagram/loader.js", "/assets/sandbox/launcher.js"],
   },
   layout: {
     optionsMenu: {
@@ -86,6 +90,7 @@ export default {
       children: [
         { title: "Installation", path: "/getting-started/installation" },
         { title: "Quick Start", path: "/getting-started/quick-start" },
+        { title: "Try in the Browser", path: "/getting-started/try-in-browser" },
         { title: "Core Concepts", path: "/getting-started/concepts" },
         { title: "Troubleshooting", path: "/getting-started/troubleshooting" },
       ],
@@ -102,6 +107,7 @@ export default {
           collapsible: true,
           children: [
             { title: "Evaluating Rules", path: "/guide/evaluating-rules" },
+            { title: "IR Documents", path: "/guide/ir-documents" },
             { title: "Correlation Rules", path: "/guide/correlations" },
             { title: "Array Matching", path: "/guide/array-matching" },
             { title: "Drafting Rules from Logs", path: "/guide/rule-drafting" },
@@ -177,6 +183,7 @@ export default {
               ],
             },
             { title: "MCP Server", path: "/guide/mcp-server" },
+            { title: "pySigma Backend", path: "/guide/pysigma-backend" },
           ],
         },
       ],
@@ -210,6 +217,7 @@ export default {
           collapsible: true,
           children: [
             { title: "parse", path: "/cli/rule/parse" },
+            { title: "lower", path: "/cli/rule/lower" },
             { title: "validate", path: "/cli/rule/validate" },
             { title: "lint", path: "/cli/rule/lint" },
             { title: "fmt", path: "/cli/rule/fmt" },
@@ -303,6 +311,8 @@ export default {
         { title: "rsigma-runtime", path: "/library/runtime" },
         { title: "rsigma-mcp", path: "/library/mcp" },
         { title: "rstix", path: "/library/rstix" },
+        { title: "Embedding", path: "/library/embedding" },
+        { title: "Python", path: "/library/python" },
       ],
     },
     {
@@ -324,6 +334,8 @@ export default {
             { title: "sigma-cli delegation", path: "/reference/backends/sigma-cli" },
           ],
         },
+        { title: "pySigma Conformance", path: "/reference/python-conformance" },
+        { title: "Sigma Engine Comparison", path: "/reference/sigma-engines" },
         { title: "Prometheus Metrics", path: "/reference/metrics" },
         {
           title: "HTTP API",

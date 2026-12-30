@@ -37,7 +37,7 @@ The crate is sync-only (no tokio/reqwest).
 | `IrRule` / `IrDetection` / `IrMatcher` / `IrCondition` | Detection-rule HIR. `IrCondition::Selector` keeps the quantifier and name pattern. |
 | `IrMatcher::Str` + `IrPattern` | Faithful, wildcard-aware, original-case string match. |
 | `IrMatcher::Encoded` + `IrEncoding` | Explicit encoding transforms (`base64`, `wide`, `windash`, …) over a wildcard-aware `pattern`. {{ added "0.24.0" }} |
-| `encoding::expand_encoded` / `encoding::expand_encoded_detections` / `encoding::expand_encoded_matcher` | Replay an `Encoded` matcher into the plain string matches its encodings produce (windash variants, UTF-16, base64 and base64offset), for one value, a whole detection map, or one matcher. Eval compiles them and conversion renders them, so both agree on the variants. `encoding::MAX_WINDASH_DASHES` caps windash expansion of one value. {{ added "0.24.0" }} `lower_rule`, `lower_filter`, `lower_detection`, and `lower_detection_item` reject detections over the `\|windash` budget (see `rsigma_parser::validate::check_windash_budget`), after any pipeline has run, with an error naming the rule. {{ added "unreleased" }} `encoding::expand_encoded_detection` covers one detection, and `encoding::check_encodable` rejects a value an encoding chain cannot represent, as lowering does. {{ added "unreleased" }} |
+| `encoding::expand_encoded` / `encoding::expand_encoded_detections` / `encoding::expand_encoded_matcher` | Replay an `Encoded` matcher into the plain string matches its encodings produce (windash variants, UTF-16, base64 and base64offset), for one value, a whole detection map, or one matcher. Eval compiles them and conversion renders them, so both agree on the variants. `encoding::MAX_WINDASH_DASHES` caps windash expansion of one value. {{ added "0.24.0" }} `lower_rule`, `lower_filter`, `lower_detection`, and `lower_detection_item` reject detections over the `\|windash` budget (see `rsigma_parser::validate::check_windash_budget`), after any pipeline has run, with an error naming the rule. {{ added "0.29.0" }} `encoding::expand_encoded_detection` covers one detection, and `encoding::check_encodable` rejects a value an encoding chain cannot represent, as lowering does. {{ added "0.29.0" }} |
 | `IrMatcher::Expand` | A `\|expand` value with placeholders left for match time, with the string operator in `op`. {{ added "0.24.0" }} |
 | `IrNumber` / `NumericLiteral` | A numeric matcher value. `NumericLiteral` keeps a rule integer as an exact `i64` and a fractional value as an `f64`, and its `Display` renders integers digit for digit. {{ added "0.25.0" }} |
 | `IrCorrelation` / `IrFilter` | Correlation and filter HIR. |
@@ -57,7 +57,7 @@ The crate is sync-only (no tokio/reqwest).
 - CBOR is the binary format: the HIR embeds `LogSource`, whose `#[serde(flatten)]` custom-key map serializes with an unknown length that fixed-layout encoders reject.
 - `cache::to_json` gives a human-readable debug export of the same header-plus-rules shape.
 - All HIR types derive `serde::{Serialize, Deserialize}`; the embedded `rsigma-parser` types gained `Deserialize` so the HIR round-trips.
-- Deserializing an `IrCondition`, `IrDetection`, or `IrMatcher` fails once the tree is deeper than `MAX_HIR_DEPTH` (256), counting the levels of all three together, so a crafted blob cannot build a tree that later walks overflow the stack on. `decode_rules` allows the CBOR nesting every such tree needs, so the deepest rule the parser accepts round-trips, and it decodes on its own stack so the caller's stack size does not matter. {{ added "unreleased" }}
+- Deserializing an `IrCondition`, `IrDetection`, or `IrMatcher` fails once the tree is deeper than `MAX_HIR_DEPTH` (256), counting the levels of all three together, so a crafted blob cannot build a tree that later walks overflow the stack on. `decode_rules` allows the CBOR nesting every such tree needs, so the deepest rule the parser accepts round-trips, and it decodes on its own stack so the caller's stack size does not matter. {{ added "0.29.0" }}
 
 ## Optimization passes
 
@@ -78,7 +78,46 @@ Each pass preserves the match decision and the set of matched selections and fie
 - An `|expand` value whose placeholders are all resolved by the pipeline lowers to an ordinary string matcher; only values with placeholders left become `IrMatcher::Expand`. {{ added "0.24.0" }}
 - An empty value list (`Field: []`) lowers to `IrMatcher::Null`, or `Not(Null)` under `|neq`. {{ added "0.24.0" }}
 
+## IR documents
+
+{{ added "0.30.0" }}
+
+`rsigma_ir::document` is the versioned JSON form of the HIR that `rsigma rule lower`, the pySigma backend, and the Python bindings write, and that every rsigma rule loader reads. See [IR Documents](../guide/ir-documents.md) for the format.
+
+| Type / function | Purpose |
+|-----------------|---------|
+| `IrDocument` | The envelope: optional `$schema`, `format` (`IR_DOCUMENT_FORMAT`, `"rsigma-ir"`), `ir_schema_version` (`HIR_SCHEMA_VERSION`), optional `producer`, `rules`, and `correlations`. `IrDocument::new` builds one for the current version, and `into_collection` raises it into a `SigmaCollection`, failing the whole document on the first entry that does not raise. |
+| `encode_document_json` | Canonical JSON: keys sorted at every level, compact or pretty, with no trailing newline. |
+| `decode_document_json` / `decode_document_stream` | Decode one document, or one or more concatenated documents merged into one. Both check the envelope first, reject unknown keys, strip a byte order mark, and refuse nesting past `MAX_DOCUMENT_NESTING`. |
+| `document_entry_ranges` | The pointer (`/rules/0`) and byte range of every entry of the first document, for editors. It never fails. |
+| `DocumentError` | Why a document could not be read, decoded, or loaded (`#[non_exhaustive]`). `into_parser_error` turns it into a `SigmaParserError` so callers report documents and YAML through one path. |
+| `raise_correlation` | Raise an `IrCorrelation` back to a parsed correlation, rechecking the timespan, the extended condition identifiers, and the window and gap. `raise_rule` does the same for rules. |
+| `looks_like_ir_document` / `is_ir_document_file` / `is_rule_file` | Recognize a document by path and content. Without a path only a complete document counts. `is_rule_file` accepts Sigma YAML files and `.json` documents. |
+| `parse_rules_text` / `parse_rules_file` / `parse_rules_directory` | Load Sigma YAML or IR documents into a `SigmaCollection`. |
+| `contains_ir_documents` | Whether any of the given paths is, or holds, a document. |
+| `RULE_FILE_READER` | A `rsigma_parser::RuleFileReader` that reads YAML and documents. Put it in `ResolveOptions::reader` or pass it to `parse_rules_directory_with` and the `*_with_reader` lint functions. |
+| `RuleSources` / `SourceEntry` | A document's rules and correlations emitted as Sigma YAML, with each entry's pointer and line range, and `remap` to move a lint finding back to its entry. |
+| `format_document` / `FormattedDocument` | Rewrite a document as canonical pretty JSON with a trailing newline. |
+| `fix_document` / `FixedDocument` | Apply the safe lint fixes to a document's rules and re-encode it. Behind the `fix` feature. |
+| `set_rule_custom_attributes` | Add missing custom attributes to the single detection rule of a document, as `rule doc --scaffold --in-place` does. |
+| `document_schema` | The JSON Schema of `IrDocument`, with every object closed. Behind the `schema` feature; the committed copy is `crates/rsigma-ir/schema/ir-document.schema.json`. |
+
+```rust
+use rsigma_ir::{DocumentError, IrDocument, decode_document_stream, encode_document_json};
+
+fn round_trip() -> Result<(), DocumentError> {
+    let document = IrDocument::new(vec![], vec![], Some("example".into()));
+    let text = encode_document_json(&document, true)?;
+    let collection = decode_document_stream(&text)?.into_collection()?;
+    assert!(collection.rules.is_empty());
+    Ok(())
+}
+```
+
+Two features are off by default: `schema` (pulls in `schemars` for `document_schema`) and `fix` (enables `fix_document` through `rsigma-parser`'s `fix` feature).
+
 ## Related
 
-- [`rsigma-eval`](eval.md): `compile_rule` (IR path) and `Engine::save_hir` and `load_hir` (HIR restart cache).
-- [`rsigma-parser`](parser.md): source AST.
+- [`rsigma-eval`](eval.md): `compile_rule` (IR path), `Engine::save_hir` and `load_hir` (HIR restart cache), and `lower_document`.
+- [`rsigma-parser`](parser.md): source AST and `RuleFileReader`.
+- [IR Documents](../guide/ir-documents.md): the document format for users.

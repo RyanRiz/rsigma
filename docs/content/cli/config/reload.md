@@ -1,12 +1,13 @@
 ---
-description: "Reference for rsigma config reload: ask a running rsigma daemon to hot-reload its Sigma rules, pipelines, enrichers, and TLS material without a restart."
+description: "Reference for rsigma config reload: hot-reload rules, pipelines, dynamic sources, enrichers, and TLS material without a restart."
+sandbox: daemon
 ---
 
 # `rsigma config reload`
 
 {{ added "0.14.0" }}
 
-Ask a running daemon to hot-reload its rules, pipelines, enrichers, and TLS material.
+Ask a running daemon to hot-reload its rules, pipelines, dynamic sources, enrichers, and TLS material.
 
 ## Synopsis
 
@@ -16,7 +17,7 @@ rsigma config reload [--addr <ADDR>] [--config <PATH>]
 
 ## Description
 
-Sends an empty `POST /api/v1/reload` to the daemon's HTTP API. The request goes through the daemon's central debounced reload task, the same path used by `SIGHUP` on Unix and the file watcher. Cross-platform (works on Windows, where `SIGHUP` does not exist).
+Sends an empty `POST /api/v1/reload` to the daemon's HTTP API. The request goes through the daemon's central debounced reload task, the same path used by `SIGHUP` on Unix and the file watcher. That reload re-reads the `--source` files and the dispositions pull source as well as the rules, pipelines, enrichers, and TLS material; a source change is applied with the rule rebuild or rejected as a whole. Cross-platform (works on Windows, where `SIGHUP` does not exist). {{ added "0.30.0" }}
 
 The address comes from `--addr` or from the `daemon.api.addr` field of the resolved config. Wildcard bind addresses (`0.0.0.0`, `[::]`) are mapped to the corresponding loopback address so the client can connect.
 
@@ -46,7 +47,7 @@ rsigma config reload --addr daemon.internal:9090
 
 Reload a TLS-protected daemon:
 
-```bash
+```bash {sandbox="Needs a daemon serving TLS on port 9443"}
 rsigma config reload --addr https://daemon.internal:9443
 ```
 

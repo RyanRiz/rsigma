@@ -36,11 +36,11 @@ A rule tagged with a sub-technique (`attack.t1059.001`) counts toward its parent
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. May also be supplied via `coverage.rules`. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. Repeatable. May also be supplied via `coverage.rules`. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to map instead of `--rules`. May also be supplied via `coverage.ruleset`. {{ added "0.28.0" }} |
 | `--navigator <FILE>` | unset | Write an ATT&CK Navigator layer (format 4.5) to this file. |
-| `--atomics [<PATH_OR_URL>]` | unset | Cross-reference the Atomic Red Team index. A bare `--atomics` uses the upstream `atomics/Indexes/index.yaml`; pass a local `index.yaml`, an atomic-red-team `atomics/` directory, or a URL. May also be supplied via `coverage.atomics`. A URL from a project config file (`./rsigma.yaml`, `.rsigmarc`) is ignored with a warning; set it in the user or system config, `--config`, or the flag. {{ added "unreleased" }} |
-| `--baseline [<PATH_OR_URL>]` | unset | Cross-reference a baseline Navigator layer. A bare `--baseline` uses the SigmaHQ coverage heatmap; pass a local path or URL. May also be supplied via `coverage.baseline`. A URL from a project config file (`./rsigma.yaml`, `.rsigmarc`) is ignored with a warning; set it in the user or system config, `--config`, or the flag. {{ added "unreleased" }} |
+| `--atomics [<PATH_OR_URL>]` | unset | Cross-reference the Atomic Red Team index. A bare `--atomics` uses the upstream `atomics/Indexes/index.yaml`; pass a local `index.yaml`, an atomic-red-team `atomics/` directory, or a URL. May also be supplied via `coverage.atomics`. A URL from a project config file (`./rsigma.yaml`, `.rsigmarc`) is ignored with a warning; set it in the user or system config, `--config`, or the flag. {{ added "0.29.0" }} |
+| `--baseline [<PATH_OR_URL>]` | unset | Cross-reference a baseline Navigator layer. A bare `--baseline` uses the SigmaHQ coverage heatmap; pass a local path or URL. May also be supplied via `coverage.baseline`. A URL from a project config file (`./rsigma.yaml`, `.rsigmarc`) is ignored with a warning; set it in the user or system config, `--config`, or the flag. {{ added "0.29.0" }} |
 | `--targets <FILE>` | unset | Cross-reference a target technique list (one technique ID per line; `#` comments allowed). May also be supplied via `coverage.targets`. |
 | `--fail-on-gaps` | off | Exit `1` when any requested cross-reference reports uncovered techniques. May also be supplied via `coverage.fail_on_gaps`. Same meaning under `--emit atomics-plan`. |
 | `--emit <report\|atomics-plan>` | `report` | What to print. `report` is the coverage document (default). `atomics-plan` emits, for each uncovered-but-testable technique, the Atomic Red Team test names, GUIDs, platforms, and ready-to-paste `Invoke-AtomicTest` invocations. Requires `--atomics` (a config-file `coverage.atomics` counts). CLI-only; not a config key. {{ added "0.22.0" }} |
@@ -48,9 +48,9 @@ A rule tagged with a sub-technique (`attack.t1059.001`) counts toward its parent
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the discovery chain. |
 | `--dry-run` | off | Print the effective `coverage` section and exit `0` without running. |
 
-Bare `--atomics` and `--baseline` fetch their default upstream sources over HTTP and cache them for 7 days under the user cache directory (`~/.cache/rsigma/coverage` on Linux), with a stale-cache fallback when offline. Downloads follow the [`default` egress policy](../../reference/security.md#cli-downloads), so a URL or redirect that leads to a link-local or cloud-metadata address fails. {{ added "unreleased" }}
+Bare `--atomics` and `--baseline` fetch their default upstream sources over HTTP and cache them for 7 days under the user cache directory (`~/.cache/rsigma/coverage` on Linux), with a stale-cache fallback when offline. Downloads follow the [`default` egress policy](../../reference/security.md#cli-downloads), so a URL or redirect that leads to a link-local or cloud-metadata address fails. {{ added "0.29.0" }}
 
-The global `--output-format` applies. For `--emit report` (the default): `table` (the TTY default) renders the human report with gap sections, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per technique. For `--emit atomics-plan`: `json` emits the plan document, `ndjson`/`csv`/`tsv` emit one row per runnable test (`TECHNIQUE`, `TEST`, `GUID`, `PLATFORMS`, `INVOCATION`), and `table` renders a human summary grouped by technique.
+The global `--output-format` applies. Without an explicit `--output-format`, the report is pretty JSON on a terminal and NDJSON when piped. For `--emit report` (the default): `table` renders the human report with gap sections, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per technique. For `--emit atomics-plan`: `json` emits the plan document, `ndjson`/`csv`/`tsv` emit one row per runnable test (`TECHNIQUE`, `TEST`, `GUID`, `PLATFORMS`, `INVOCATION`), and `table` renders a human summary grouped by technique.
 
 ## Targets file
 
@@ -108,20 +108,20 @@ Open `coverage.json` in the [ATT&CK Navigator](https://mitre-attack.github.io/at
 
 ### Diff your coverage against the SigmaHQ baseline
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ coverage baseline"}
 rsigma rule coverage -r rules/ --baseline --output-format json | jq '.baseline'
 ```
 
 ### Find techniques with atomics but no detection rule
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --output-format json \
     | jq '.atomics.atomics_without_rule'
 ```
 
 ### Emit a runnable Atomic Red Team test plan
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --emit atomics-plan --output-format tsv \
     | cut -f5 | tail -n +2
 ```

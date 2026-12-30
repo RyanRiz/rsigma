@@ -1,5 +1,6 @@
 ---
 description: "Run real-time Sigma detection with the RSigma daemon: inputs, sinks, hot-reload, correlation state persistence, and the HTTP API for health and metrics."
+sandbox: streaming
 ---
 
 # Streaming Detection
@@ -30,7 +31,7 @@ A single daemon process binds one event source, one or more output sinks, a mana
 
 ## Start the daemon
 
-Start with `--input http` so the process stays up while you probe it. Detections go to stdout by default; the management API binds `--api-addr` (default `0.0.0.0:9090`):
+Start with `--input http` so the process stays up while you probe it. Detections go to stdout by default; the management API binds `--api-addr` (default `127.0.0.1:9090`):
 
 ```bash
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090
@@ -99,7 +100,7 @@ rsigma engine daemon -r rules/ --timestamp-field time --timestamp-field _ts
 
 When an event has no parseable timestamp, the daemon falls back to the wall clock by default. Pass `--timestamp-fallback skip` to instead drop the event from correlation state (detections still fire). This is what you want for forensic replay of historical data.
 
-A timestamp more than `--max-future-skew` (default `5m`, config key `daemon.correlation.max_future_skew`) ahead of the wall clock also keeps the event out of correlation state, counted in `rsigma_correlation_future_events_skipped_total`, and a smaller lead is clamped to the wall clock. State restored from `--state-db` gets the same bound. {{ added "unreleased" }}
+A timestamp more than `--max-future-skew` (default `5m`, config key `daemon.correlation.max_future_skew`) ahead of the wall clock also keeps the event out of correlation state, counted in `rsigma_correlation_future_events_skipped_total`, and a smaller lead is clamped to the wall clock. State restored from `--state-db` gets the same bound. {{ added "0.29.0" }}
 
 ### Window modes
 
@@ -131,19 +132,32 @@ correlation:
     gap: 5m
 ```
 
-The `custom_attributes:` block wins over a top-level `rsigma.*` key, and either wins over the `correlation` keys. {{ added "unreleased" }} A pipeline's `set_custom_attribute` and a ruleset overlay can also set `rsigma.window` and `rsigma.gap`. An override that switches to `sliding` or `tumbling` drops the gap, and one that switches to `session` needs a gap. The engine reads the resolved value either way.
+The `custom_attributes:` block wins over a top-level `rsigma.*` key, and either wins over the `correlation` keys. {{ added "0.29.0" }} A pipeline's `set_custom_attribute` and a ruleset overlay can also set `rsigma.window` and `rsigma.gap`. An override that switches to `sliding` or `tumbling` drops the gap, and one that switches to `session` needs a gap. The engine reads the resolved value either way.
 
-Window decisions are made per group against the events it retains, not a global watermark, and the retained events stay ordered by timestamp whatever order they arrive in. A late event joins the window it belongs to, and is discarded when that window has already passed: a sliding window ends at the newer of the event and the group's newest entry, so an event older than that window is dropped; a tumbling window drops an event from an earlier bucket rather than letting it reset the active one; and a session window drops an event from a session that already closed rather than restarting or extending the current one. An older event never moves a group's newest timestamp back, so it cannot make an active session look idle. {{ added "unreleased" }} Window bookkeeping is derived from the per-group timestamps already tracked, so persisted state (`--state-db`) stays compatible and survives upgrades.
+Without a reorder window, window decisions are made per group against the events it retains, and the retained events stay ordered by timestamp whatever order they arrive in. A late event joins the window it belongs to, and is discarded when that window has already passed: a sliding window ends at the newer of the event and the group's newest entry, so an event older than that window is dropped; a tumbling window drops an event from an earlier bucket rather than letting it reset the active one; and a session window drops an event from a session that already closed rather than restarting or extending the current one. An older event never moves a group's newest timestamp back, so it cannot make an active session look idle. {{ added "0.29.0" }} Window bookkeeping is derived from the per-group timestamps already tracked, so persisted state (`--state-db`) stays compatible and survives upgrades.
+
+With `--reorder-window` (config key `daemon.correlation.reorder_window`), correlation input first passes through a per-tenant reorder buffer. Each tenant has a watermark, its newest event time minus the window. An event's correlation input is held until the watermark passes its timestamp and is then applied in timestamp order, ties in arrival order, so events that arrive up to one window out of order reach the per-group rules above sorted. Detections are emitted at once. An event already behind the watermark is applied at once, counted in `rsigma_correlation_reorder_late_total`, and handled per group as above. `--max-reorder-events` (default 100,000, config key `daemon.correlation.max_reorder_events`) caps held events across all tenants; at the cap a tenant's oldest held event is released early, counted in `rsigma_correlation_reorder_forced_total`. The idle tick advances the watermark while input is quiet, so held events do not wait for the next batch, and held events persist with `--state-db`. See [Out-of-order input](correlations.md#out-of-order-input). {{ added "0.30.0" }}
 
 All three modes have the same per-event cost (the window decision is O(1)), so choosing `session` over `sliding` is free at evaluation time; what differs is how long state is retained per group. See [Performance Tuning](performance-tuning.md#memory-pressure-and-correlation-state) for the memory characteristics and the [Benchmarks](../benchmarks.md#window-mode-memory-stress) page for measured numbers under high-cardinality and long-lived-session stress.
 
 ## Absence correlations in the daemon
 
-Absence correlations, including deadman alerts, fire from a per-tenant event-time clock. The daemon keeps one clock per tenant, advanced by the event timestamps it sees. While input is idle, a one-second tick advances each tenant with absence state by the elapsed real time, so a host that stops sending heartbeats alerts after its deadline even when no further events arrive. A tenant whose events all used the wall-clock fallback is advanced to the wall clock. Batches whose events are no newer than the clock, such as a stuck source replaying old records, neither restart that advance nor move a wall-clock tenant back to event time. {{ added "unreleased" }}
+Absence correlations, including deadman alerts, fire from a per-tenant event-time clock. The daemon keeps one clock per tenant, advanced by the event timestamps it sees. While input is idle, a one-second tick advances each tenant with absence state by the elapsed real time, so a host that stops sending heartbeats alerts after its deadline even when no further events arrive. A tenant whose events all used the wall-clock fallback is advanced to the wall clock. Batches whose events are no newer than the clock, such as a stuck source replaying old records, neither restart that advance nor move a wall-clock tenant back to event time. {{ added "0.29.0" }} Idle advance cannot tell a silent host from a stalled pipeline, so without `--stall-after` a stall longer than a rule's `timespan` plus grace fires its pending obligations and armed deadmen; see [Late and delayed events](correlations.md#late-and-delayed-events) for how lag, stalls, and maintenance play out. {{ added "0.29.0" }} Idle advance moves only the tenant clock, so a deadline that `rsigma.absence_max_lag` holds for a lagging source fires at the tenant gate while input is idle. {{ added "0.30.0" }}
 
-A streaming daemon never finalizes, including on a shutdown signal: pending obligations wait for their deadline on the clock. A stdin batch run that reads to end of input without `--state-db` finalizes pending obligations the way `engine eval` does, and armed deadmen stay armed. Any other end of input, such as a lost connection or a failed stdin read, leaves them pending. With `--state-db`, pending obligations, armed deadmen, and tenant clocks persist across runs, which covers the documented cron-style `--input stdin --state-db` workflow. Restoring state and hot-reloading reset the idle reference to now, so downtime does not count and a restart does not cause an alert storm.
+`--stall-after` (config key `daemon.stall_after`) takes a duration greater than zero and watches the untenanted bucket when tenancy is off, the `daemon.input.tenant` tenant, every `daemon.input.nats_tenants` tenant, every tenant an API token is bound to, every tenant that delivered a batch, and every tenant with a pending absence deadline. A watched tenant with no input for that long stalls once: the tick emits one result with `rule_id: rsigma-input-stalled`, title "Input stalled", level `high`, and `absence.status: stalled`. With `--stall-after` set, idle advance moves a tenant's absence clock at most the limit past its last batch, so deadlines beyond that wait for input instead of firing. The first batch after a stall queues a `resumed` result for the next tick. Stall state is saved in the `rsigma_input_stall` table with `--state-db`, so a restart does not emit a second stall result. Choose a limit below the smallest `timespan` plus grace of the deadman rules, so a whole-tenant silence produces one stall result instead of one alert per entity. {{ added "0.30.0" }}
 
-Six metrics report absence behavior: `rsigma_correlation_absence_pending`, `rsigma_correlation_absence_fired_total`, `rsigma_correlation_absence_cancelled_total`, `rsigma_correlation_absence_refused_total`, `rsigma_correlation_absence_evicted_total`, and `rsigma_correlation_absence_late_negatives_total`. A rising `late_negatives_total` means negated hits are arriving after their deadline fired, so increase `rsigma.absence_grace` or widen the window:
+Stall results count in `rsigma_input_stalls_total`, and the `rsigma_input_stalled_tenants` gauge reports how many watched tenants are stalled. {{ added "0.30.0" }} Alert on it with:
+
+```yaml
+- alert: RsigmaInputStalled
+  expr: rsigma_input_stalled_tenants > 0
+  for: 5m
+  labels: {severity: critical}
+```
+
+A streaming daemon never finalizes, including on a shutdown signal: pending obligations wait for their deadline on the clock. A stdin batch run that reads to end of input without `--state-db` finalizes pending obligations the way `engine eval` does, and armed deadmen stay armed. Any other end of input, such as a lost connection or a failed stdin read, leaves them pending. With `--state-db`, pending obligations, armed deadmen, and tenant clocks persist across runs, which covers the documented cron-style `--input stdin --state-db` workflow. Restoring state and hot-reloading reset the idle reference to now, so downtime does not count and a restart does not cause an alert storm. Source clocks, fired records kept for retraction, held reorder events, and maintenance windows created over the API persist the same way. {{ added "0.30.0" }}
+
+Six metrics report the core absence behavior: `rsigma_correlation_absence_pending`, `rsigma_correlation_absence_fired_total`, `rsigma_correlation_absence_cancelled_total`, `rsigma_correlation_absence_refused_total`, `rsigma_correlation_absence_evicted_total`, and `rsigma_correlation_absence_late_negatives_total`. A rising `late_negatives_total` means negated hits are arriving after their deadline fired, or heartbeats are arriving too late to re-arm their entity, so increase `rsigma.absence_grace` or widen the window:
 
 ```yaml
 - alert: RsigmaAbsenceLateNegatives
@@ -152,7 +166,9 @@ Six metrics report absence behavior: `rsigma_correlation_absence_pending`, `rsig
   labels: {severity: warning}
 ```
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
+
+Late-event handling adds more families. `rsigma_correlation_absence_held_total` counts overdue obligations held for a lagging source, `rsigma_correlation_absence_retracted_total` counts retracted alerts, `rsigma_correlation_absence_restored_total` counts obligations restored after a child's retraction, and `rsigma_correlation_absence_source_lag_seconds` reports how far each negated source trails the tenant clock, labeled `source`. When late negatives come from one lagging source, `rsigma.absence_max_lag` holds deadlines for it; to withdraw alerts after the fact instead, set `rsigma.absence_retract`. Maintenance windows report `rsigma_correlation_maintenance_total` by `kind` and `rsigma_correlation_maintenance_windows` by `origin`, the reorder buffer reports `rsigma_correlation_reorder_held`, `rsigma_correlation_reorder_late_total`, and `rsigma_correlation_reorder_forced_total`, and the stall watch reports the two `rsigma_input_*` series above. The [metrics reference](../reference/metrics.md) lists their types and labels. {{ added "0.30.0" }}
 
 ## Output sinks
 
@@ -171,7 +187,7 @@ Failed deliveries are routed to the dead-letter queue when `--dlq` is configured
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --output stdout --output file:///var/log/rsigma/detections.ndjson \
     --dlq file:///var/log/rsigma/dlq.ndjson
 ```
@@ -202,7 +218,7 @@ Correlation windows carry over to the new engine for correlations that still exi
 
 Builtin pipelines (`ecs_windows`, `sysmon`) are embedded in the binary and are not file-watched.
 
-The watcher does not follow symlinks or junctions out of a watched directory unless the daemon runs with `--follow-external-links`, the same flag that makes rule loading follow them, so a link to `/` in the rules directory cannot make it watch the whole filesystem. Links that stay inside the directory are watched through their targets. {{ added "unreleased" }}
+The watcher does not follow symlinks or junctions out of a watched directory unless the daemon runs with `--follow-external-links`, the same flag that makes rule loading follow them, so a link to `/` in the rules directory cannot make it watch the whole filesystem. Links that stay inside the directory are watched through their targets. {{ added "0.29.0" }}
 
 ## State persistence
 
@@ -226,7 +242,7 @@ When you restart with a NATS replay flag (`--replay-from-sequence`, `--replay-fr
 Override the automatic decision with `--keep-state` (always restore) or `--clear-state` (always start fresh). The two flags are mutually exclusive.
 
 ```bash
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 1001 --state-db /var/lib/rsigma/state.db
 ```
 
@@ -234,7 +250,7 @@ See [NATS Streaming](nats-streaming.md) for the full replay matrix.
 
 ## HTTP API
 
-The daemon binds an HTTP API listener on `--api-addr` (default `0.0.0.0:9090`). It serves both REST and Prometheus endpoints, plus OTLP/gRPC and OTLP/HTTP when the feature is enabled. With the optional `daemon-tls` build feature and `--tls-cert`/`--tls-key`, the same listener terminates HTTPS for every protocol on one socket (ALPN negotiates `h2` and `http/1.1`). Every build refuses to start on a non-loopback TCP `--api-addr` without TLS or `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or `--allow-unauthenticated`. {{ added "0.25.0" }} Loopback and `unix://` addresses need neither, for local development. See the [TLS reference](../reference/security.md#tls-termination-for-the-api-listener) for the flag table and hot-reload semantics.
+The daemon binds an HTTP API listener on `--api-addr` (default `127.0.0.1:9090`). {{ added "0.31.0" }} It serves both REST and Prometheus endpoints, plus OTLP/gRPC and OTLP/HTTP when the feature is enabled. With the optional `daemon-tls` build feature and `--tls-cert`/`--tls-key`, the same listener terminates HTTPS for every protocol on one socket (ALPN negotiates `h2` and `http/1.1`). Every build refuses to start on a non-loopback TCP `--api-addr` without TLS or `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or `--allow-unauthenticated`. {{ added "0.25.0" }} Loopback and `unix://` addresses need neither, for local development. See the [TLS reference](../reference/security.md#tls-termination-for-the-api-listener) for the flag table and hot-reload semantics.
 
 Auth is off by default. Enable a single admin bearer token with `--api-token-env`, or configure per-token roles in `daemon.api.auth`. Pair non-loopback listeners with TLS or a TLS-terminating proxy so tokens are never sent in cleartext. See [HTTP API: Authentication](../reference/http-api.md#authentication).
 

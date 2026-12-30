@@ -22,7 +22,7 @@ The first command reports files that are not canonical. The second rewrites them
 
 ## The canonical style
 
-The formatter writes four-space indentation, block collections, and one canonical key order per document kind. It removes blank lines, trailing whitespace, and tabs used for indentation, writes LF line endings, drops a leading BOM, and ends the file with exactly one newline. A carriage return without a line feed ends a line, as YAML reads it, so comments separated only by one stay separate lines. {{ added "unreleased" }}
+The formatter writes four-space indentation, block collections, and one canonical key order per document kind. It removes blank lines, trailing whitespace, and tabs used for indentation, writes LF line endings, drops a leading BOM, and ends the file with exactly one newline. A carriage return without a line feed ends a line, as YAML reads it, so comments separated only by one stay separate lines. {{ added "0.29.0" }}
 
 Sequence items use a dash and a space. A mapping item starts on the dash line and its remaining keys align two spaces past the dash:
 
@@ -172,3 +172,9 @@ The rsigma language server advertises document and range formatting. See [VS Cod
 ## CI
 
 Run `rsigma rule fmt --check rules/` next to the lint step so pull requests fail when a rule is not canonical. See [CI/CD](ci-cd.md) for a complete workflow.
+
+## IR documents
+
+{{ added "0.30.0" }}
+
+`rule fmt` also formats [IR documents](ir-documents.md). A document is rewritten as canonical JSON: object keys sorted at every level, two-space indentation, and a trailing newline. Several concatenated documents in one file are merged into one. The YAML layout rules and the semantic guard above do not apply, because the JSON carries no comments or anchors to preserve. A document that cannot be decoded is reported as an error and left unchanged.

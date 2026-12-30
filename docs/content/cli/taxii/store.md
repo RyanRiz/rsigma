@@ -1,5 +1,6 @@
 ---
 description: "Reference for rsigma taxii store: import a local STIX 2.1 bundle JSON file into an on-disk STIX object store for threat intelligence workflows."
+sandbox: taxii
 ---
 
 # `rsigma taxii store`
@@ -24,9 +25,9 @@ Use `--bundle -` to read bundle JSON from stdin.
 
 Re-running against the same store is idempotent: unchanged objects increment `objects_deduplicated` rather than `objects_added`.
 
-{{ added "unreleased" }} The store keeps at most 1,000 versions of an object, dropping the oldest, and never replaces a stored marking definition with a different one under the same id (STIX marking definitions are not versioned). The summary counts the versions dropped in `versions_dropped` and the marking definitions refused in `marking_conflicts`, and stderr names each refused one in a `warning: kept the stored marking definition <id>` line.
+{{ added "0.29.0" }} The store keeps at most 1,000 versions of an object, dropping the oldest, and never replaces a stored marking definition with a different one under the same id (STIX marking definitions are not versioned). The summary counts the versions dropped in `versions_dropped` and the marking definitions refused in `marking_conflicts`, and stderr names each refused one in a `warning: kept the stored marking definition <id>` line.
 
-Each object is stored as the bundle has it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "unreleased" }}
+Each object is stored as the bundle has it, with its custom (`x_*`) properties, top-level extension properties, and other unknown top-level properties. {{ added "0.29.0" }}
 
 Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, and development without a TAXII server. For network ingest, use [`taxii sync`](sync.md).
 
@@ -52,7 +53,7 @@ Use this for air-gapped feeds, local MITRE ATT&CK JSON releases, CI fixtures, an
 
 Structured summary via the global [`--output-format`](../index.md#global-flags) flag (`json`, `ndjson`, `table`, `csv`, `tsv`). Validation rejections are listed on stderr when progress output is enabled.
 
-The store is opened with the `--allow-custom` setting the command writes with. A file under `objects/` that cannot be read or parsed with that setting is skipped with a `warning: skipped store file <path>: <reason>` line on stderr, and the rest of the store still loads. A custom object in a store opened without `--allow-custom` is skipped this way and stays on disk. An object whose stored form would not load back is refused before anything is written, and the command exits `3`. {{ added "unreleased" }}
+The store is opened with the `--allow-custom` setting the command writes with. A file under `objects/` that cannot be read or parsed with that setting is skipped with a `warning: skipped store file <path>: <reason>` line on stderr, and the rest of the store still loads. A custom object in a store opened without `--allow-custom` is skipped this way and stays on disk. An object whose stored form would not load back is refused before anything is written, and the command exits `3`. {{ added "0.29.0" }}
 
 ## Exit codes
 
@@ -74,7 +75,7 @@ rsigma taxii store \
 
 Import MITRE ATT&CK Enterprise release JSON (custom types):
 
-```bash
+```bash {sandbox="Needs the MITRE ATT&CK bundle, which the sandbox cannot download"}
 rsigma taxii store \
   --bundle ./enterprise-attack-19.2.json \
   --store ./attck-store \
@@ -83,7 +84,7 @@ rsigma taxii store \
 
 Pipe bundle JSON from another tool:
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the bundle"}
 curl -fsS https://example.com/bundle.json | rsigma taxii store --bundle - --store ./stix-store
 ```
 

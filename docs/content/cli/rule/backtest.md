@@ -22,15 +22,21 @@ Unlike `engine eval --fail-on-detection`, which is corpus-global and inverts on 
 
 Backtest reuses the same input parsing as `engine eval`, so NDJSON, syslog, plain, logfmt, and CEF corpora work the same way. EVTX corpora require a build with the `evtx` feature; builds without it skip `.evtx` corpus files with a warning. Correlation rules are first-class; correlation state is reset for each corpus file, so each file is an independent time slice (carrying window state across files would produce phantom correlations).
 
+Within each regular NDJSON or EVTX file, backtest evaluates detections in bounded parallel batches. It processes correlations and writes findings in input order, including the final partial batch, before finalizing the file. {{ added "unreleased" }}
+
+Absence correlations read their per-rule attributes as they do under `engine eval`: `rsigma.absence_grace`, `rsigma.absence_max_lag`, and `rsigma.absence_retract` apply, and pending obligations fire when each corpus file is finalized. Backtest has no engine flags for these settings, so without the attributes it runs with no source lag, no retraction, no reordering, and no maintenance windows. {{ added "0.30.0" }}
+
 Without an `--expectations` file, backtest still runs and prints per-rule statistics; it just has nothing to diff.
 
 ## Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>` | required unless `--ruleset` | Sigma rule file or directory of rules. May also be supplied via `backtest.rules` in a config file. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to backtest instead of `--rules`. May also be supplied via `backtest.ruleset`. {{ added "0.28.0" }} |
 | `--corpus <PATH>` | required | Event corpus: a file or a directory walked recursively. Repeatable. Extension dispatch: `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the feature-gated adapter, everything else through `--input-format`. May also be supplied via `backtest.corpus`. |
+| `--evtx-shape <flat\|nested\|both>` | `flat` | Set the [record shape](../../guide/input-formats.md#choose-a-record-shape) for every `.evtx` corpus file. Use `nested` for existing `Event.*` paths or `both` for mixed rules. `flat` and `both` prefer `TimeCreated` for correlation. {{ added "unreleased" }} |
+| `--detect-threads <N>` | `RAYON_NUM_THREADS`, then Rayon's default | Number of workers for detection within a file and for EVTX decoding. Must be at least 1. CLI only. See [Offline file evaluation](../../guide/performance-tuning.md#offline-file-evaluation). {{ added "unreleased" }} |
 | `--expectations <PATH>` | unset | Expectations YAML (per-rule fire-count assertions). |
 | `--unexpected <POLICY>` | `warn` | What a rule firing with no covering expectation means: `fail`, `warn`, or `ignore`. Overrides the expectations-file default. |
 | `-p, --pipeline <P>` | unset | Processing pipeline(s) to apply. Builtin names (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`) or YAML file paths. Repeatable. |
@@ -41,13 +47,13 @@ Without an `--expectations` file, backtest still runs and prints per-rule statis
 | `--jsonpath <JSONPATH>` | unset | JSONPath (RFC 9535) query to extract the event payload. |
 | `--junit <PATH>` | unset | Write a JUnit XML report (one test case per expectation, plus one per unexpected-firing rule under the `fail` policy). |
 | `--report <PATH>` | unset | Write the full JSON report to a file regardless of the stdout format. |
-| `--findings <PATH>` | unset | Write one finding per fire. Must not be the corpus, `--report`, or `--junit` path. Config key: `backtest.findings`. {{ added "0.28.0" }} A `backtest.findings` from a project file that resolves outside the project is ignored with a warning. {{ added "unreleased" }} |
+| `--findings <PATH>` | unset | Write one finding per fire. Must not be the corpus, `--report`, or `--junit` path. Config key: `backtest.findings`. {{ added "0.28.0" }} A `backtest.findings` from a project file that resolves outside the project is ignored with a warning. {{ added "0.29.0" }} |
 | `--finding-format <FORMAT>` | `native` | `native` or `ocsf` for `--findings` and for stdout when no findings file is set. `ocsf` is rejected with `table`, `csv`, and `tsv`. Config key: `backtest.finding_format`. {{ added "0.28.0" }} |
 | `--ocsf-version <VERSION>` | `1.1.0` | `1.1.0` or `1.3.0`. Requires `--finding-format ocsf` and `--findings`. Config key: `backtest.ocsf_version`. {{ added "0.28.0" }} |
 | `--config <PATH>` | unset | Load a specific YAML config file instead of running the discovery chain. |
 | `--dry-run` | off | Print the effective `backtest` section and exit `0` without running. |
 
-The global `--output-format` applies to the report: `table` (the TTY default) renders the human report, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per rule. `--finding-format ocsf` writes one OCSF class-2004 finding per corpus fire to `--findings` and does not replace the report. The backtest summary stays on stderr and `--report` stays native JSON. {{ added "0.28.0" }}
+The global `--output-format` applies to the report. Without an explicit `--output-format`, the report is pretty JSON on a terminal and NDJSON when piped. `table` renders the human report, `json` emits the single report document, and `ndjson`/`csv`/`tsv` emit one row per rule. `--finding-format ocsf` writes one OCSF class-2004 finding per corpus fire to `--findings` and does not replace the report. The backtest summary stays on stderr and `--report` stays native JSON. {{ added "0.28.0" }}
 
 ## Expectations file
 
@@ -88,7 +94,7 @@ The JSON document (`--output-format json`, or written via `--report`) has a stab
 |------|---------|
 | `0` | All expectations met, and no unexpected fires under the `fail` policy. |
 | `1` | At least one expectation failed, or unexpected fires occurred under the `fail` policy. |
-| `2` | The rules path could not be read or compiled. |
+| `2` | The rules path could not be read or compiled, or every rule failed to parse. {{ added "0.31.0" }} |
 | `3` | Bad expectations file, missing corpus path, or an invalid flag. |
 
 ## Examples
@@ -103,8 +109,10 @@ rsigma rule backtest -r rules/ --corpus ci/corpus/ --expectations ci/expectation
 
 ```bash
 rsigma rule backtest -r rules/ --corpus ci/benign/ \
-    --expectations ci/expectations.yml --unexpected fail
+    --expectations ci/benign-expectations.yml --unexpected fail
 ```
+
+Use an expectations file written for the benign corpus. An expectation scoped to a file under another corpus, such as `at_least: 1` on a malicious sample, counts 0 fires here and fails. A run with no expectations reports no unexpected fires, because there is nothing to diff against.
 
 ### Emit a JUnit report for CI annotation
 

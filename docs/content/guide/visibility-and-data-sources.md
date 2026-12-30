@@ -1,5 +1,6 @@
 ---
 description: "Check which telemetry your Sigma rules depend on with RSigma: score data source visibility and export DeTT&CT YAML and an ATT&CK Navigator layer."
+sandbox: daemon
 ---
 
 # Visibility and Data Sources
@@ -83,7 +84,7 @@ visibility:
 
 CLI flags always win over the config file. `rules` and `observed` are intentionally not config keys: they are invocation-specific arguments.
 
-A project file may set `mapping` only to a local table; a URL there is ignored with a warning and must come from the user or system config, `--config`, or the flag. {{ added "unreleased" }}
+A project file may set `mapping` only to a local table; a URL there is ignored with a warning and must come from the user or system config, `--config`, or the flag. {{ added "0.29.0" }}
 
 ## See also
 

@@ -1,10 +1,11 @@
 ---
 description: "RSigma daemon HTTP API reference: health probes, Prometheus metrics, REST control endpoints, event ingest, OTLP, authentication, and permissions."
+sandbox: daemon
 ---
 
 # HTTP API
 
-The `engine daemon` binds a single Axum HTTP server on `--api-addr` (default `0.0.0.0:9090`) that handles probes, metrics, REST control endpoints, an HTTP event ingest endpoint, and (with the `daemon-otlp` feature) OTLP log ingestion.
+The `engine daemon` binds a single Axum HTTP server on `--api-addr` (default `127.0.0.1:9090`) that handles probes, metrics, REST control endpoints, an HTTP event ingest endpoint, and (with the `daemon-otlp` feature) OTLP log ingestion.
 
 All bodies are JSON unless otherwise noted. All responses include a `Content-Type` header. Error responses are JSON objects with an `error` key.
 
@@ -24,6 +25,8 @@ All bodies are JSON unless otherwise noted. All responses include a `Content-Typ
 | `/api/v1/risk` | GET | `risk:read` | Open entities tracked by the risk accumulator, with their window score, tactic count, source count, and window bounds. |
 | `/api/v1/silences` | GET, POST | `silences:read`, `silences:write` | List silences, or create one (returns its id). |
 | `/api/v1/silences/{id}` | DELETE | `silences:write` | Remove a silence by id. |
+| `/api/v1/maintenance` | GET, POST | `maintenance:read`, `maintenance:write` | List maintenance windows from the maintenance file and the API, or create an API window (returns `201` with its id). Creation needs at least one correlation rule loaded (`409` otherwise) and is audited; see [Security: Daemon API authentication](security.md#daemon-api-authentication) for the size, duration, and count limits. {{ added "0.30.0" }} |
+| `/api/v1/maintenance/{id}` | DELETE | `maintenance:write` | Remove an API maintenance window by id in the caller's tenant scope; windows from the maintenance file cannot be removed. Audited. {{ added "0.30.0" }} |
 | `/api/v1/dispositions` | GET, POST | `dispositions:read`, `dispositions:write` | Ingest analyst dispositions, or read the per-rule false-positive ratio. Disabled by default; enable with `daemon.dispositions.enabled: true` or `--enable-dispositions`. When capture is enabled, POST also requires `capture:write`. There is no read endpoint for the capture ring or spool. |
 | `/api/v1/rules` | GET | `rules:read` | Rule counts and rules-directory path, or per-ruleset counts in ruleset mode. {{ added "0.28.0" }} |
 | `/api/v1/reload` | POST | `reload:execute` | Trigger an immediate rules + pipelines reload. |
@@ -54,12 +57,12 @@ The Permission column applies only when authentication is enabled; without it ev
 Endpoint details are split across three pages:
 
 - This page: probes, authentication, reload, event ingest, dynamic sources, and OTLP ingest.
-- [HTTP API: Detection State](http-api-state.md): status and counters, correlations, incidents and incident bundles, risk, silences, the audit trail, dispositions, and rules.
+- [HTTP API: Detection State](http-api-state.md): status and counters, correlations, incidents and incident bundles, risk, silences, maintenance windows, the audit trail, dispositions, and rules.
 - [HTTP API: Live Observability](http-api-observability.md): field and schema observability, the live event tap, and the live detection tail.
 
 ## Host and Origin checks
 
-{{ added "unreleased" }} Before authentication and routing, a TCP listener refuses a request whose `Host` is not an accepted host (`403`, or `400` when it is missing or malformed) or whose `Origin` names another site (`403`). Both answer with a JSON body such as `{"error": "Host header is not allowed"}`. Probes and `unix://` listeners skip the checks. See [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation) for the accepted hosts and `--api-allowed-host`.
+{{ added "0.29.0" }} Before authentication and routing, a TCP listener refuses a request whose `Host` is not an accepted host (`403`, or `400` when it is missing or malformed) or whose `Origin` names another site (`403`). Both answer with a JSON body such as `{"error": "Host header is not allowed"}`. Probes and `unix://` listeners skip the checks. See [Host and Origin validation](../cli/engine/daemon.md#host-and-origin-validation) for the accepted hosts and `--api-allowed-host`.
 
 ## Authentication
 
@@ -94,7 +97,7 @@ Failure semantics: a missing or unrecognized token gets `401 Unauthorized` (with
 
 With `daemon.tenancy.enabled`, every route has a tenancy class and the token's binding decides what it can see. {{ added "0.28.0" }} `GET /healthz` and `GET /readyz` are open. Ingest routes require a token bound to exactly one tenant; an `all_tenants` token gets `403` because it has no tenant to bind. Operator-only routes (`GET /metrics`, `GET /api/v1/status`, `POST /api/v1/reload`, the field and schema observers, dynamic sources, watchlists, STIX sources) span tenants, so a tenant token gets `403`.
 
-Tenant-scoped reads are filtered to the token's tenant: rules, correlations and correlation state, incidents and their bundles, risk entities, silences, dispositions, audit rows, the tap, and the detection stream. `?tenant=` may only narrow. A tenant token naming another tenant is `403`; an `all_tenants` token sees every tenant or one with `?tenant=`. A resource id owned by another tenant is `404`, never `403`, so ids do not leak existence. With tenancy disabled, `?tenant=` is `400`.
+Tenant-scoped reads are filtered to the token's tenant: rules, correlations and correlation state, incidents and their bundles, risk entities, silences, maintenance windows (a tenant also sees the windows that apply to every tenant), dispositions, audit rows, the tap, and the detection stream. `?tenant=` may only narrow. A tenant token naming another tenant is `403`; an `all_tenants` token sees every tenant or one with `?tenant=`. A resource id owned by another tenant is `404`, never `403`, so ids do not leak existence. With tenancy disabled, `?tenant=` is `400`.
 
 Writes bind to the token's tenant. A tenant token's silence or disposition gets its tenant; a body `tenant` naming another tenant is `403`. An `all_tenants` token must send `tenant` on a write, or it is `400`. See [Multi-tenancy](../guide/multi-tenancy.md).
 
@@ -130,7 +133,7 @@ curl -sS http://127.0.0.1:9090/readyz
 {"status":"not_ready","rules_loaded":false}
 ```
 
-Once a stdin source has stopped on a read error, `/readyz` stays at 503 with `"input_failed": true`, whatever later reloads do, until the daemon exits. {{ added "unreleased" }}
+Once a stdin source has stopped on a read error, `/readyz` stays at 503 with `"input_failed": true`, whatever later reloads do, until the daemon exits. {{ added "0.29.0" }}
 
 ```json
 {"status":"not_ready","rules_loaded":true,"input_failed":true}
@@ -171,13 +174,13 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/events \
 
 Lines that fail to parse increment `rsigma_events_parse_errors_total` and are dropped silently. To inspect parse errors, scrape `/metrics` or watch the daemon's stderr log.
 
-A line that is not valid UTF-8 is queued with the invalid bytes replaced by `U+FFFD` and counted in `rsigma_input_invalid_utf8_total{source="http"}`. A line over 1 MiB refuses the whole request with `413` before any line is queued, so a retried request never duplicates events. {{ added "unreleased" }}
+A line that is not valid UTF-8 is queued with the invalid bytes replaced by `U+FFFD` and counted in `rsigma_input_invalid_utf8_total{source="http"}`. A line over 1 MiB refuses the whole request with `413` before any line is queued, so a retried request never duplicates events. {{ added "0.29.0" }}
 
 ## Dynamic sources
 
 ### `GET /api/v1/sources`
 
-Lists every dynamic source registered by the daemon, with its type, declaration site, refresh policy, and `required` flag. The source may be consumed by a dynamic pipeline, a `lookup` enricher, or both.
+Lists every dynamic source registered by the daemon, with its type, declaration site (`origin`: `pipeline:<name>` for a pipeline's `sources:` block, `external:<path>` for a `--source` file), refresh policy, and `required` flag. The source may be consumed by a dynamic pipeline, a `lookup` enricher, or both.
 
 ```bash
 curl -sS http://127.0.0.1:9090/api/v1/sources
@@ -188,14 +191,14 @@ curl -sS http://127.0.0.1:9090/api/v1/sources
   "sources": [
     {
       "source_id": "ip_blocklist",
-      "pipeline": "dynamic_test",
+      "origin": "pipeline:dynamic_test",
       "type": "Http",
       "refresh": "Interval(300s)",
       "required": true
     },
     {
       "source_id": "field_config",
-      "pipeline": "dynamic_test",
+      "origin": "pipeline:dynamic_test",
       "type": "File",
       "refresh": "Once",
       "required": true
@@ -209,6 +212,8 @@ When no dynamic sources are configured:
 ```json
 {"sources":[]}
 ```
+
+After a reload the list reflects the current declarations: an added source appears, and a removed ID disappears. A removed ID returns `404` from `POST /api/v1/sources/resolve/{source_id}` and from `/api/v1/sources/{source_id}/indicators`. {{ added "0.30.0" }}
 
 ### `POST /api/v1/sources/resolve`
 
@@ -240,7 +245,7 @@ curl -sS -X POST http://127.0.0.1:9090/api/v1/sources/resolve/ip_blocklist
 {"status":"resolve_triggered","source_id":"ip_blocklist"}
 ```
 
-Returns `404 {"error":"no dynamic sources configured"}` when no sources are registered, and `404 {"error":"unknown source"}` when no source has that id. {{ added "unreleased" }} A request is never dropped: requests for a source that is still resolving coalesce into one more resolve after the current one, so both resolve endpoints always answer `200` and no longer return `429`. {{ added "unreleased" }}
+Returns `404 {"error":"no dynamic sources configured"}` when no sources are registered, and `404 {"error":"unknown source"}` when no source has that id. {{ added "0.29.0" }} A request is never dropped: requests for a source that is still resolving coalesce into one more resolve after the current one, so both resolve endpoints always answer `200` and no longer return `429`. {{ added "0.29.0" }}
 
 ### `DELETE /api/v1/sources/cache/{source_id}`
 
@@ -256,13 +261,13 @@ curl -sS -X DELETE http://127.0.0.1:9090/api/v1/sources/cache/ip_blocklist
 
 The endpoint returns `200 OK` for any source ID regardless of whether that ID is currently configured; nonexistent IDs are a no-op. If you need a strict check, list `/api/v1/sources` first and confirm the source is registered before invalidating.
 
-After invalidating, the daemon re-resolves the source the same way `POST /api/v1/sources/resolve/{source_id}` does, so the cache is filled again without a second request. Until it is, a watchlist's `GET /api/v1/sources/{source_id}/indicators` reports `pending: true` and `rsigma_watchlist_refresh_pending` is `1`. A rule rebuild in that window keeps the value the running rules were built with for an optional source, and reads a watchlist from its indicator set, so invalidating a cache never empties the rules that use it. {{ added "unreleased" }}
+After invalidating, the daemon re-resolves the source the same way `POST /api/v1/sources/resolve/{source_id}` does, so the cache is filled again without a second request. Until it is, a watchlist's `GET /api/v1/sources/{source_id}/indicators` reports `pending: true` and `rsigma_watchlist_refresh_pending` is `1`. A rule rebuild in that window keeps the value the running rules were built with for an optional source, and reads a watchlist from its indicator set, so invalidating a cache never empties the rules that use it. {{ added "0.29.0" }}
 
 ### Watchlist indicators
 
 {{ added "0.28.0" }}
 
-`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "unreleased" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs.
+`/api/v1/sources/{source_id}/indicators` reads and changes a `type: watchlist` source. The response is returned before rules finish rebuilding. Each change gets a `revision`, and its refresh request is never dropped: requests coalesce, and a change made while the source resolves is resolved again afterwards. A watchlist resolves from memory, so sources that are slow or never answer do not hold it up. {{ added "0.29.0" }} A body over 4 MiB, or more than 10,000 indicators, is `413`. When `--state-db` enables the audit trail, a body over `daemon.api.audit.max_body_bytes` (default 64 KiB) is also `413`, before this handler runs. A watchlist added by a source reload appears here, and one a reload removes returns `404 unknown source`. {{ added "0.30.0" }}
 
 `POST` and `PUT` take:
 
@@ -281,7 +286,7 @@ After invalidating, the daemon re-resolves the source the same way `POST /api/v1
 
 `DELETE` takes `{"indicators":["198.51.100.7"]}` and answers `{"source_id","removed","not_found","total","revision"}`. When `--state-db` is set, the audit trail records a SHA-256 digest of that body. The body itself is not stored.
 
-`GET` accepts `limit` (default 1000, at most 10000) and `offset` (default 0). The answer is `{"source_id","total","revision","applied_revision","pending","indicators":[{"value","added_at","expires_at"}]}`, sorted by value. `expires_at` is `null` when the indicator does not expire. `applied_revision` is the latest revision the source cache holds, which rule rebuilds and `lookup` enrichers read; `pending` is `true` while a change has not reached it. A change still pending after 30 seconds is logged, and `rsigma_watchlist_refresh_pending` and `rsigma_watchlist_refresh_delay_seconds` track the wait. {{ added "unreleased" }}
+`GET` accepts `limit` (default 1000, at most 10000) and `offset` (default 0). The answer is `{"source_id","total","revision","applied_revision","pending","indicators":[{"value","added_at","expires_at"}]}`, sorted by value. `expires_at` is `null` when the indicator does not expire. `applied_revision` is the latest revision the source cache holds, which rule rebuilds and `lookup` enrichers read; `pending` is `true` while a change has not reached it. A change still pending after 30 seconds is logged, and `rsigma_watchlist_refresh_pending` and `rsigma_watchlist_refresh_delay_seconds` track the wait. {{ added "0.29.0" }}
 
 | Status | When |
 |--------|------|
@@ -306,7 +311,7 @@ OTLP log ingestion over HTTP. Accepts `application/x-protobuf` or `application/j
 
 The request body is limited to 2 MiB as sent. A gzip-encoded body is also limited to 4 MiB after decompression, the same limit the gRPC transport applies, and a larger body is rejected with `413 Payload Too Large`. {{ added "0.25.0" }}
 
-A request with more log records than `--otlp-max-records` (default 10,000) is rejected with `413` before it is decoded, and log records past the flattening limits are reported in the response's partial success. See [OTLP Integration: Request limits](../guide/otlp-integration.md#request-limits). {{ added "unreleased" }}
+A request with more log records than `--otlp-max-records` (default 10,000) is rejected with `413` before it is decoded, and log records past the flattening limits are reported in the response's partial success. See [OTLP Integration: Request limits](../guide/otlp-integration.md#request-limits). {{ added "0.29.0" }}
 
 ### gRPC `LogsService/Export`
 

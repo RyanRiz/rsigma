@@ -16,7 +16,7 @@ rsigma engine classify [OPTIONS]
 
 ## Description
 
-Reads events and prints, per event, the schema RSigma recognizes it as (or `unknown`), plus a per-schema summary. Recognition is content-based: it keys off marker fields and values, not the wire format, so it tells ECS, flat Sysmon, rendered Windows Event Log, CEF, OCSF, and the Cloud/SaaS/Container builtins apart even when they all arrive as JSON.
+Reads events and prints, per event, the schema RSigma recognizes it as, plus a per-schema summary. An unrecognized event has `schema: null` in JSON and NDJSON and shows as `unknown` in the table, CSV, and TSV views. Recognition is content-based: it keys off marker fields and values, not the wire format, so it tells ECS, flat Sysmon, rendered Windows Event Log, CEF, OCSF, and the Cloud/SaaS/Container builtins apart even when they all arrive as JSON.
 
 This is a diagnostic for understanding a mixed dataset and for tuning schema signatures before wiring them into a pipeline. It does not load rules or evaluate detections. For the live equivalent on a running daemon, see the `GET /api/v1/schemas` endpoint and the `--observe-schemas` flag on [`engine daemon`](daemon.md). Offline signature proposals for unrecognized shapes are covered by [`engine discover-schemas`](discover-schemas.md).
 
@@ -41,14 +41,16 @@ Host and endpoint shapes:
 | `ecs_linux` | `ecs.version` present plus a Linux marker (`host.os.type: linux`, `os.type: linux`) and no Windows marker. Implies `product: linux`; routes as `ecs`. |
 | `ecs` | `ecs.version` present |
 | `ocsf` | `class_uid` and `metadata.version` present |
-| `windows_eventlog` | `Event.System.EventID` or `Event.System.Provider` present (rendered EVTX JSON) |
+| `windows_eventlog` | Nested: `Event.System.EventID` or `Event.System.Provider` (90). Flat: `EventID` plus either `Channel` or `Provider_Name` (75). {{ added "unreleased" }} |
 | `sysmon` | the Sysmon channel/provider, or flat `EventID` + `ProcessGuid` + `Image`/`CommandLine` |
 | `cef` | `deviceVendor`, `deviceProduct`, and `signatureId` present |
 | `generic_json` | any structured event matching no more-specific schema (specificity 0) |
 
+On flat JSON, the Sysmon channel/provider (88) or field pattern (80) outranks the flat Windows signature. On JSON with both layouts, the nested Windows signature (90) wins over Sysmon. `engine classify` reads decoded JSON, not binary EVTX. It does not apply [logsource pruning](../../guide/logsource-routing.md) or add the `EventID` conditions from [`-p sysmon`](../../reference/builtin-pipelines.md#sysmon). {{ added "unreleased" }}
+
 Cloud, SaaS, and container shapes (always-on): `aws_cloudtrail`, `aws_vpcflow`, `azure_activitylogs`, `azure_auditlogs`, `azure_signinlogs`, `azure` (product-only fallback), `gcp_audit`, `m365_audit`, `github_audit`, `okta_system_log`, `onelogin_events`, `k8s_audit`, `docker_events`, `osquery_result`. Marker fields and shipper recipes are in [Cloud Collection Recipes](../../guide/cloud-collection-recipes.md); specificities are in [Schema Signatures](../../reference/schema-signatures.md#specificity).
 
-An event that matches no signature (for example a field-less object `{}` or a non-JSON line counted as a parse error) is reported as `unknown`. A different-name specificity tie is reported as `ambiguous` on the event and in the summary.
+An event that matches no signature (for example a field-less object `{}` or a non-JSON line counted as a parse error) is reported with `schema: null` (`unknown` in the table, CSV, and TSV views). A different-name specificity tie is reported as `ambiguous` on the event and in the summary.
 
 ## User signatures
 
@@ -94,6 +96,13 @@ rsigma engine classify --check --schema-config schemas.yml
 When the config has a `routing:` section, classify also shows, per event, which pipeline-set it would route to, a dry-run of [schema routing](../../guide/schema-routing.md) without loading rules.
 
 ## Examples
+
+Compare flat Windows Security and Sysmon events. The first reports `windows_eventlog`, the second `sysmon`:
+
+```bash
+rsigma engine classify -e '{"EventID":4624,"Channel":"Security"}'
+rsigma engine classify -e '{"EventID":1,"Provider_Name":"Microsoft-Windows-Sysmon"}'
+```
 
 Classify a single event:
 

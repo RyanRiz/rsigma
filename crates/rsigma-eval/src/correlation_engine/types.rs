@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::correlation::EventBuffer;
 use crate::correlation::{EventRefBuffer, GroupKey, WindowState};
 use crate::result::EvaluationResult;
 use crate::tenant::TenantId;
+
+use super::maintenance::MaintenanceWindow;
 
 // =============================================================================
 // Configuration
@@ -15,7 +17,7 @@ use crate::tenant::TenantId;
 ///
 /// This is an engine-level default that can be overridden per-correlation
 /// via the `rsigma.action` custom attribute set in processing pipelines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrelationAction {
     /// Keep window state as-is after firing (current / default behavior).
@@ -44,7 +46,7 @@ impl std::str::FromStr for CorrelationAction {
 ///
 /// Can be overridden per-correlation via the `rsigma.correlation_event_mode`
 /// custom attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorrelationEventMode {
     /// Don't include events (default). Zero memory overhead.
@@ -90,7 +92,8 @@ pub const DEFAULT_MAX_FUTURE_SKEW_SECS: u64 = 300;
 pub const DEFAULT_MAX_GROUP_ENTRIES: usize = 10_000;
 
 /// Behavior when no timestamp field is found or parseable in an event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimestampFallback {
     /// Use wall-clock time (`Utc::now()`). Good for real-time streaming.
     #[default]
@@ -106,7 +109,8 @@ pub enum TimestampFallback {
 /// Provides engine-level defaults that mirror pySigma backend optional arguments.
 /// Per-correlation overrides can be set via `SetCustomAttribute` pipeline
 /// transformations using the `rsigma.*` attribute namespace.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CorrelationConfig {
     /// Field names to try for timestamp extraction, in order of priority.
     ///
@@ -220,7 +224,50 @@ pub struct CorrelationConfig {
     /// smaller lead is clock skew, so the timestamp is clamped to the wall
     /// clock. Either way no window, session, or suppression is anchored in
     /// the future. Default: 300.
+    ///
+    /// Ignored when [`Self::clamp_future_timestamps`] is `false`.
     pub max_future_skew: u64,
+
+    /// Whether to bound event timestamps by the wall clock.
+    ///
+    /// When `false`, [`crate::CorrelationEngine::process_event_at`] and
+    /// [`crate::CorrelationEngine::import_state_detailed`] keep every caller
+    /// timestamp as given, so a host that supplies its own clock can replay
+    /// events from any time without skipping or clamping them.
+    /// [`Self::max_future_skew`] then has no effect and
+    /// [`crate::CorrelationEngine::future_skipped`] stays zero. Default:
+    /// `true`, which is the behavior of a live stream.
+    pub clamp_future_timestamps: bool,
+
+    /// Default maximum lag, in seconds, for absence correlations. A deadline
+    /// whose negated source lags is held for up to this long.
+    ///
+    /// Can be overridden per-correlation via `rsigma.absence_max_lag`.
+    /// Default: 0, which fires a due deadline without waiting for a source.
+    pub absence_max_lag: u64,
+
+    /// Default retraction horizon, in seconds, for absence correlations. A
+    /// fired absence alert can be retracted by a late negated hit for this
+    /// long after its deadline.
+    ///
+    /// Can be overridden per-correlation via `rsigma.absence_retract`.
+    /// Default: `None`, which never retracts.
+    pub absence_retract: Option<u64>,
+
+    /// Event-time reorder window, in seconds. Correlation input is held until
+    /// the tenant watermark passes it, so a bounded amount of out-of-order
+    /// input is applied in event-time order. Detections are emitted at once.
+    ///
+    /// Default: 0, which applies correlation input as it arrives.
+    pub reorder_window: u64,
+
+    /// Maximum number of correlation events held for reordering, across every
+    /// tenant. At the cap the incoming event's tenant releases its oldest held
+    /// event early and moves its watermark to that timestamp, or applies the
+    /// event at once when it holds none.
+    ///
+    /// Default: 100_000.
+    pub max_reorder_events: usize,
 }
 
 impl CorrelationConfig {
@@ -235,6 +282,11 @@ impl CorrelationConfig {
                 "max_absence_entries ({}) must not be larger than max_state_entries ({})",
                 self.max_absence_entries, self.max_state_entries
             )));
+        }
+        if self.reorder_window > 0 && self.max_reorder_events == 0 {
+            return Err(crate::error::EvalError::CorrelationError(
+                "max_reorder_events must be at least 1 when reorder_window is set".to_string(),
+            ));
         }
         Ok(())
     }
@@ -274,6 +326,11 @@ impl Default for CorrelationConfig {
             max_absence_entries: 100_000,
             require_tenant: false,
             max_future_skew: DEFAULT_MAX_FUTURE_SKEW_SECS,
+            clamp_future_timestamps: true,
+            absence_max_lag: 0,
+            absence_retract: None,
+            reorder_window: 0,
+            max_reorder_events: 100_000,
         }
     }
 }
@@ -298,7 +355,9 @@ pub type ProcessResult = Vec<EvaluationResult>;
 /// Inner maps use `Vec<(GroupKey, T)>` instead of `HashMap<GroupKey, T>` because
 /// `GroupKey` cannot be used as a JSON object key.
 ///
-/// Version 3 adds absence state and per-tenant clocks; version 2 nests state
+/// Version 4 adds source clocks, reorder state, retraction ledgers, and API
+/// maintenance windows; version 3 adds absence state and per-tenant clocks;
+/// version 2 nests state
 /// under [`Self::tenants`]; version 1 snapshots keep their top-level layout and
 /// are read as tenant `None`. The engine writes version 2 unless absence state
 /// or a clock is present.
@@ -327,6 +386,9 @@ pub struct CorrelationSnapshot {
     /// collection.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rulesets: BTreeMap<String, CorrelationSnapshot>,
+    /// API maintenance windows, persisted across reloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maintenance: Vec<MaintenanceWindow>,
 }
 
 /// State belonging to one tenant in a version 2 or 3 snapshot.
@@ -345,6 +407,12 @@ pub struct TenantStateSnapshot {
     /// The tenant's event-time clock, when absence correlations are loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<i64>,
+    /// Tracked per-source clocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_clocks: Vec<SourceClockSnapshot>,
+    /// Reorder state, when a reorder window is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder: Option<ReorderSnapshot>,
 }
 
 impl TenantStateSnapshot {
@@ -357,6 +425,8 @@ impl TenantStateSnapshot {
             event_buffers: HashMap::new(),
             event_ref_buffers: HashMap::new(),
             clock: None,
+            source_clocks: Vec::new(),
+            reorder: None,
         }
     }
 
@@ -383,9 +453,92 @@ pub struct AbsenceCounters {
     /// Pending groups dropped to make room under the global absence cap for
     /// a group that fires sooner.
     pub evicted_global_cap: u64,
-    /// Negated hits that arrived after their obligation fired, and late
-    /// deadman heartbeats.
+    /// Negated hits that arrived after their obligation fired, and deadman
+    /// heartbeats that were late or retracted an alert.
     pub late_negatives: u64,
+    /// Overdue obligations held for their sources to catch up.
+    pub held: u64,
+    /// Retractions emitted for late negated hits and heartbeats.
+    pub retracted: u64,
+    /// Obligations restored after a parent's chained child retracted.
+    pub restored: u64,
+    /// Obligations dropped because a maintenance window overlapped them.
+    pub maintenance_dropped: u64,
+    /// Deadmen re-armed past a maintenance window.
+    pub maintenance_extended: u64,
+}
+
+/// Counters for every correlation outcome, drained by
+/// [`crate::CorrelationEngine::take_correlation_counters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CorrelationCounters {
+    /// Alerts suppressed by a matching maintenance window.
+    pub maintenance_suppressed: u64,
+    /// Events applied at once because they were behind the reorder
+    /// watermark.
+    pub reorder_late: u64,
+    /// Held events released early because the reorder cap was reached.
+    pub reorder_forced: u64,
+}
+
+/// One tracked source's clock in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct SourceClockSnapshot {
+    /// Lowercased product part.
+    pub product: String,
+    /// Lowercased category part.
+    pub category: String,
+    /// Lowercased service part.
+    pub service: String,
+    /// The source's event-time clock.
+    pub clock: i64,
+}
+
+/// One held correlation input in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct HeldEventSnapshot {
+    /// Event timestamp.
+    pub ts: i64,
+    /// Sequence number within the tenant's held set.
+    pub seq: u64,
+    /// The event body.
+    pub event: serde_json::Value,
+    /// Detection identities that feed correlations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identities: Vec<IdentitySnapshot>,
+    /// Router field map, when the event was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping: Option<HashMap<String, Vec<String>>>,
+    /// The event logsource the router resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logsource: Option<rsigma_parser::LogSource>,
+}
+
+/// One detection identity in a held event snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct IdentitySnapshot {
+    /// Rule id, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Rule name, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The rule's source key hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<u64>,
+}
+
+/// A tenant's reorder state in a version 4 snapshot.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct ReorderSnapshot {
+    /// Newest event time seen.
+    pub max_seen: i64,
+    /// The watermark at export time.
+    pub watermark: i64,
+    /// Held events, ordered by `(ts, seq)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<HeldEventSnapshot>,
 }
 
 /// Outcome of importing a snapshot.
@@ -401,7 +554,7 @@ pub struct ImportStats {
     pub discarded_tenanted: usize,
     /// Window-state entries discarded because every retained timestamp was
     /// more than [`CorrelationConfig::max_future_skew`] ahead of the wall
-    /// clock.
+    /// clock, plus held reorder events discarded for the same reason.
     pub discarded_future: usize,
 }
 
@@ -422,6 +575,7 @@ impl CorrelationSnapshot {
             || !self.event_buffers.is_empty()
             || !self.event_ref_buffers.is_empty()
             || !self.tenants.is_empty()
+            || !self.maintenance.is_empty()
     }
 
     /// Window entries in the snapshot and every per-ruleset snapshot.
@@ -442,4 +596,85 @@ impl CorrelationSnapshot {
 
 fn default_snapshot_version() -> u32 {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trips_through_json() {
+        let config = CorrelationConfig {
+            timestamp_fields: vec!["ts".to_string()],
+            timestamp_fallback: TimestampFallback::Skip,
+            action_on_match: CorrelationAction::Reset,
+            correlation_event_mode: CorrelationEventMode::Refs,
+            clamp_future_timestamps: false,
+            max_future_skew: 60,
+            suppress: Some(30),
+            max_group_entries: Some(5),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let back: CorrelationConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.timestamp_fields, config.timestamp_fields);
+        assert_eq!(back.timestamp_fallback, config.timestamp_fallback);
+        assert_eq!(back.action_on_match, config.action_on_match);
+        assert_eq!(back.correlation_event_mode, config.correlation_event_mode);
+        assert!(!back.clamp_future_timestamps);
+        assert_eq!(back.max_future_skew, 60);
+        assert_eq!(back.suppress, Some(30));
+        assert_eq!(back.max_group_entries, Some(5));
+    }
+
+    #[test]
+    fn partial_config_fills_defaults() {
+        let config: CorrelationConfig = serde_json::from_str(r#"{"max_future_skew": 10}"#).unwrap();
+        let default = CorrelationConfig::default();
+        assert_eq!(config.max_future_skew, 10);
+        assert_eq!(config.timestamp_fields, default.timestamp_fields);
+        assert_eq!(config.timestamp_fallback, default.timestamp_fallback);
+        assert_eq!(config.max_state_entries, default.max_state_entries);
+        assert!(config.clamp_future_timestamps);
+    }
+
+    #[test]
+    fn unknown_config_key_is_rejected() {
+        let error = serde_json::from_str::<CorrelationConfig>(r#"{"max_futur_skew": 10}"#)
+            .expect_err("unknown key must be rejected");
+        assert!(error.to_string().contains("unknown field"));
+        assert!(error.to_string().contains("max_futur_skew"));
+    }
+
+    #[test]
+    fn config_enums_deserialize_from_serialized_names() {
+        assert_eq!(
+            serde_json::to_string(&CorrelationAction::Reset).unwrap(),
+            r#""reset""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CorrelationAction>(r#""reset""#).unwrap(),
+            CorrelationAction::Reset
+        );
+        assert_eq!(
+            serde_json::to_string(&CorrelationEventMode::Refs).unwrap(),
+            r#""refs""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CorrelationEventMode>(r#""refs""#).unwrap(),
+            CorrelationEventMode::Refs
+        );
+        assert_eq!(
+            serde_json::to_string(&TimestampFallback::Skip).unwrap(),
+            r#""skip""#
+        );
+        assert_eq!(
+            serde_json::from_str::<TimestampFallback>(r#""wall_clock""#).unwrap(),
+            TimestampFallback::WallClock
+        );
+        assert_eq!(
+            serde_json::from_str::<TimestampFallback>(r#""skip""#).unwrap(),
+            TimestampFallback::Skip
+        );
+    }
 }

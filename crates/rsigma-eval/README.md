@@ -47,9 +47,17 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `transform_rule(rule: &SigmaRule)` | Apply the engine's pipelines and return the rewritten rule as a `TransformedRule`, without compiling or loading (inspection only) |
 | `transform_collection(collection: &SigmaCollection)` | Per-rule `transform_rule` over a collection, in collection order |
 
+### Parallel detection and routing
+
+With the `parallel` feature, call `rsigma_eval::init_detection_pool(threads: usize) -> Result<(), String>` before any code uses the global Rayon pool. It returns an error if the pool already exists. Without an explicit count, Rayon uses `RAYON_NUM_THREADS` or its default.
+
+`SchemaRouter::process_batch_with_outcomes(events) -> Vec<(ProcessResult, RouteOutcome)>` returns one pair per event in input order, including events with no matches. Use `process_batch` for results alone.
+
 ### Ruleset fan-out
 
 `RulesetEngines` evaluates several independent rulesets over the same events. Each `RulesetUnit` owns its compiled engine, pipelines, and correlation state; `process_event` and `process_batch` stamp the ruleset name on every result, apply optional `when` schema bindings, and count skipped events (`skipped_totals` reads the running totals, `take_skipped` drains the counts since its last call); `process_event` also counts routing outcomes for a routed unit. Classification runs once per event, and only when a unit has a `when` binding. `export_state` and `import_state` carry per-ruleset correlation state, a single-engine snapshot imports into a fan-out with one unit, and `rule_field_set` unions the units' field sets. A unit can also list `tenants`; a bound unit accepts only events carrying one of them. `RulesetEngines::set_include_event`, `UnitEngine::set_include_event`, and `SchemaRouter::set_include_event` change event retention on a built engine for the next event evaluated.
+
+`RulesetEngines::process_batch_counted(events) -> Vec<ProcessResult>` returns the same ordered results as `process_batch` and also updates `route_counts()` for each routed unit, as `process_event` does. `process_batch` leaves the unknown, dropped, and errored counts unchanged.
 
 ### Tenants
 
@@ -70,13 +78,18 @@ The free function `apply_filters(collection: &SigmaCollection) -> Vec<SigmaRule>
 | `evaluate(event: &Event)` | Run detection only (no correlation state update) |
 | `process_with_detections(event, detections, ts)` | Feed pre-computed detections into correlation state. Rules without an `id` are matched by title, so name-only rules need unique titles here; `process_event_at` and `process_batch` keep the compiled identity |
 | `process_batch(events: &[&Event])` | Parallel detection + sequential correlation for a batch of events |
+| `process_batch_at(events: &[&Event], timestamps: &[i64])` | The same at caller timestamps (epoch seconds, one per event) |
 | `evict_expired(now)` | Manually evict expired state entries |
 | `has_absence_correlations()` | Whether any loaded correlation uses deferred absence semantics |
 | `absence_pending()` / `take_absence_counters()` | Count absence groups with a pending deadline, and drain the absence outcome counters |
 | `clock(tenant)` / `clocks()` / `absence_tenants()` | Read the per-tenant event-time clocks and the tenants with a pending absence deadline |
 | `follows_wall_clock(tenant)` | Whether the tenant's latest event took the wall-clock timestamp fallback, which does not move its clock |
 | `advance_clock(tenant, to_secs)` | Advance a tenant's event-time clock and fire every deadline that passes (monotonic) |
-| `finalize()` | Fire every pending absence obligation for every tenant, regardless of the clock; armed deadmen stay armed |
+| `finalize()` | Fire every pending absence obligation for every tenant, regardless of the clock; armed deadmen stay armed. Held reorder events are released first |
+| `source_clocks(tenant)` / `watermark(tenant)` / `reorder_held()` | Read each tracked log source's clock, the tenant's reorder watermark, and the events held for reordering |
+| `take_correlation_counters()` | Drain `CorrelationCounters` (`maintenance_suppressed`, `reorder_late`, `reorder_forced`) |
+| `set_maintenance_windows(origin, windows)` / `add_maintenance_window(window)` / `remove_maintenance_window(tenant, id)` | Replace every window of one origin (invalid windows are skipped with a warning), add one validated window (`MaintenanceError::DuplicateId` for an id its tenant already uses), or remove one |
+| `maintenance_windows()` / `maintenance_window_counts()` | List the loaded windows and count them as `(static, api)` |
 | `future_skipped()` / `take_future_skipped()` | Events skipped for correlation because their timestamp was more than `max_future_skew` ahead of the wall clock |
 | `introspect()` / `introspect_filtered(id, group)` | Read-only `CorrelationStateSnapshot`: per correlation and group, the current aggregate vs threshold, window contents, last alert and remaining suppression, and seconds to eviction |
 | `state_count()` | Number of active correlation state entries |
@@ -122,6 +135,9 @@ A non-short-circuiting, bloom-free recording evaluator that backs `rsigma engine
 | `sources::is_valid_source_id(id)` | Whether an id is declarable: ASCII letters, digits, `_`, and `-` |
 | `apply_pipelines(pipelines, rule)` | Apply all pipelines to a rule, in slice order |
 | `apply_pipelines_with_state(pipelines, rule)` | Same ordering, and returns the merged `PipelineState` (for backends) |
+| `apply_pipelines_with_state_from(pipelines, rule, seed)` / `apply_pipelines_to_correlation_from(pipelines, corr, seed)` | Same over a pre-seeded `PipelineState`; seed keys are kept unless a pipeline sets them |
+| `builtin_yaml(name)` | The YAML text of a builtin pipeline, or `None` for an unknown name |
+| `lower_document(collection, pipelines, producer, skip_unsupported)` | Merge filters, apply pipelines, and lower the collection into an rsigma IR document (`LowerOutput { document, skipped }`), as `rsigma rule lower` does |
 | `merge_pipelines(pipelines)` | Sort a pipeline slice by `priority` in place, lower first. Despite the name it does not combine or apply them; call it before the `apply_*` / `transform_*` functions, which walk the slice as given |
 | `transform_rule(pipelines, rule)` | Apply pipelines to a clone and return a `TransformedRule` (rewritten rule + sorted applied ids + merged state); the input rule is untouched. Slice order, like `apply_pipelines`: sort with `merge_pipelines` to match engine behavior |
 | `transform_collection(pipelines, collection)` | Per-rule `transform_rule` over a collection's detection rules, in collection order |
@@ -262,6 +278,7 @@ The `Event` wrapper provides flexible field access over `serde_json::Value`:
 - **Field enumeration**: `visit_field_keys(budget, visit)` walks the leaf field paths in dot-notation (e.g. `actor.id`; intermediate object names are not emitted) in one reused buffer, within a `FieldKeyBudget` (default 4,096 paths, 512 bytes per path, 256 KiB in total), and returns a `FieldKeyOverflow` describing what it skipped, so a hostile event cannot make the walk cost key length times leaf count. `field_keys()` collects it with the default budget, and `has_any_field()` stops at the first leaf without building paths. Used by the daemon's opt-in field and schema observers; not on the detection hot path. The default impls walk `to_json()`; `JsonEvent` overrides them to walk its value directly.
 - **Max nesting depth**: recursive traversal stops at depth **64** (`MAX_NESTING_DEPTH`).
 - **Unwrapping**: `JsonEvent::into_value` returns the wrapped `serde_json::Value`, cloning only when the event borrows it.
+- **Event ids**: `Event::event_id()` supplies the id that refs-mode correlations record in `event_refs`. The default reads `id`, `_id`, `event_id`, `EventRecordID`, or a literal `event.id` key, and `JsonEvent` reads them without serializing the event. A host overrides it to report its own handles.
 
 ## Correlation Engine
 
@@ -282,6 +299,13 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 | `emit_detections` | `bool` | `false` | Whether to emit matches for correlation-only rules, including correlations referenced by another correlation |
 | `correlation_event_mode` | `CorrelationEventMode` | `None` | `None`, `Full` (deflate-compressed), or `Refs` (timestamp + ID) |
 | `max_correlation_events` | `usize` | `10` | Max events stored per `(correlation, group_key)` window |
+| `absence_max_lag` | `u64` | `0` | Seconds a due absence deadline may be held while its negated source lags behind the tenant clock. `0` fires without waiting. Overridden per correlation by `rsigma.absence_max_lag` |
+| `absence_retract` | `Option<u64>` | `None` | Seconds after its deadline that a late negated hit can retract a fired absence alert. `None` never retracts. Overridden per correlation by `rsigma.absence_retract` |
+| `reorder_window` | `u64` | `0` | Seconds of event-time reordering for correlation input: events are held until the tenant watermark passes them, while detections are emitted at once. `0` applies input as it arrives |
+| `max_reorder_events` | `usize` | `100,000` | Cap on events held for reordering across every tenant. At the cap the incoming event's tenant releases its oldest held event early and moves its watermark to it, or applies the event at once when it holds none |
+| `clamp_future_timestamps` | `bool` | `true` | Bound event timestamps by the wall clock. `false` keeps every caller timestamp as given (no `max_future_skew` skip or clamp, here or on restored state), for hosts with their own clock |
+
+`CorrelationConfig` implements `Serialize` and `Deserialize` with `#[serde(default, deny_unknown_fields)]`, so it can be read from a mapping that names only the keys it changes.
 
 ### Core Features
 
@@ -291,6 +315,8 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 - **Temporal counting**: `temporal` and `temporal_ordered` thresholds count distinct referenced rules, so a rule listed twice in `rules` counts once
 - **Extended temporal conditions**: boolean expressions over rule references (e.g. `rule_a and rule_b and not rule_c`)
 - **Absence correlations**: a negated rule reference means the correlation fires at a deadline when that rule did not match; a condition with only one negated rule is a deadman alert. The engine keeps a per-tenant event-time clock, fires pending obligations from it or from `finalize()`, and reports an `AbsenceDetail` on the result. Pending obligations and armed deadmen keep their deadlines through `export_state` and `import_state`, and `WindowState::next_fire_at` gives a group's earliest one. See `WindowState::Absence`, `Obligation`, `Deadman`, and `AbsenceCounters`
+- **Late events**: the engine keeps a clock per log source (`SourceKey`, `LogSourceKey`) and can hold a due deadline while a negated source lags (`absence_max_lag`). Within `absence_retract`, a late negated hit retracts a fired alert with a result whose `AbsenceDetail::status` is `AbsenceStatus::Retracted` and that repeats the alert's rule, group key, `window_start`, and `deadline`; `FiredRecord` and `CancelledRecord` keep what a retraction needs, including obligations a retracted chained child had cancelled. With `reorder_window`, correlation input is applied in event-time order up to the watermark
+- **Maintenance windows**: a `MaintenanceWindow` names correlation rules, exact group-key pairs, or both, for a time span or a recurring `MaintenanceSchedule` (cron and IANA time zone, behind the `maintenance-schedules` feature). It drops absence obligations it overlaps, re-arms deadmen past it, and suppresses other correlation alerts it covers, counted in `AbsenceCounters` and `CorrelationCounters`. API windows (`MaintenanceOrigin::Api`) persist in version 4 snapshots, which also carry source clocks and reorder state
 - **Numeric aggregation**: `value_sum`, `value_avg`, `value_percentile`, and `value_median` skip NaN and infinity (`EventValue::as_f64` returns only finite numbers), and a snapshot entry whose value is `null` is dropped on import while the rest of the snapshot restores
 - **Cycle detection**: DFS-based validation of the correlation reference graph at load time
 
@@ -344,6 +370,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
 | `header` | `RuleHeader` | Shared rule metadata, flattened on serialize |
 | `body` | `ResultBody` | `Detection(DetectionBody)` or `Correlation(CorrelationBody)`, flattened on serialize |
 | `enrichment_status` | `BTreeMap<String, &'static str>` | Enrichers that were not called, by enricher id, each `skipped` (circuit breaker open) or `shed` (no capacity in time); skipped when empty |
+| `identity_digest` | `Option<[u8; 32]>` | SHA-256 of the header and body, event included, taken once enrichment has finished and before the event is stripped, when `enrichment_status` is not empty; never serialized |
 
 Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&DetectionBody>`, `as_correlation() -> Option<&CorrelationBody>` (plus mutable variants).
 
@@ -377,6 +404,7 @@ Accessors: `is_detection()` / `is_correlation()`, `as_detection() -> Option<&Det
 | `timespan_secs` | `u64` | Correlation window duration |
 | `events` | `Option<Vec<Value>>` | Contributing events (Full mode) |
 | `event_refs` | `Option<Vec<EventRef>>` | Event references (Refs mode) |
+| `absence` | `Option<AbsenceDetail>` | On an absence result: the negated rules that did not match (`missing`), `window_start`, `deadline`, and an optional `status` (`retracted`, `stalled`, or `resumed`) that is left out on a fired alert |
 
 ### FieldMatch
 
@@ -455,7 +483,7 @@ Condition semantics follow pySigma:
 - `processing_item_applied` at field-name scope is true for a `fields` entry or field reference target that the transformation with that `id` renamed, and the mark follows later renames. At detection-item scope it is true for a detection item that the transformation changed, and an item keeps the marks of the item it replaced.
 - `processing_state` `eq` and `ne` compare numbers by value, so `1` equals `1.0`.
 
-### Transformations (26 types)
+### Transformations (27 types)
 
 | Type | Fields | Description |
 |------|--------|-------------|
@@ -469,6 +497,7 @@ Condition semantics follow pySigma:
 | `change_logsource` | `category`, `product`, `service` | Modify logsource fields |
 | `replace_string` | `regex`, `replacement`, `skip_special` (default: `false`), `interpret_special` (default: `false`) | Regex-based string replacement (`skip_special` preserves wildcards; `interpret_special` parses wildcards in the replaced text) |
 | `map_string` | `mapping: {k: v \| [v1, v2]}` | Map string values to replacements (supports one-to-many) |
+| `map_cidr` | `mapping: {network: network \| [networks]}` | Replace or expand networks in `cidr` items, matched as networks; one-to-many, without duplicating listed networks; a one-to-many entry on a `cidr\|all` item is an error |
 | `set_value` | `value`, `force_type` (`str`/`num`) | Replace detection item values |
 | `convert_type` | `target_type` (`str`/`num`/`int`/`float`/`bool`, default: `str`) | Convert values between types; `num` parses an integer or float as pySigma does. A value that can't be converted is an error, and `re`, `cidr`, `fieldref`, and `exists` values are left as they are |
 | `value_placeholders` | `allow_unresolved` (default: `false`), `include`/`exclude` | Expand `%placeholder%` in `\|expand` values; multi-value variables produce a Cartesian product and unresolved variables fail unless runtime substitution is explicitly allowed |
@@ -488,7 +517,7 @@ Condition semantics follow pySigma:
 
 **Aliases**: `case` is accepted as an alias for `case_transformation`.
 
-`replace_string`, `map_string`, and `case_transformation` leave the values of `re`, `cidr`, and `fieldref` items unchanged, as pySigma does.
+`replace_string`, `map_string`, and `case_transformation` leave the values of `re`, `cidr`, and `fieldref` items unchanged, as pySigma does. Use `map_cidr` to rewrite the networks in `cidr` items.
 
 #### `field_name_transform` Functions
 
@@ -555,6 +584,8 @@ Pipeline transformations can configure engine behavior via `SetCustomAttribute`,
 | `rsigma.correlation_event_mode` | Sets event inclusion mode (`full` or `refs`) | `--correlation-event-mode` | Per-correlation |
 | `rsigma.max_correlation_events` | Caps stored events per correlation window (integer) | `--max-correlation-events` | Per-correlation |
 | `rsigma.max_group_entries` | Caps retained entries within a single group's window state (integer, quoted) | `--max-group-entries` | Per-correlation |
+| `rsigma.absence_max_lag` | How long an absence deadline may be held while its negated source lags (e.g. `10m`) | `--absence-max-lag` | Engine + per-correlation |
+| `rsigma.absence_retract` | How long after its deadline a fired absence alert can be retracted by a late negated hit (e.g. `1h`) | `--absence-retract` | Engine + per-correlation |
 
 CLI flags and the library API always take precedence over pipeline attributes. Engine-level attributes (`timestamp_field`, `suppress`, `action`) are only applied when the CLI did not already set the corresponding flag. Per-correlation attributes override engine defaults for individual correlation rules.
 

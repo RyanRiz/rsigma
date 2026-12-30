@@ -197,6 +197,10 @@ pub(crate) struct GlobalPartial {
     /// `tsv` (maps to `--output-format`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_format: Option<String>,
+    /// Key exchange policy for every outbound TLS connection: `prefer-pq`,
+    /// `require-pq`, or `cnsa2` (maps to `--tls-client-kx-policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_kx_policy: Option<String>,
     /// Let outputs a project file names replace existing files rsigma did
     /// not write. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +213,7 @@ impl Merge for GlobalPartial {
             log_format: over.log_format.or(self.log_format),
             color: over.color.or(self.color),
             output_format: over.output_format.or(self.output_format),
+            tls_client_kx_policy: over.tls_client_kx_policy.or(self.tls_client_kx_policy),
             allow_project_overwrite: over
                 .allow_project_overwrite
                 .or(self.allow_project_overwrite),
@@ -254,6 +259,10 @@ pub(crate) struct DaemonPartial {
     pub output: Option<OutputPartial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<CorrelationPartial>,
+    /// How long a watched tenant may go without input before it is stalled
+    /// (e.g. `30s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StatePartial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,6 +363,8 @@ pub(crate) struct TenantQuotasPartial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silences: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inhibition_sources: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_sessions: Option<usize>,
@@ -371,6 +382,7 @@ impl Merge for TenantQuotasPartial {
             incidents: over.incidents.or(self.incidents),
             risk_entities: over.risk_entities.or(self.risk_entities),
             silences: over.silences.or(self.silences),
+            maintenance: over.maintenance.or(self.maintenance),
             inhibition_sources: over.inhibition_sources.or(self.inhibition_sources),
             stream_sessions: over.stream_sessions.or(self.stream_sessions),
             capture_spool_bytes: over.capture_spool_bytes.or(self.capture_spool_bytes),
@@ -394,6 +406,7 @@ impl Merge for DaemonPartial {
             input: merge_opt(self.input, over.input),
             output: merge_opt(self.output, over.output),
             correlation: merge_opt(self.correlation, over.correlation),
+            stall_after: over.stall_after.or(self.stall_after),
             state: merge_opt(self.state, over.state),
             engine: merge_opt(self.engine, over.engine),
             nats: merge_opt(self.nats, over.nats),
@@ -565,6 +578,10 @@ pub(crate) struct TlsPartial {
     pub client_ca: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
+    /// Key exchange policy for the listener: `prefer-pq`, `require-pq`, or
+    /// `cnsa2`. Default: prefer-pq.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx_policy: Option<String>,
     /// Serve plaintext on a non-loopback TCP address. Applies to every build,
     /// with or without `daemon-tls`. Default: false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -582,6 +599,7 @@ impl Merge for TlsPartial {
             key: over.key.or(self.key),
             client_ca: over.client_ca.or(self.client_ca),
             min_version: over.min_version.or(self.min_version),
+            kx_policy: over.kx_policy.or(self.kx_policy),
             allow_plaintext: over.allow_plaintext.or(self.allow_plaintext),
             handshake_timeout: over.handshake_timeout.or(self.handshake_timeout),
         }
@@ -771,6 +789,23 @@ pub(crate) struct CorrelationPartial {
     /// Deprecated inverse of `emit_detections`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_detections: Option<bool>,
+    /// How long an absence deadline may be held while its negated source lags
+    /// (e.g. `10m`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence_max_lag: Option<String>,
+    /// How long after its deadline a fired absence alert can be retracted
+    /// (e.g. `1h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence_retract: Option<String>,
+    /// Event-time reorder window for correlation input (e.g. `30s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reorder_window: Option<String>,
+    /// Maximum correlation events held for reordering, across all tenants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reorder_events: Option<usize>,
+    /// Maintenance window file (`windows:` plus API limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<PathBuf>,
 }
 
 impl Merge for CorrelationPartial {
@@ -793,6 +828,11 @@ impl Merge for CorrelationPartial {
                 .or(over.no_detections.map(|v| !v))
                 .or(self.emit_detections),
             no_detections: over.no_detections.or(self.no_detections),
+            absence_max_lag: over.absence_max_lag.or(self.absence_max_lag),
+            absence_retract: over.absence_retract.or(self.absence_retract),
+            reorder_window: over.reorder_window.or(self.reorder_window),
+            max_reorder_events: over.max_reorder_events.or(self.max_reorder_events),
+            maintenance: over.maintenance.or(self.maintenance),
         }
     }
 }
@@ -805,6 +845,10 @@ pub(crate) struct StatePartial {
     pub db: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_interval: Option<u64>,
+    /// How long saved indicators of a removed watchlist stay in the archive.
+    /// A humantime duration; default `90d`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_archive_max_age: Option<String>,
 }
 
 impl Merge for StatePartial {
@@ -812,6 +856,9 @@ impl Merge for StatePartial {
         Self {
             db: over.db.or(self.db),
             save_interval: over.save_interval.or(self.save_interval),
+            watchlist_archive_max_age: over
+                .watchlist_archive_max_age
+                .or(self.watchlist_archive_max_age),
         }
     }
 }
@@ -1353,6 +1400,15 @@ pub(crate) struct EvalPartial {
     pub pipelines: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_format: Option<String>,
+    /// EVTX record shape: `flat` (default), `nested`, or `both`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evtx_shape: Option<crate::commands::evtx::EvtxShape>,
+    /// Extra correlation timestamp fields, tried before format defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_fields: Option<Vec<String>>,
+    /// Behavior when no timestamp is found: `wallclock` or `skip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syslog_tz: Option<String>,
     /// Strip a leading UTF-8 BOM from RFC 5424 syslog messages (default true).
@@ -1364,6 +1420,11 @@ pub(crate) struct EvalPartial {
     pub output: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_on_detection: Option<bool>,
+    /// Refuse to evaluate when any rule fails to parse (`--strict-rules`).
+    /// Default: false, so rules that fail to parse are skipped and only a
+    /// load in which every rule fails is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_rules: Option<bool>,
     /// What to do with rules that fill `expand` placeholders from event
     /// fields at match time: `allow`, `warn` (default), or `reject`
     /// (`--runtime-placeholders`).
@@ -1401,10 +1462,14 @@ impl Merge for EvalPartial {
             rules: over.rules.or(self.rules),
             pipelines: over.pipelines.or(self.pipelines),
             input_format: over.input_format.or(self.input_format),
+            evtx_shape: over.evtx_shape.or(self.evtx_shape),
+            timestamp_fields: over.timestamp_fields.or(self.timestamp_fields),
+            timestamp_fallback: over.timestamp_fallback.or(self.timestamp_fallback),
             syslog_tz: over.syslog_tz.or(self.syslog_tz),
             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
             output: over.output.or(self.output),
             fail_on_detection: over.fail_on_detection.or(self.fail_on_detection),
+            strict_rules: over.strict_rules.or(self.strict_rules),
             runtime_placeholders: over.runtime_placeholders.or(self.runtime_placeholders),
             runtime_placeholder_budget: over
                 .runtime_placeholder_budget

@@ -11,7 +11,7 @@ RSigma ships as a single self-contained binary on every supported platform. Pick
 - **Platform**: Linux, macOS, or Windows on x86_64 or arm64.
 - **Disk**: ~25 MB (varies with enabled features).
 - **Runtime deps**: none beyond system libc (statically linked otherwise).
-- **Daemon**: inbound port for the management/metrics API (default `0.0.0.0:9090`).
+- **Daemon**: inbound port for the management/metrics API (default `127.0.0.1:9090`; other hosts need an explicit `--api-addr`). {{ added "0.31.0" }}
 - **From source**: Rust `{{ rsigma.msrv }}` or newer (`{{ rsigma.edition }}` edition).
 
 ## Prebuilt binaries
@@ -159,7 +159,7 @@ You should see `rsigma {{ rsigma.version }}`, the Cargo features compiled into t
 
 ## Shell completions
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 `rsigma completions` prints a tab-completion script for your shell, detected from the `SHELL` environment variable, or for the shell you name (`bash`, `zsh`, `fish`, `powershell`, `elvish`). For example, with Fish:
 
@@ -181,6 +181,21 @@ npx skills add timescale/rsigma -y
 ```
 
 The rsigma skill is published from `skills/rsigma/` in this repository. It does not replace [`rsigma mcp serve`](../guide/mcp-server.md). Connect the MCP server when you want typed tools instead of shelling out.
+
+## Python
+
+{{ added "0.30.0" }}
+
+Two packages on PyPI carry the rsigma version:
+
+```bash
+pip install rsigma-cli    # the rsigma binary, on PATH
+pip install rsigma        # the Python bindings: import rsigma
+```
+
+`rsigma-cli` installs the same `rsigma` binary as the release archives, built with the same features, as a console executable, so it is a way to get the CLI wherever `pip` works. It contains no Python code. The language server, `rsigma-lsp`, is not in it. `rsigma` is the [Python library](../library/python.md): evaluation, correlation, conversion, and the daemon in process. Both publish wheels for Linux (glibc 2.28 or newer, and musl) on x86_64 and aarch64, macOS on x86_64 and arm64, and Windows on x86_64; `rsigma` needs CPython 3.11 or newer. Releases are published through PyPI trusted publishing with attestations.
+
+To use rsigma from pySigma and sigma-cli, install the [pySigma backend](../guide/pysigma-backend.md) instead; its `engine` and `cli` extras pull in these two packages.
 
 ## Next steps
 

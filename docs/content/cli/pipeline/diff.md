@@ -24,7 +24,7 @@ This is the rule-side companion to [`pipeline resolve`](resolve.md) (which inspe
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to diff. Repeatable. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to diff. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to diff instead of `--rules`. A ruleset's pipelines are not applied; `-p` is the subject of this command. {{ added "0.28.0" }} |
 | `--config <PATH>` | discovery | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 | `-p, --pipeline <PATH\|NAME>...` | required | Processing pipeline(s) to apply. Builtin names (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`) or YAML file paths. Repeatable, applied in priority order. |
@@ -37,7 +37,7 @@ The global [`--output-format`](../../reference/output.md) flag selects the rende
 The default human output prints, per rule, the applied transformation ids and a unified diff of the rule AST:
 
 ```text
-Suspicious PowerShell (ps-1)
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11)
   transformations applied: rename_image
   --- before
   +++ after
@@ -59,7 +59,7 @@ rsigma pipeline diff -r rules/ -p ecs_windows
 Diff one rule and emit the before/after AST as JSON:
 
 ```bash
-rsigma pipeline diff -r rule.yml -p pipeline.yml --rule-id ps-1 --output-format json
+rsigma pipeline diff -r rule.yml -p pipeline.yml --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11 --output-format json
 ```
 
 ## Exit codes

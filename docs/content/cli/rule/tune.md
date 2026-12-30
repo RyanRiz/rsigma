@@ -19,16 +19,17 @@ rsigma rule tune [--rules <PATH> | --ruleset <NAME>] --from-dispositions <SPOOL_
 
 `rule tune` profiles events labeled as false positives against a required set of known true positives and emits a standard Sigma filter rule. The proposal targets one detection rule by id, or by `name` when the rule has no id, and falls back to the exact title with a warning only when the rule has neither. It copies the target's post-pipeline logsource and uses `condition: not selection` because the evaluation engine injects a filter condition exactly as written.
 
-The command verifies two invariants before printing anything. First, every supplied FP and TP must fire the unfiltered target rule; non-firing events are labeling errors. Second, after applying the emitted filter through the real `Engine::add_collection` path, no covered FP may fire and every TP must still fire. The command refuses to emit when no clean separator exists. The emitted filter must also parse back as exactly one filter with the planned title, id, target, logsource, selections, and condition. Field names and values are quoted so YAML reads them back exactly, and a field whose name cannot be a Sigma field (a line break, a control character, `|`, or over 256 bytes) is never used. {{ added "unreleased" }}
+The command verifies two invariants before printing anything. First, every supplied FP and TP must fire the unfiltered target rule; non-firing events are labeling errors. Second, after applying the emitted filter through the real `Engine::add_collection` path, no covered FP may fire and every TP must still fire. The command refuses to emit when no clean separator exists. The emitted filter must also parse back as exactly one filter with the planned title, id, target, logsource, selections, and condition. Field names and values are quoted so YAML reads them back exactly, and a field whose name cannot be a Sigma field (a line break, a control character, `|`, or over 256 bytes) is never used. {{ added "0.29.0" }}
 
 ## Inputs
 
-- `-r, --rules <PATH>`: Sigma rule file or directory. Conflicts with `--ruleset`.
+- `-r, --rules <PATH>`: Sigma rule file or directory. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }}
 - `--ruleset <NAME>`: named ruleset from the configuration to tune instead of `--rules`. {{ added "0.28.0" }}
 - `--config <PATH>`: rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }}
 - `--rule <ID|TITLE>`: target rule id, with exact-title fallback. Required for a ruleset containing more than one detection rule.
 - `--fp <JSON|@PATH>`: false-positive events as one inline JSON event or an NDJSON/EVTX file. When omitted, reads NDJSON from stdin. Conflicts with `--from-dispositions`.
 - `--tp <JSON|@PATH>`: required true-positive events as one inline JSON event or an NDJSON/EVTX file. Required unless `--from-dispositions` is set. Conflicts with `--from-dispositions`.
+- `--evtx-shape <flat|nested|both>` (requires the `evtx` feature): choose the [EVTX record shape](../../guide/input-formats.md#choose-a-record-shape) for both `--fp` and `--tp`. The default is `flat`. Use `nested` if the target rule expects `Event.*` paths after pipelines run, or `both` if it also uses flat fields. {{ added "unreleased" }}
 - `--from-dispositions <SPOOL_DIR>`: read versioned capture bundles written by `engine daemon`. Derives each rule's FP and TP sets from provenance `matches`. Rejects unknown major versions, unsupported bundle kinds, and malformed documents with the file path. Errors when a rule has FP evidence and no TP protection set. Optional `--rule` narrows the run; otherwise every represented detection rule is tuned. Needs the default `daemon` feature; a `--no-default-features` build exits `3` with a rebuild hint. {{ added "0.22.0" }}
 - `-p, --pipeline <PATH|NAME>`: repeatable processing pipeline applied before profiling and verification (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`, or YAML paths). Emitted fields and logsource reflect the transformed rule.
 
@@ -74,7 +75,7 @@ filter:
 rsigma rule tune -r rules/ --rule 929a690e-bef0-4204-a928-ef5e620d6fcc --fp @false-positives.ndjson --tp @true-positives.ndjson --expectations expectations.yml --emit report --output-format json
 ```
 
-The `expectation_diff` object records target fires over each supplied corpus before and after filtering, lists existing bounds for the target, and emits list entries with `exactly: 0` for a fully covered FP corpus plus `at_least: <TP count>` for the protected corpus. Insert the entries under the existing top-level `expectations` key. Rule keys in those entries are quoted so YAML reads them back exactly. {{ added "unreleased" }}
+The `expectation_diff` object records target fires over each supplied corpus before and after filtering, lists existing bounds for the target, and emits list entries with `exactly: 0` for a fully covered FP corpus plus `at_least: <TP count>` for the protected corpus. Insert the entries under the existing top-level `expectations` key. Rule keys in those entries are quoted so YAML reads them back exactly. {{ added "0.29.0" }}
 
 ## Exit codes
 

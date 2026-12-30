@@ -1,5 +1,6 @@
 ---
 description: "Stream events into and detections out of RSigma with NATS JetStream: authentication, at-least-once delivery, replay, consumer groups, and dead-letter queues."
+sandbox: streaming
 ---
 
 # NATS Streaming
@@ -27,7 +28,7 @@ The flags accept full URLs:
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input  nats://nats.internal:4222/events.> \
+    --input  'nats://nats.internal:4222/events.>' \
     --output nats://nats.internal:4222/detections
 ```
 
@@ -39,7 +40,7 @@ You can mix and match: read from NATS, write to stdout; or read from stdin, writ
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --output stdout \
     --output file:///var/log/rsigma/detections.ndjson \
     --output nats://localhost:4222/detections.urgent
@@ -65,22 +66,30 @@ Prefer environment variables for secrets in production so they do not show up in
 
 ```bash
 export NATS_CREDS=/etc/rsigma/nats.creds
-rsigma engine daemon -r rules/ --input nats://nats.example.com:4222/events.>
+rsigma engine daemon -r rules/ --input 'nats://nats.example.com:4222/events.>'
 ```
 
 To force TLS even when the server advertises it as optional, add `--nats-require-tls`:
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://nats.internal:4222/events.> \
+    --input 'nats://nats.internal:4222/events.>' \
     --nats-tls-cert /etc/rsigma/client.pem \
     --nats-tls-key /etc/rsigma/client-key.pem \
     --nats-require-tls
 ```
 
-A client certificate also requires TLS, so `--nats-tls-cert` alone refuses a server that does not negotiate TLS. TLS then applies to every server the client connects to, including servers the cluster announces and reconnects, and servers the cluster announces are verified against a host name the client trusts. {{ added "unreleased" }}
+A client certificate also requires TLS, so `--nats-tls-cert` alone refuses a server that does not negotiate TLS. TLS then applies to every server the client connects to, including servers the cluster announces and reconnects, and servers the cluster announces are verified against a host name the client trusts. {{ added "0.29.0" }}
 
-The same authentication and TLS settings apply to `type: nats` [dynamic sources](../reference/dynamic-sources.md#nats), their push subscriptions, and the `rsigma.control.resolve` control subject, which listens on the server of the `nats://` input. A source on a server without TLS fails under `--nats-require-tls` instead of falling back to cleartext. [`pipeline resolve`](../cli/pipeline/resolve.md) and [`rule validate --resolve-sources`](../cli/rule/validate.md) take the same `--nats-*` flags and environment variables. {{ added "unreleased" }}
+The same authentication and TLS settings apply to `type: nats` [dynamic sources](../reference/dynamic-sources.md#nats), their push subscriptions, and the `rsigma.control.resolve` control subject, which listens on the server of the `nats://` input. A source on a server without TLS fails under `--nats-require-tls` instead of falling back to cleartext. [`pipeline resolve`](../cli/pipeline/resolve.md) and [`rule validate --resolve-sources`](../cli/rule/validate.md) take the same `--nats-*` flags and environment variables. {{ added "0.29.0" }}
+
+When a private CA issued the server's certificate, name that CA with `--nats-tls-ca`. It is trusted instead of the system's roots, so the process's trust store (`SSL_CERT_FILE`) stays as it is. Like a client certificate, it requires TLS: a server that does not negotiate TLS is refused. {{ added "0.30.0" }}
+
+```bash
+rsigma engine daemon -r rules/ \
+    --input 'nats://nats.internal:4222/events.>' \
+    --nats-tls-ca /etc/rsigma/nats-ca.pem
+```
 
 ## At-least-once delivery
 
@@ -104,19 +113,19 @@ JetStream consumers can start anywhere in the stream history. The daemon exposes
 
 | Flag | Behavior |
 |------|----------|
-| `--replay-from-sequence N` | Start at stream sequence number `N`. Useful for resuming after a known checkpoint. |
+| `--replay-from-sequence N` | Start at stream sequence number `N`. Useful for resuming after a known checkpoint. With `daemon.input.nats_tenants`, see [below](#replay-with-one-stream-per-tenant). |
 | `--replay-from-time TIMESTAMP` | Start from a wall-clock time. ISO 8601 (`2026-05-15T10:00:00Z`). |
 | `--replay-from-latest` | Start at the last message in the stream, then deliver new messages. Maps to JetStream's `DeliverLast` policy. |
 | (none) | Resume from the consumer's last ack position. The default. |
 
 ```bash
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 42
 
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-time 2026-04-30T00:00:00Z
 
-rsigma engine daemon -r rules/ --input nats://localhost:4222/events.> \
+rsigma engine daemon -r rules/ --input 'nats://localhost:4222/events.>' \
     --replay-from-latest
 ```
 
@@ -139,10 +148,26 @@ The two override flags are mutually exclusive. Use them when you know better tha
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --replay-from-sequence 1001 \
     --state-db /var/lib/rsigma/state.db
 ```
+
+### Replay with one stream per tenant
+
+{{ added "0.30.0" }}
+
+With `daemon.input.nats_tenants`, each tenant reads its own stream, and each stream numbers its messages on its own. The daemon stores the last-acked position of each stream with the snapshot and decides the restore for each tenant against its own stream, with the rules of the table above: a tenant whose replay would count its events twice starts with fresh correlation state, and the other tenants keep theirs. Alert-pipeline, risk, and disposition state are restored only when every tenant's correlation state is. A stream that receives nothing after a restart keeps the stored position its tenant's restored state covers, so the next replay is still decided against it.
+
+A sequence number belongs to one stream, so give it per tenant with `--tenant-replay-from-sequence <TENANT>=<SEQ>`, once for each tenant to replay; the tenants it does not name resume. `--replay-from-sequence` is refused when there is more than one entry. `--replay-from-time` and `--replay-from-latest` apply to every tenant's stream.
+
+```bash {sandbox="Needs a config whose daemon.input.nats_tenants reads one stream per tenant"}
+rsigma engine daemon --config rsigma.yaml \
+    --tenant-replay-from-sequence globex=901 \
+    --state-db /var/lib/rsigma/state.db
+```
+
+A state database saved before stream positions were stored has none. With one entry, its stored position is that entry's stream's, so the restore is decided as before. With more than one, under a replay, every tenant then starts with fresh correlation state, and resuming restores it.
 
 ## Consumer groups
 
@@ -151,7 +176,7 @@ For horizontal scaling, set `--consumer-group NAME` (or `RSIGMA_CONSUMER_GROUP=N
 ```bash
 # On each of N nodes
 RSIGMA_CONSUMER_GROUP=detection-workers \
-    rsigma engine daemon -r rules/ --input nats://nats.internal:4222/events.>
+    rsigma engine daemon -r rules/ --input 'nats://nats.internal:4222/events.>'
 ```
 
 Without `--consumer-group`, the daemon names the consumer `rsigma-daemon-<sanitized-subject>`. Two daemons with the same subject and no explicit group therefore share that durable consumer automatically.
@@ -167,15 +192,15 @@ Events that fail processing (parse errors, sink delivery failures, oversize mess
 
 ```bash
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq file:///var/log/rsigma/dlq.ndjson
 
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq nats://localhost:4222/dlq.rsigma
 
 rsigma engine daemon -r rules/ \
-    --input nats://localhost:4222/events.> \
+    --input 'nats://localhost:4222/events.>' \
     --dlq stdout
 ```
 
@@ -223,7 +248,7 @@ NATS_CREDS=/etc/rsigma/nats.creds \
 rsigma engine daemon \
     --rules /etc/rsigma/rules/ \
     --pipeline /etc/rsigma/pipelines/ecs.yml \
-    --input nats://nats.internal:4222/events.> \
+    --input 'nats://nats.internal:4222/events.>' \
     --output nats://nats.internal:4222/detections \
     --output file:///var/log/rsigma/detections.ndjson \
     --dlq nats://nats.internal:4222/dlq.rsigma \

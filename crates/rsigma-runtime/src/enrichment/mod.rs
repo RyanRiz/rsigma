@@ -35,7 +35,8 @@
 //! timeout); a call still waiting then is shed: the result is delivered
 //! without that enricher and records status `shed`. A batch shed whole by
 //! [`EnrichmentPipeline::shed`] still runs the enrichers that only read
-//! memory. Once it has its permits
+//! memory, and one shed by [`EnrichmentPipeline::shed_all`] runs none. Once
+//! it has its permits
 //! the call has the enricher's full timeout. Within a single result the
 //! enricher chain runs in order. Output order is preserved.
 //!
@@ -58,14 +59,18 @@
 //! [`CircuitBreakerConfig::failures`] of them unhealthy, and at least half
 //! of them unhealthy. For
 //! [`CircuitBreakerConfig::cooldown`] it then skips every call of that
-//! enricher: the result records status `skipped` and is delivered, or
+//! enricher that [`Enricher::cached`] cannot answer: the result records
+//! status `skipped` and is delivered, or
 //! dropped under [`OnBreakerOpen::Drop`], without the enricher's `on_error`
 //! policy. Then the enricher's [`probe`](Enricher::probe) checks the
 //! upstream, or, for an enricher without one, one call goes through as a
 //! probe: if it is healthy the breaker closes, otherwise it stays open for
 //! another cooldown. A stream of distinct requests to a dead upstream
 //! therefore costs a few timeouts, not one per request, while requests that
-//! fail on their own merits cannot open it.
+//! fail on their own merits cannot open it. The pipeline asks
+//! [`Enricher::cached`] before the breaker, and injects a value it returns
+//! as a success without a permit or a breaker record, so an open breaker
+//! still serves the `http` and `dns` response caches.
 //!
 //! # Skipped and shed results
 //!
@@ -373,6 +378,18 @@ pub trait Enricher: Send + Sync {
         None
     }
 
+    /// The value [`Self::enrich`] would inject for `result`, when this
+    /// enricher already holds a fresh, unexpired success for its request,
+    /// such as an entry in its response cache. The pipeline asks an
+    /// enricher that [calls out](Self::calls_out) before it consults the
+    /// circuit breaker, so an open breaker still serves cached values. A
+    /// value returned here is injected as a success without taking a permit
+    /// or counting toward the breaker; `None` lets the call go ahead as
+    /// usual. Defaults to `None`.
+    async fn cached(&self, _result: &EvaluationResult) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Run the enrichment.
     ///
     /// Implementations write into [`RuleHeader::enrichments`](rsigma_eval::RuleHeader::enrichments)
@@ -432,7 +449,7 @@ pub struct EnrichmentPipeline {
     failure_logs: Arc<FailureLogs>,
     failure_cache: Option<Arc<FailureCache>>,
     in_flight: Arc<InFlight>,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// When an enricher's circuit breaker opens, and what it does to the
@@ -877,11 +894,12 @@ impl EnrichmentPipeline {
         } else {
             max_concurrent_enrichments
         };
-        let mut enrichment_fields = HashMap::new();
+        let mut enrichment_fields: HashMap<Vec<String>, Vec<String>> = HashMap::new();
         for enricher in &enrichers {
             enrichment_fields
                 .entry(crate::selector::split_path(enricher.inject_field()))
-                .or_insert_with(|| enricher.id().to_string());
+                .or_default()
+                .push(enricher.id().to_string());
         }
         let mut pipeline = Self {
             enrichers,
@@ -1045,12 +1063,11 @@ impl EnrichmentPipeline {
         self.enrichers.len()
     }
 
-    /// The id of the enricher that writes each `inject_field` path, as the
-    /// `enrichment.<path>` selectors split it; the first enricher wins a path
-    /// several write. Pass it to
+    /// The ids of the enrichers that write each `inject_field` path, as the
+    /// `enrichment.<path>` selectors split it, in configured order. Pass it to
     /// [`build_alert_pipeline`](crate::build_alert_pipeline) and
     /// [`build_risk_layer`](crate::build_risk_layer).
-    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, String>> {
+    pub fn enrichment_fields(&self) -> Arc<HashMap<Vec<String>, Vec<String>>> {
         Arc::clone(&self.enrichment_fields)
     }
 
@@ -1075,7 +1092,8 @@ impl EnrichmentPipeline {
     /// enricher that applies still runs, under its `on_miss` and `on_error`
     /// policies, so a result no calling enricher applies to is enriched in
     /// full and not shed. For a caller, like the daemon's sink, that cannot
-    /// start enriching a batch in time.
+    /// start enriching a batch in time. A caller flooded with more shed
+    /// batches than it can run uses [`Self::shed_all`] instead.
     pub async fn shed(&self, results: &mut Vec<EvaluationResult>, waited: Duration) {
         let mut dropped = Vec::new();
         for (idx, result) in results.iter_mut().enumerate() {
@@ -1112,6 +1130,29 @@ impl EnrichmentPipeline {
         }
     }
 
+    /// Deliver `results` without running any enricher: every enricher that
+    /// applies to a result, whether it calls out or only reads memory,
+    /// records status `shed` in the result's `enrichment_status`, and
+    /// `waited` as its duration. For a caller, like the daemon's sink, that
+    /// already runs as many [`Self::shed`] batches as it allows.
+    pub fn shed_all(&self, results: &mut [EvaluationResult], waited: Duration) {
+        for result in results.iter_mut() {
+            for enricher in &self.enrichers {
+                if !enricher.kind().matches(&result.body) || !enricher.scope().matches(result) {
+                    continue;
+                }
+                self.metrics.on_enrichment_shed(enricher.id());
+                mark_unenriched(result, enricher.id(), Unenriched::Shed);
+                self.metrics.on_enrichment_completed(
+                    enricher.id(),
+                    enricher.kind().as_str(),
+                    Unenriched::Shed.status(),
+                    waited.as_secs_f64(),
+                );
+            }
+        }
+    }
+
     /// How long a batch may wait for a caller that bounds the batches it
     /// enriches at once before the caller sheds it: the queue timeout, or
     /// without one the longest timeout among the enrichers.
@@ -1133,8 +1174,9 @@ impl EnrichmentPipeline {
     ///    result's body variant.
     /// 3. Skips enrichers whose [`Scope`] excludes this result.
     /// 4. Applies a cached failure for the enricher's
-    ///    [`request_key`](Enricher::request_key) without calling it, skips
-    ///    the enricher while its circuit breaker is open, or, for an
+    ///    [`request_key`](Enricher::request_key) without calling it, injects
+    ///    the value [`Enricher::cached`] returns for an enricher that calls
+    ///    out, skips the enricher while its circuit breaker is open, or, for an
     ///    enricher that calls out, waits up to the queue timeout for its
     ///    permits (shedding the call when none comes free) and then wraps
     ///    the `enrich()` call in [`tokio::time::timeout`] using the
@@ -1301,6 +1343,17 @@ impl EnrichmentPipeline {
                 return self.unenriched(index, enricher, result, how, elapsed);
             }
             None => {
+                if enricher.calls_out()
+                    && let Some(value) = enricher.cached(result).await
+                {
+                    if let Some(leader) = leader {
+                        leader.publish(SharedOutcome::Done(Some(value.clone())));
+                    }
+                    inject_enrichment(result, &inject_field, value);
+                    let elapsed = started.elapsed().as_secs_f64();
+                    metrics.on_enrichment_completed(&id, kind_label, "success", elapsed);
+                    return EnrichOutcome::Ok;
+                }
                 let breaker = self.breakers.get(index).and_then(Option::as_deref);
                 let mut probe = None;
                 match breaker.map(|b| b.admit(tokio::time::Instant::now())) {

@@ -22,6 +22,8 @@ Targets with no native backend are delegated to an external [sigma-cli](https://
 
 For narrative coverage, including the PostgreSQL and LynxDB workflows, see [Rule Conversion](../../guide/rule-conversion.md).
 
+Rule paths may name [IR documents](../../guide/ir-documents.md) or directories holding them. A native target seeds each rule's pipeline state from its `rsigma.pipeline_state` custom attribute before the `-p` pipelines run, so a pipeline key wins over a document key. For a delegated target, rsigma loads the inputs and hands sigma-cli one staged Sigma YAML file, because sigma-cli reads only YAML; a document that fails to load is an error (exit `2`) instead of being left to sigma-cli. See [Converting IR documents](../../guide/rule-conversion.md#converting-ir-documents). {{ added "0.30.0" }}
+
 ## Flags
 
 ### Required
@@ -29,7 +31,7 @@ For narrative coverage, including the PostgreSQL and LynxDB workflows, see [Rule
 | Flag | Description |
 |------|-------------|
 | `-t, --target <TARGET>` | Backend to convert to. Run [`backend targets`](targets.md) for the live list. Native: `postgres` (aliases `postgresql`, `pg`), `lynxdb`, `fibratus`, `test`. Any other target is delegated to sigma-cli when installed. |
-| `[RULES]...` | Path(s) to Sigma rule file(s) or a directory. Required unless `--ruleset` is set. Conflicts with `--ruleset`. |
+| `[RULES]...` | Path(s) to Sigma rule file(s) or a directory. Required unless `--ruleset` is set. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | Named ruleset from the configuration to convert instead of rule paths. Native targets convert the in-memory collection; delegated targets materialize the resolved ruleset into a temporary directory for sigma-cli. A ruleset's pipelines are not applied; pass `-p` explicitly. {{ added "0.28.0" }} |
 | `--config <PATH>` | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 
@@ -54,7 +56,7 @@ Global `--output-format json` wraps queries in a `{target, format, queries:[…]
 | Flag | Description |
 |------|-------------|
 | `-O, --option <KEY=VALUE>` | Backend-specific option. Repeatable. PostgreSQL examples: `-O table=okta_events`, `-O json_field=data`, `-O timestamp_field=time`. Correlation engines that advertise methods also accept `-O correlation_method=NAME` (see [`backend formats`](formats.md)). See [PostgreSQL backend reference](../../reference/backends/postgres.md) for the full list. |
-| `-s, --skip-unsupported` | Skip rules that the backend cannot represent instead of failing the run with exit `2`. The skipped rules are reported on stderr. A rule with [unresolved `expand` placeholders](../../guide/rule-conversion.md#unresolved-placeholders) is one of them, for native and delegated targets alike. {{ added "unreleased" }} |
+| `-s, --skip-unsupported` | Skip rules that the backend cannot represent instead of failing the run with exit `2`. The skipped rules are reported on stderr. A rule with [unresolved `expand` placeholders](../../guide/rule-conversion.md#unresolved-placeholders) is one of them, for native and delegated targets alike. {{ added "0.29.0" }} |
 
 Dynamic sources referenced by pipelines are not resolved by `backend convert`. A pipeline that references `${source.<id>}` still converts with unresolved placeholders; use [`pipeline resolve`](../pipeline/resolve.md) to inspect sources or [`engine daemon`](../engine/daemon.md) to evaluate with live resolution.
 
@@ -91,11 +93,13 @@ rsigma backend convert -t postgres \
     rules/
 ```
 
+For a rule matching `eventType` and `actor.alternateId|endswith`, the query starts like this (abridged at each `...`):
+
 ```sql
-SELECT * FROM okta_events
-WHERE data->>'eventType' ILIKE 'group.user\_membership.add'
-  AND data->'actor'->>'alternateId' ILIKE '%@partner.example.com'
+SELECT * FROM okta_events WHERE ((jsonb_typeof(data->'eventType') = 'string' AND data->>'eventType' ILIKE E'group.user\\_membership.add') OR (jsonb_typeof(data->'eventType') IN ('boolean','array') AND ...)) AND (CASE WHEN jsonb_typeof(data->'actor'->'alternateId') = 'string' AND (data->'actor.alternateId') IS NULL THEN data->'actor'->>'alternateId' ILIKE '%@partner.example.com' WHEN ... END)
 ```
+
+Each field keeps a plain `->>` predicate for string values; the abridged parts match arrays, numbers, and booleans the way the evaluator does. See [JSONB mode](../../reference/backends/postgres.md#jsonb-mode).
 
 ### LynxDB SPL2
 

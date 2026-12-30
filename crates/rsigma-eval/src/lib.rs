@@ -105,8 +105,11 @@ pub mod fields;
 mod key_shape;
 pub mod lint;
 pub mod logsource;
+pub mod lower_document;
 pub mod matcher;
 mod parallel;
+#[cfg(feature = "parallel")]
+pub use parallel::init_detection_pool;
 pub mod pipeline;
 pub mod result;
 pub mod router;
@@ -116,6 +119,7 @@ pub mod rule_tune;
 pub mod rulesets;
 pub mod schema;
 pub mod schema_discovery;
+pub mod source_key;
 pub mod tenant;
 mod timestamp;
 mod witness;
@@ -126,14 +130,17 @@ pub use compiler::{
     RuntimePlaceholderRule, compile_rule, compile_to_compiled, evaluate_rule,
 };
 pub use correlation::{
-    CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef, EventRefBuffer,
-    GroupByField, GroupKey, Obligation, WindowState,
+    CancelledRecord, CompiledCondition, CompiledCorrelation, Deadman, EventBuffer, EventRef,
+    EventRefBuffer, FiredRecord, GroupByField, GroupKey, Obligation, WindowState,
 };
 pub use correlation_engine::{
-    AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,
-    CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot, DEFAULT_MAX_FUTURE_SKEW_SECS,
-    DEFAULT_MAX_GROUP_ENTRIES, GroupKeyPart, GroupStateInfo, ImportStats, ProcessResult,
-    TenantStateSnapshot, TimestampFallback,
+    AbsenceCounters, CorrelationAction, CorrelationConfig, CorrelationCounters, CorrelationEngine,
+    CorrelationEventMode, CorrelationInfo, CorrelationSnapshot, CorrelationStateSnapshot,
+    DEFAULT_MAX_FUTURE_SKEW_SECS, DEFAULT_MAX_GROUP_ENTRIES, DEFAULT_MAX_MAINTENANCE_DURATION,
+    DEFAULT_MAX_MAINTENANCE_WINDOWS, GroupKeyPart, GroupStateInfo, ImportStats,
+    MAX_MAINTENANCE_REQUEST_BYTES, MaintenanceError, MaintenanceFile, MaintenanceOrigin,
+    MaintenanceRequest, MaintenanceRequestError, MaintenanceSchedule, MaintenanceWindow,
+    ProcessResult, TenantStateSnapshot, TimestampFallback, parse_maintenance_file,
 };
 pub use engine::{Engine, MAX_FILTERS_PER_RULE, apply_filters};
 pub use error::{EvalError, Result};
@@ -151,21 +158,25 @@ pub use explain::{
 pub use field_observer::{FieldCoverage, FieldObservation, FieldObservationEntry, FieldObserver};
 pub use fields::{FieldOrigin, FieldSource, RuleFieldSet};
 pub use logsource::{ExtractLogSource, LogSourceExtractor};
+pub use lower_document::{LowerFailure, LowerFailureKind, LowerOutput, lower_document};
 pub use matcher::{CompiledMatcher, MatchDescriptor};
 pub use pipeline::{
     MAX_PIPELINE_FILE_BYTES, MAX_PLACEHOLDER_COMBINATIONS, MAX_PLACEHOLDER_VALUES_PER_RULE,
     Pipeline, PipelineState, TransformationItem, TransformedRule, apply_pipelines,
-    apply_pipelines_with_state,
+    apply_pipelines_to_correlation_from, apply_pipelines_with_state,
+    apply_pipelines_with_state_from,
     builtin::{
-        builtin_names as builtin_pipeline_names, resolve_builtin as resolve_builtin_pipeline,
+        builtin_names as builtin_pipeline_names, builtin_yaml,
+        resolve_builtin as resolve_builtin_pipeline,
     },
     merge_pipelines, parse_pipeline, parse_pipeline_file, parse_sources, parse_sources_dir,
     parse_sources_dir_with, parse_sources_file, parse_transformation_items, transform_collection,
     transform_rule, validate_source_refs,
 };
 pub use result::{
-    AbsenceDetail, CorrelationBody, DetectionBody, Evaluation, EvaluationResult, EventSource,
-    FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody, RuleHeader,
+    AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, Evaluation, EvaluationResult,
+    EventSource, FieldMatch, MatchDetailLevel, MatcherKind, ProcessResultExt, ResultBody,
+    RuleHeader,
 };
 pub use router::{RouteOutcome, RouteResult, SchemaPruning, SchemaRouter};
 pub use rule_draft::{
@@ -193,4 +204,5 @@ pub use schema_discovery::{
     CandidateSource, DiscoveryCandidate, DiscoveryConfig, DiscoveryReport, DiscoveryStats,
     FieldProfile, cluster_count, mine_events, mine_shapes,
 };
+pub use source_key::{LogSourceKey, SourceKey};
 pub use tenant::{TenantId, TenantIdError, tenant_at};

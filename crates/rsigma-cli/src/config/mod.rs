@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 
 use crate::fsutil::{path_within, project_write_refusal, with_suffix};
 
-#[cfg(feature = "daemon")]
-pub(crate) use schema::TenantQuotasPartial;
 pub(crate) use schema::{
     ConvertGroupPartial, GlobalPartial, Merge, RsigmaConfigPartial, RulesetEntryPartial,
-    WhenPartial, manifest_path,
+    manifest_path,
 };
+#[cfg(feature = "daemon")]
+pub(crate) use schema::{TenantQuotasPartial, WhenPartial};
 
 /// Load the config files and fold them with the compiled defaults and the
 /// `RSIGMA_*` environment layer into one typed partial (precedence:
@@ -43,13 +43,26 @@ pub(crate) use schema::{
 /// The CLI-flag layer is applied separately by each command, since only the
 /// command knows which of its flags were set explicitly.
 pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
+    try_load_and_merge(explicit).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(crate::exit_code::CONFIG_ERROR);
+    })
+}
+
+/// [`load_and_merge`] that returns the error text (one line per problem)
+/// instead of printing it and exiting.
+pub(crate) fn try_load_and_merge(explicit: Option<&Path>) -> Result<RsigmaConfigPartial, String> {
     match load_layered(explicit) {
         Ok(loaded) => {
             if !loaded.unknown_keys.is_empty() {
-                for (path, key) in &loaded.unknown_keys {
-                    eprintln!("error: unknown config key '{key}' in {}", path.display());
-                }
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(loaded
+                    .unknown_keys
+                    .iter()
+                    .map(|(path, key)| {
+                        format!("error: unknown config key '{key}' in {}", path.display())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"));
             }
             for (path, reason) in &loaded.skipped_files {
                 warn_once(skipped_file_warning(path, reason));
@@ -62,15 +75,22 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
                     "warning: config section '{section}' is set but inert in this build (feature disabled)"
                 ));
             }
-            defaults::defaults_partial()
+            Ok(defaults::defaults_partial()
                 .merge(loaded.config)
-                .merge(resolve::env_partial())
+                .merge(resolve::env_partial()))
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
+        Err(e) => Err(format!("error: {e}")),
     }
+}
+
+/// The config files folded with the `RSIGMA_*` environment layer, without the
+/// compiled defaults, so a caller can tell which keys an operator set.
+/// `None` when the files cannot be read.
+#[cfg(feature = "daemon")]
+pub(crate) fn operator_partial(explicit: Option<&Path>) -> Option<RsigmaConfigPartial> {
+    load_layered(explicit)
+        .ok()
+        .map(|loaded| loaded.config.merge(resolve::env_partial()))
 }
 
 /// Exit with `CONFIG_ERROR` when discovery skipped the system or user config
@@ -79,29 +99,47 @@ pub(crate) fn load_and_merge(explicit: Option<&Path>) -> RsigmaConfigPartial {
 /// operator's own settings, such as its API guards, would otherwise run on
 /// defaults with only a warning nobody reads. `command` names the server
 /// in the message.
-#[cfg(any(feature = "daemon", feature = "mcp"))]
+#[cfg(feature = "mcp")]
 pub(crate) fn refuse_skipped_operator_config(
     explicit: Option<&Path>,
     allowed: bool,
     command: &str,
 ) {
+    if let Err(message) = try_refuse_skipped_operator_config(explicit, allowed, command) {
+        eprintln!("{message}");
+        std::process::exit(crate::exit_code::CONFIG_ERROR);
+    }
+}
+
+/// [`refuse_skipped_operator_config`] that returns the error text (one line
+/// per skipped file) instead of printing it and exiting.
+#[cfg(any(feature = "daemon", feature = "mcp"))]
+pub(crate) fn try_refuse_skipped_operator_config(
+    explicit: Option<&Path>,
+    allowed: bool,
+    command: &str,
+) -> Result<(), String> {
     if allowed || explicit.is_some() {
-        return;
+        return Ok(());
     }
     let Ok(loaded) = load_layered(None) else {
-        return;
+        return Ok(());
     };
     if loaded.skipped_operator_files.is_empty() {
-        return;
+        return Ok(());
     }
-    for (layer, path, reason) in &loaded.skipped_operator_files {
-        eprintln!(
-            "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
-            layer.name(),
-            path.display()
-        );
-    }
-    std::process::exit(crate::exit_code::CONFIG_ERROR);
+    Err(loaded
+        .skipped_operator_files
+        .iter()
+        .map(|(layer, path, reason)| {
+            format!(
+                "error: refusing to start {command}: the {} config {} was skipped: {reason}; fix who owns and may write it, pass it with --config, or pass --allow-skipped-config to start without it",
+                layer.name(),
+                path.display()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// Print a config warning to stderr unless this process already printed it.
@@ -155,6 +193,28 @@ pub(crate) fn discovered_log_format(explicit: Option<&Path>) -> Option<String> {
     let loaded = load_layered(explicit).ok()?;
     let merged = loaded.config.merge(resolve::env_partial());
     merged.global.and_then(|g| g.log_format)
+}
+
+/// Lookup of `global.tls_client_kx_policy` from the `RSIGMA_*` environment
+/// layer, then the config file. The environment value applies even when the
+/// config file cannot be loaded; a load failure is reported because a policy
+/// set in that file would otherwise be dropped without notice.
+pub(crate) fn discovered_tls_client_kx_policy(explicit: Option<&Path>) -> Option<String> {
+    if let Some(policy) = resolve::env_partial()
+        .global
+        .and_then(|g| g.tls_client_kx_policy)
+    {
+        return Some(policy);
+    }
+    match load_layered(explicit) {
+        Ok(loaded) => loaded.config.global.and_then(|g| g.tls_client_kx_policy),
+        Err(e) => {
+            warn_once(format!(
+                "warning: {e}; global.tls_client_kx_policy from it is not applied, so outbound TLS uses prefer-pq"
+            ));
+            None
+        }
+    }
 }
 
 /// Best-effort lookup of `global.output_format` and `global.color` from the
@@ -882,6 +942,18 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
         key: "daemon.risk",
         strip: |c, _| take(daemon(c).map(|d| &mut d.risk)),
     },
+    // The maintenance file suppresses correlations and sets the limits on
+    // API maintenance windows.
+    ProtectedKey {
+        key: "daemon.correlation.maintenance",
+        strip: |c, _| {
+            take(
+                daemon(c)
+                    .and_then(|d| d.correlation.as_mut())
+                    .map(|c| &mut c.maintenance),
+            )
+        },
+    },
     // The listener's certificate and key: a key pair shipped in a checkout
     // is known to whoever wrote it.
     ProtectedKey {
@@ -988,6 +1060,7 @@ const PROJECT_PATH_KEYS: &[&str] = &[
     "daemon.stix_store",
     "daemon.alert_pipeline",
     "daemon.risk",
+    "daemon.correlation.maintenance",
     "daemon.schema.config",
     "daemon.input.source",
     "daemon.input.nats_tenants.*.credentials_file",
@@ -1657,6 +1730,9 @@ daemon:
   enrichers: enrich.yml
   alert_pipeline: alert-pipeline.yml
   risk: risk.yml
+  correlation:
+    maintenance: maintenance.yml
+    reorder_window: 30s
   stix_store: stix/
   stix_store_allow_custom: true
   dispositions:
@@ -1731,6 +1807,7 @@ daemon:
         let state = daemon.state.unwrap();
         assert!(state.db.is_none());
         assert_eq!(state.save_interval, Some(30));
+        assert!(state.watchlist_archive_max_age.is_none());
         let api = daemon.api.unwrap();
         assert!(api.addr.is_none());
         assert!(api.auth.is_none() && api.allow_unauthenticated.is_none() && api.audit.is_none());
@@ -1740,6 +1817,9 @@ daemon:
         assert!(tls.cert.is_none() && tls.key.is_none());
         assert_eq!(tls.min_version.as_deref(), Some("1.3"));
         assert!(daemon.alert_pipeline.is_none() && daemon.risk.is_none());
+        let correlation = daemon.correlation.unwrap();
+        assert!(correlation.maintenance.is_none());
+        assert_eq!(correlation.reorder_window.as_deref(), Some("30s"));
         assert!(daemon.stix_store.is_none() && !daemon.stix_store_allow_custom);
         assert!(daemon.tap.unwrap().enabled.is_none());
         assert!(daemon.tail.unwrap().enabled.is_none());
@@ -2274,6 +2354,17 @@ daemon:
         let path = write_config(dir.path(), "rsigma.yaml", include_str!("template.yaml"));
         let loaded = load_files(vec![(path, Layer::ProjectYaml)]).unwrap();
         assert!(loaded.ignored_keys.is_empty(), "{:?}", loaded.ignored_keys);
+        assert_eq!(
+            loaded
+                .config
+                .daemon
+                .unwrap()
+                .state
+                .unwrap()
+                .watchlist_archive_max_age
+                .as_deref(),
+            Some("90d")
+        );
     }
 
     #[test]
@@ -2300,6 +2391,10 @@ daemon:
         let daemon = loaded.config.daemon.unwrap();
         assert_eq!(daemon.enrichers, Some(PathBuf::from("enrich.yml")));
         assert_eq!(daemon.api.unwrap().allow_unauthenticated, Some(true));
+        assert_eq!(
+            daemon.correlation.unwrap().maintenance,
+            Some(PathBuf::from("maintenance.yml"))
+        );
         assert!(loaded.ignored_keys.is_empty());
     }
 

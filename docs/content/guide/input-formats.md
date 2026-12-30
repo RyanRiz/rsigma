@@ -6,7 +6,7 @@ description: "Choose an event input format for RSigma: JSON, syslog, plain text,
 
 RSigma can read events in seven formats, with auto-detection as the default. This page covers when to choose each format, the parser specifics, the timestamps extracted, and the format-specific flags.
 
-Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. EVTX is eval-only (`-e @file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). Without `--input-format`, auto-detect tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
+Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`/`cef`) work in both `engine eval` and `engine daemon` via `--input-format`. For EVTX, pass a file to `engine eval` (`-e @file.evtx`) or `rule backtest` (`--corpus file.evtx`). OTLP is daemon-only (`POST /v1/logs` or gRPC). When [auto-detect](#auto-detect) applies, it tries JSON, then syslog (when the line starts with `<`), then plain text on every line.
 
 ## Format summary
 
@@ -16,12 +16,26 @@ Line-oriented formats (`json`, `syslog`, `plain`, and the feature-gated `logfmt`
 | Syslog (RFC 3164/5424) | `syslog` | always on | Network appliances, traditional Unix logs |
 | logfmt | `logfmt` | `logfmt` | Go services (HashiCorp, Grafana, kubelet logs) |
 | CEF | `cef` | `cef` | ArcSight, McAfee, vendor SIEM-friendly format |
-| EVTX | (auto-detected by `.evtx` extension) | `evtx` | Windows Event Log binary files (`engine eval` only) |
+| EVTX | (auto-detected by `.evtx` extension) | `evtx` | Windows Event Log binary files |
 | OTLP | (separate `/v1/logs` endpoint) | `daemon-otlp` | OpenTelemetry-compatible agents (Alloy, Vector, Fluent Bit, OTel Collector; daemon only) |
 | Plain text | `plain` | always on | Unstructured lines, fallback for keyword-only rules |
 | Auto-detect | `auto` (default) | always on | When you do not know what you will get |
 
 Default `cargo install` builds include JSON, syslog, and plain text (`daemon` only among optional features). logfmt, CEF, EVTX, and OTLP are feature-gated. Prebuilt release archives and the GHCR Docker image are built with `--all-features`, so those formats are available out of the box there.
+
+## File inputs
+
+{{ added "unreleased" }}
+
+You can mix formats in a directory or repeat `-e @path`, for example `rsigma engine eval -r rules/ -e @logs/ -e @events.jsonl`. Eval chooses a reader for each file using the same case-insensitive extension rules as `rule backtest`:
+
+- `.evtx` uses the Windows Event Log reader and the selected [EVTX shape](#choose-a-record-shape) for every file, including files in subdirectories.
+- `.ndjson` and `.jsonl` always use JSON, one object per line.
+- Other files use `--input-format` (default `auto`).
+
+With [logsource routing](logsource-routing.md) enabled, only EVTX files default to `product: windows`. An event's product or an explicit `--event-logsource` product takes precedence. Only `flat` and `both` EVTX records promote `TimeCreated` ahead of the other [timestamp defaults](#timestamp-extraction). Explicit `--timestamp-field` values come first for every file. NDJSON keeps its usual defaults regardless of file order.
+
+Each file has independent correlation windows. See [Directories and multiple files](evaluating-rules.md#directories-and-multiple-files) for traversal order and how to correlate across files.
 
 ## JSON/NDJSON
 
@@ -53,7 +67,7 @@ tail -f /var/log/syslog | rsigma engine eval -r rules/ --input-format syslog
 
 ### Header fields
 
-The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "unreleased" }}
+The header fields are readable under one namespace, with the same names whether the message body is plain text or a JSON object: {{ added "0.29.0" }}
 
 | Field | From |
 |-------|------|
@@ -69,10 +83,10 @@ The message body can neither replace these fields nor supply one the header lack
 
 Each body shape also keeps the names it had before:
 
-- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "unreleased" }}
-- **JSON body:** the body's own fields, plus `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, and `severity` as on a plain body, `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present. {{ added "unreleased" }}
+- **Plain body:** `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, `severity`, each structured-data parameter as `<id>.<param>`, and the body as `_raw`. A structured-data parameter whose `<id>.<param>` would be a `syslog.*` header name (an element with ID `syslog` and a parameter named after a header field, or an ID starting with `syslog.sd.`) is kept only as `syslog.sd.<id>.<param>`. The retained event holds these fields plus the `syslog.*` names. {{ added "0.29.0" }}
+- **JSON body:** the body's own fields, plus `timestamp`, `hostname`, `appname`, `procid`, `msgid`, `facility`, and `severity` as on a plain body, `syslog_timestamp`, `syslog_hostname`, `syslog_appname`, `syslog_procid`, `syslog_msgid`, `syslog_facility`, `syslog_severity`, and `sd.<id>.<param>` for each header value present. {{ added "0.29.0" }}
 
-On a JSON body, only body content that could answer a header name moves to `body.<key>`; every other body key stays where it is: {{ added "unreleased" }}
+On a JSON body, only body content that could answer a header name moves to `body.<key>`; every other body key stays where it is: {{ added "0.29.0" }}
 
 - A top-level `syslog` key moves whole to `body.syslog`, whatever its value: an object, an array (a field path reads every element of an array, so `{"syslog": [{"hostname": "x"}]}` could otherwise answer `syslog.hostname`), or a scalar. A path below it, such as `body.syslog.note`, does not resolve; match `body.syslog` itself.
 - A top-level `syslog.<field>` key (one of the seven header fields above) or `syslog.sd.<...>` key moves, so `{"syslog.hostname": "x"}` becomes `body.syslog.hostname`.
@@ -111,7 +125,7 @@ When `--input-format auto`, RSigma only attempts syslog on lines that start with
 
 `logfmt` is the `key=value key="quoted value"` format used by Go services. Hand-rolled parser, zero external dependencies, supports escaped quotes and bare keys.
 
-Inside a quoted value, `\"` is a literal quote and `\\` a literal backslash; any other backslash, including one at the end of an unterminated value, is kept as written. Values are UTF-8 text, so `user="José"` and `user=José` yield the same `José`, and a rule with a non-ASCII value matches either form. {{ added "unreleased" }}
+Inside a quoted value, `\"` is a literal quote and `\\` a literal backslash; any other backslash, including one at the end of an unterminated value, is kept as written. Values are UTF-8 text, so `user="José"` and `user=José` yield the same `José`, and a rule with a non-ASCII value matches either form. {{ added "0.29.0" }}
 
 ```bash
 rsigma engine eval -r rules/ --input-format logfmt < app.log
@@ -123,7 +137,7 @@ Build with the `logfmt` feature:
 cargo install --locked rsigma --features logfmt
 ```
 
-A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+A key that appears more than once keeps its first value, for rules, for the retained event, and for selectors and templates alike. The daemon counts the dropped repeats in `rsigma_input_duplicate_fields_total`. {{ added "0.29.0" }}
 
 Auto-detect does not consider logfmt because the format is ambiguous against plain text. Pass `--input-format logfmt` explicitly.
 
@@ -140,9 +154,9 @@ The parser produces:
 - `cef_version`, `deviceVendor`, `deviceProduct`, `deviceVersion`, `signatureId`, `name`, and `severity` (the seven header fields).
 - Every extension key/value pair as a top-level field.
 
-An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "unreleased" }}
+An extension never replaces a header field: an extension named `name`, `severity`, or another header field name is dropped, and a repeated extension key keeps its first value. Rules, the retained event, selectors, and templates all see the same value, and the daemon counts the dropped keys in `rsigma_input_duplicate_fields_total`. {{ added "0.29.0" }}
 
-In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "unreleased" }}
+In header fields `\|` is a literal pipe and `\\` a literal backslash; in extension values `\=`, `\\`, `\n`, and `\r` unescape to `=`, `\`, a newline, and a carriage return. Any other backslash, including a trailing one, is kept as written. Header and extension values are UTF-8 text, so vendor names, user names, and messages in any script reach rules unchanged. {{ added "0.29.0" }}
 
 Build with the `cef` feature:
 
@@ -152,52 +166,72 @@ cargo install --locked rsigma --features cef
 
 ## EVTX (Windows Event Log, feature-gated)
 
-EVTX files are the binary Windows Event Log format. RSigma parses them directly without converting to XML first.
+RSigma reads binary Windows Event Log files directly and recognizes the `.evtx` extension case-insensitively. By default, rules see top-level Windows fields such as `EventID`, `Channel`, and `TargetUserName`. **If your rules, filters, or pipelines use `Event.System.*` or `Event.EventData.*`, pass `--evtx-shape nested` to keep the previous layout.** {{ added "unreleased" }}
 
 ```bash
 rsigma engine eval -r rules/ -e @security.evtx
+rsigma engine eval -r nested-rules/ -e @security.evtx --evtx-shape nested
+rsigma engine eval -r mixed-rules/ -e @security.evtx --evtx-shape both
+```
+
+```powershell
 rsigma engine eval -r rules/ -e @C:\Windows\System32\winevt\Logs\Security.evtx
 ```
 
-Detection happens automatically by file extension. Any `@file` argument ending in `.evtx` (case-insensitive) is routed through the EVTX reader. Records are yielded as JSON in the **nested shape** produced by the `evtx` crate (which mirrors the original Windows XML structure):
+### Choose a record shape
+
+`--evtx-shape` applies to `.evtx` files in [`engine eval`](../cli/engine/eval.md), [`rule backtest`](../cli/rule/backtest.md), [`rule draft`](../cli/rule/draft.md) (including the baseline), and [`rule tune`](../cli/rule/tune.md) (both corpora). For `engine eval`, the flag overrides [`eval.evtx_shape`](../reference/configuration.md). {{ added "unreleased" }}
+
+- `flat` (default) exposes fields such as `EventID` and `TargetUserName` at the top level.
+- `nested` preserves the original `Event` object. Rules read `Event.System.EventID` and `Event.EventData.TargetUserName` instead.
+- `both` adds the flat fields alongside the untouched `Event` object. Use it when one ruleset mixes both naming conventions. It uses more memory, and keyword searches scan duplicated values twice.
+
+With `flat`, a rule that still references `Event.*` after pipelines run triggers a warning on stderr. Check your field mappings as well as the original rule.
+
+### Flat field names
+
+For example, a Windows Security logon record with `--evtx-shape flat` includes these fields: {{ added "unreleased" }}
 
 ```json
 {
-  "Event": {
-    "System": {
-      "Provider": { "#attributes": { "Name": "Microsoft-Windows-Security-Auditing", "Guid": "..." } },
-      "EventID": 4624,
-      "Channel": "Security",
-      "Computer": "WIN-HOST-01",
-      "TimeCreated": { "#attributes": { "SystemTime": "2016-07-08T18:12:51.681640Z" } }
-    },
-    "EventData": {
-      "SubjectUserName": "SYSTEM",
-      "TargetUserName": "Administrator",
-      "LogonType": 3
-    }
-  }
+  "EventID": 4624,
+  "Channel": "Security",
+  "Computer": "WIN-HOST-01",
+  "Provider_Name": "Microsoft-Windows-Security-Auditing",
+  "TimeCreated": "2016-07-08T18:12:51.681640Z",
+  "TargetUserName": "Administrator",
+  "LogonType": 3
 }
 ```
 
-Sigma rules must reference fields by their full dotted path, not by the flat Sigma-Windows-convention names:
+`flat` and `both` promote the immediate children of `Event.EventData` and `Event.UserData` to the top level. Unnamed `Data` arrays stay under `Data`. Spaced `EventData` fields such as Defender's `New Value` also appear as `NewValue`. A provider wrapper such as `UserData.Operation_ClientFailure` stays intact, and its `Operation` field also appears at the top level. These extra names never replace a direct field from the same section.
 
-```yaml
-detection:
-    sel:
-        Event.System.EventID: 4624
-        Event.EventData.TargetUserName: 'Administrator'
-    condition: sel
-```
+The reader maps `Event.System` to these names:
 
-If you would rather write rules against the conventional flat names (`EventID`, `Channel`, `TargetUserName`, etc.), supply a pipeline that maps the nested paths to the flat ones with `field_name_mapping`. The builtin `sysmon` and `ecs_windows` pipelines do **not** do this flattening; they map the flat schema to either Sysmon's `EventID` routing or to Elastic Common Schema. They are useful once you have already-flat events (for example, when an agent ingests EVTX and emits ECS), not for raw `.evtx` files.
+| Source under `Event.System` | Top-level fields |
+|-----------------------------|------------------|
+| `EventID` (or its `#text` value) and its `Qualifiers` attribute | `EventID`, `Qualifiers` |
+| `Provider` attributes | `Provider_Name`, `Guid`, `EventSourceName` |
+| `TimeCreated.#attributes.SystemTime` | `TimeCreated` |
+| `Security` and `Correlation` attributes | `UserID`, `ActivityID` |
+| `Execution` attributes | `Execution_ProcessID`, `Execution_ThreadID` |
+| Other system fields, unchanged | `Channel`, `Computer`, `EventRecordID`, `Level`, `Task`, `Opcode`, `Keywords`, `Version` |
 
-For correlation on raw EVTX, the default timestamp field list looks for a flat `TimeCreated` key. Nested EVTX puts the value at `Event.System.TimeCreated.#attributes.SystemTime`, so prepend that path (or flatten first):
+Only `System` can supply `EventID`, `Channel`, `Provider_Name`, `Computer`, and `TimeCreated`. If a reserved field is missing from `System`, it stays absent. In `both`, `Event` always holds the original tree. For other name collisions, `EventData` wins over `UserData`, which wins over `System`.
+
+The reader supplies these fields without a pipeline. For Sysmon logs, [`-p sysmon`](../reference/builtin-pipelines.md#sysmon) adds `EventID` conditions to rules by category. Use `ecs_windows` only for events already in Elastic Common Schema.
+
+### Correlation timestamps
+
+For `flat` and `both`, correlation tries explicit timestamp fields first, then `TimeCreated`, then the remaining [timestamp defaults](#timestamp-extraction) such as `@timestamp`. If none parses, the configured timestamp fallback applies. {{ added "unreleased" }}
+
+For `nested` only, specify the full path to use the Windows event time:
 
 ```bash
-rsigma engine eval -r rules/ -e @security.evtx \
-    --timestamp-field 'Event.System.TimeCreated.#attributes.SystemTime'
+rsigma engine eval -r nested-rules/ -e @security.evtx --evtx-shape nested --timestamp-field 'Event.System.TimeCreated.#attributes.SystemTime'
 ```
+
+### Reading EVTX files
 
 Build with the `evtx` feature (not on by default for `cargo install`; included in release binaries and the Docker image via `--all-features`):
 
@@ -205,9 +239,9 @@ Build with the `evtx` feature (not on by default for `cargo install`; included i
 cargo install --locked rsigma --features evtx
 ```
 
-EVTX is read in streaming mode, so the file can be larger than memory. Records are evaluated one at a time and a `Processed N EVTX records, M matches.` summary lands on stderr at the end.
+The EVTX reader decodes chunks in parallel and yields records in file order without loading the whole file. `engine eval` and `rule backtest` evaluate detections in bounded batches on regular files. See [Offline file evaluation](performance-tuning.md#offline-file-evaluation) to set the worker count. {{ added "unreleased" }}
 
-EVTX is only supported through the `@file` syntax. There is no `--input-format evtx` for stdin, since the format is binary and stdin streaming would not interact well with the chunked record layout.
+Use `engine eval -e @file.evtx` or `rule backtest --corpus file.evtx`. There is no `--input-format evtx` for stdin. `engine eval` prints its summary to stderr.
 
 ## OTLP (daemon only, feature-gated)
 
@@ -217,7 +251,7 @@ OpenTelemetry Protocol log ingestion is wired into the daemon's API server, not 
 rsigma engine daemon -r rules/ --input http --api-addr 127.0.0.1:9090
 ```
 
-When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon. OTLP records are decoded as JSON whatever `--input-format` is set to; the flag applies to the primary source only. {{ added "unreleased" }}
+When the daemon is built with `daemon-otlp`, the OTLP endpoints are always active regardless of `--input`. You can pair OTLP ingestion with NATS or stdin input on the same daemon. OTLP records are decoded as JSON whatever `--input-format` is set to; the flag applies to the primary source only. {{ added "0.29.0" }}
 
 ```bash
 curl -X POST http://localhost:9090/v1/logs \
@@ -242,7 +276,7 @@ LogRecord fields are flattened into a JSON event:
 
 Key-value map bodies are flattened to top-level fields so a Sigma rule against `EventID` works against an OTLP log whose `body` is `{"EventID": 4625, ...}`.
 
-A body map key or attribute that names a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`, even when the record leaves that field unset), a resource attribute path, or `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a record, resource, or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "unreleased" }}
+A body map key or attribute that names a record field (`timestamp`, `observed_timestamp`, `severity_number`, `severity_text`, `trace_id`, `span_id`, `body`, or `@timestamp`, even when the record leaves that field unset), a resource attribute path, or `scope.name` or `scope.version` is kept under `attr.<key>` instead, so content can neither replace record metadata nor supply a record, resource, or scope value the record does not carry. Every other key keeps its name. [OpenTelemetry Integration](otlp-integration.md) lists exactly which names move. {{ added "0.29.0" }}
 
 Build with `daemon-otlp`:
 
@@ -260,7 +294,7 @@ The fallback. Each line wraps as a `PlainEvent`, for keyword matching. Use this 
 rsigma engine eval -r rules/ --input-format plain < unstructured.log
 ```
 
-Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "unreleased" }}
+Plain text is the fastest format because there is no structured parsing. Keywords match anywhere in the line. The line is also the field `_raw`, as on a syslog event with a plain body, so a selection on `_raw` matches it, and the retained event, selectors, and templates read the same value. Every other field is absent. {{ added "0.29.0" }}
 
 ## Auto-detect
 
@@ -277,11 +311,11 @@ logfmt and CEF are not part of the auto-detect chain because they overlap too mu
 
 ## Timestamp extraction
 
-Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. The default list:
+Correlation windows need a timestamp. RSigma tries a configurable list of fields in order, taking the first non-empty value that parses. For [flat and combined EVTX records](#correlation-timestamps), `TimeCreated` moves to the front of the defaults. Otherwise the default list is:
 
 1. `@timestamp` (ECS, Elastic-style)
 2. `timestamp`
-3. `syslog.timestamp` (the syslog header) {{ added "unreleased" }}
+3. `syslog.timestamp` (the syslog header) {{ added "0.29.0" }}
 4. `EventTime` (Sysmon)
 5. `TimeCreated` (Windows Event Log)
 6. `eventTime` (Okta, AWS CloudTrail)

@@ -29,6 +29,19 @@ pub struct Metrics {
     pub correlation_absence_refused_total: IntCounterVec,
     pub correlation_absence_evicted_total: IntCounterVec,
     pub correlation_absence_late_negatives_total: IntCounter,
+    pub correlation_absence_held_total: IntCounter,
+    pub correlation_absence_retracted_total: IntCounter,
+    pub correlation_absence_restored_total: IntCounter,
+    pub correlation_maintenance_total: IntCounterVec,
+    pub correlation_maintenance_windows: IntGaugeVec,
+    pub correlation_absence_source_lag_seconds: prometheus::GaugeVec,
+    pub correlation_reorder_held: IntGauge,
+    pub correlation_reorder_late_total: IntCounter,
+    pub correlation_reorder_forced_total: IntCounter,
+    pub input_stalls_total: IntCounter,
+    pub input_stalled_tenants: IntGauge,
+    pub alert_retraction_resolutions_total: IntCounterVec,
+    pub risk_retractions_total: IntCounter,
     pub correlation_state_evictions_total: IntCounter,
     pub correlation_window_truncated_total: IntCounter,
     pub reloads_total: IntCounter,
@@ -63,6 +76,7 @@ pub struct Metrics {
     pub source_cache_hits: IntCounter,
     pub source_last_resolved: GaugeVec,
     pub source_rebuilds_total: IntCounterVec,
+    pub source_reloads_total: IntCounterVec,
     pub watchlist_indicators: IntGaugeVec,
     pub watchlist_changes_total: IntCounterVec,
     pub watchlist_refresh_pending: IntGaugeVec,
@@ -107,6 +121,8 @@ pub struct Metrics {
     pub tls_active_connections: std::sync::Arc<IntGauge>,
     #[cfg(feature = "daemon-tls")]
     pub tls_handshake_failures_total: IntCounterVec,
+    #[cfg(feature = "daemon-tls")]
+    pub tls_handshakes_total: IntCounterVec,
     pub fields_observed_total: IntCounter,
     pub fields_observer_unique_keys: IntGauge,
     pub fields_observer_overflow_dropped_total: IntCounter,
@@ -193,11 +209,13 @@ impl Metrics {
         }
     }
 
-    /// Count the risk snapshot entities and samples that could not be read.
+    /// Count the risk snapshot entities, samples, and ledger entries that
+    /// could not be read.
     pub fn record_risk_restore_skips(&self, skips: &rsigma_runtime::RiskSnapshotSkips) {
         for (kind, count) in [
             ("risk_entity", skips.entities),
             ("risk_sample", skips.contributions),
+            ("risk_ledger", skips.ledger),
         ] {
             self.state_restore_skipped_total
                 .with_label_values(&[kind])
@@ -304,7 +322,103 @@ impl Metrics {
         .unwrap();
         let correlation_absence_late_negatives_total = IntCounter::with_opts(Opts::new(
             "rsigma_correlation_absence_late_negatives_total",
-            "Negated hits that arrived after their obligation fired, and late deadman heartbeats",
+            "Negated hits that arrived after their obligation fired, and deadman heartbeats that were late or retracted an alert",
+        ))
+        .unwrap();
+        let correlation_absence_held_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_held_total",
+            "Overdue absence obligations held for their sources to catch up",
+        ))
+        .unwrap();
+        let correlation_absence_retracted_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_retracted_total",
+            "Absence alerts retracted by a late negated hit",
+        ))
+        .unwrap();
+        let correlation_absence_restored_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_absence_restored_total",
+            "Absence obligations restored after a parent's chained child retracted",
+        ))
+        .unwrap();
+        let correlation_maintenance_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_correlation_maintenance_total",
+                "Maintenance outcomes by kind (obligation_dropped, deadman_extended, correlation_suppressed)",
+            ),
+            &["kind"],
+        )
+        .unwrap();
+        for kind in [
+            "obligation_dropped",
+            "deadman_extended",
+            "correlation_suppressed",
+        ] {
+            correlation_maintenance_total
+                .with_label_values(&[kind])
+                .inc_by(0);
+        }
+        let correlation_maintenance_windows = IntGaugeVec::new(
+            Opts::new(
+                "rsigma_correlation_maintenance_windows",
+                "Loaded maintenance windows by origin (static, api)",
+            ),
+            &["origin"],
+        )
+        .unwrap();
+        for origin in ["static", "api"] {
+            correlation_maintenance_windows
+                .with_label_values(&[origin])
+                .set(0);
+        }
+        let correlation_absence_source_lag_seconds = prometheus::GaugeVec::new(
+            Opts::new(
+                "rsigma_correlation_absence_source_lag_seconds",
+                "Largest tenant clock minus source clock, labeled product/category/service",
+            ),
+            &["source"],
+        )
+        .unwrap();
+        let correlation_reorder_held = IntGauge::with_opts(Opts::new(
+            "rsigma_correlation_reorder_held",
+            "Correlation events held for reordering",
+        ))
+        .unwrap();
+        let correlation_reorder_late_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_reorder_late_total",
+            "Events applied at once because they were behind the reorder watermark",
+        ))
+        .unwrap();
+        let correlation_reorder_forced_total = IntCounter::with_opts(Opts::new(
+            "rsigma_correlation_reorder_forced_total",
+            "Held events released early at the reorder cap",
+        ))
+        .unwrap();
+        let input_stalls_total = IntCounter::with_opts(Opts::new(
+            "rsigma_input_stalls_total",
+            "Watched tenants that stalled",
+        ))
+        .unwrap();
+        let input_stalled_tenants = IntGauge::with_opts(Opts::new(
+            "rsigma_input_stalled_tenants",
+            "Watched tenants currently stalled",
+        ))
+        .unwrap();
+        let alert_retraction_resolutions_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_alert_retraction_resolutions_total",
+                "Alerts resolved by a retraction or resume, by target (dedup, incident)",
+            ),
+            &["target"],
+        )
+        .unwrap();
+        for target in ["dedup", "incident"] {
+            alert_retraction_resolutions_total
+                .with_label_values(&[target])
+                .inc_by(0);
+        }
+        let risk_retractions_total = IntCounter::with_opts(Opts::new(
+            "rsigma_risk_retractions_total",
+            "Risk contributions subtracted by a retraction",
         ))
         .unwrap();
         for reason in ["global_cap", "tenant_quota", "group_cap"] {
@@ -612,6 +726,24 @@ impl Metrics {
         registry
             .register(Box::new(correlation_absence_late_negatives_total.clone()))
             .unwrap();
+        for collector in [
+            Box::new(correlation_absence_held_total.clone())
+                as Box<dyn prometheus::core::Collector>,
+            Box::new(correlation_absence_retracted_total.clone()),
+            Box::new(correlation_absence_restored_total.clone()),
+            Box::new(correlation_maintenance_total.clone()),
+            Box::new(correlation_maintenance_windows.clone()),
+            Box::new(correlation_absence_source_lag_seconds.clone()),
+            Box::new(correlation_reorder_held.clone()),
+            Box::new(correlation_reorder_late_total.clone()),
+            Box::new(correlation_reorder_forced_total.clone()),
+            Box::new(input_stalls_total.clone()),
+            Box::new(input_stalled_tenants.clone()),
+            Box::new(alert_retraction_resolutions_total.clone()),
+            Box::new(risk_retractions_total.clone()),
+        ] {
+            registry.register(collector).unwrap();
+        }
         registry
             .register(Box::new(correlation_state_evictions_total.clone()))
             .unwrap();
@@ -754,6 +886,19 @@ impl Metrics {
         let _ = source_rebuilds_total.with_label_values(&["error"]);
         registry
             .register(Box::new(source_rebuilds_total.clone()))
+            .unwrap();
+        let source_reloads_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_source_reloads_total",
+                "Reloads that changed the declared dynamic sources",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let _ = source_reloads_total.with_label_values(&["success"]);
+        let _ = source_reloads_total.with_label_values(&["error"]);
+        registry
+            .register(Box::new(source_reloads_total.clone()))
             .unwrap();
         let watchlist_indicators = IntGaugeVec::new(
             Opts::new(
@@ -1135,6 +1280,15 @@ impl Metrics {
         )
         .unwrap();
         #[cfg(feature = "daemon-tls")]
+        let tls_handshakes_total = IntCounterVec::new(
+            Opts::new(
+                "rsigma_tls_handshakes_total",
+                "Completed TLS handshakes on the API listener by negotiated key exchange group",
+            ),
+            &["kx_group"],
+        )
+        .unwrap();
+        #[cfg(feature = "daemon-tls")]
         {
             registry
                 .register(Box::new(tls_certificate_expiry_seconds.clone()))
@@ -1149,6 +1303,9 @@ impl Metrics {
             }
             registry
                 .register(Box::new(tls_handshake_failures_total.clone()))
+                .unwrap();
+            registry
+                .register(Box::new(tls_handshakes_total.clone()))
                 .unwrap();
         }
 
@@ -1420,7 +1577,7 @@ impl Metrics {
         let alert_identity_incomplete_total = IntCounterVec::new(
             Opts::new(
                 "rsigma_alert_identity_incomplete_total",
-                "Results whose dedup, group, or risk identity read the field of a skipped or shed enricher, by stage",
+                "Results whose dedup, group, entity graph, inhibition, silence, or risk selectors read the field of a skipped or shed enricher, by stage",
             ),
             &["stage"],
         )
@@ -1437,7 +1594,14 @@ impl Metrics {
                 .with_label_values(&[guard])
                 .inc_by(0);
         }
-        for stage in ["dedup", "group", "risk"] {
+        for stage in [
+            "dedup",
+            "group",
+            "entity_graph",
+            "inhibit",
+            "silence",
+            "risk",
+        ] {
             alert_identity_incomplete_total
                 .with_label_values(&[stage])
                 .inc_by(0);
@@ -1733,7 +1897,7 @@ impl Metrics {
             &["kind"],
         )
         .unwrap();
-        for kind in ["risk_entity", "risk_sample"] {
+        for kind in ["risk_entity", "risk_sample", "risk_ledger"] {
             state_restore_skipped_total
                 .with_label_values(&[kind])
                 .inc_by(0);
@@ -1973,6 +2137,19 @@ impl Metrics {
             correlation_absence_refused_total,
             correlation_absence_evicted_total,
             correlation_absence_late_negatives_total,
+            correlation_absence_held_total,
+            correlation_absence_retracted_total,
+            correlation_absence_restored_total,
+            correlation_maintenance_total,
+            correlation_maintenance_windows,
+            correlation_absence_source_lag_seconds,
+            correlation_reorder_held,
+            correlation_reorder_late_total,
+            correlation_reorder_forced_total,
+            input_stalls_total,
+            input_stalled_tenants,
+            alert_retraction_resolutions_total,
+            risk_retractions_total,
             correlation_state_evictions_total,
             correlation_window_truncated_total,
             reloads_total,
@@ -2007,6 +2184,7 @@ impl Metrics {
             source_cache_hits,
             source_last_resolved,
             source_rebuilds_total,
+            source_reloads_total,
             watchlist_indicators,
             watchlist_changes_total,
             watchlist_refresh_pending,
@@ -2051,6 +2229,8 @@ impl Metrics {
             tls_active_connections,
             #[cfg(feature = "daemon-tls")]
             tls_handshake_failures_total,
+            #[cfg(feature = "daemon-tls")]
+            tls_handshakes_total,
             fields_observed_total,
             fields_observer_unique_keys,
             fields_observer_overflow_dropped_total,
@@ -2259,6 +2439,79 @@ impl Metrics {
             .set(i64::try_from(unindexed_fields).unwrap_or(i64::MAX));
     }
 
+    /// Remove every metric series that belongs to `source`.
+    ///
+    /// A source's series are per-source labels, so a removed source would
+    /// otherwise leave them behind forever.
+    pub fn forget_source(&self, source: &rsigma_eval::pipeline::sources::DynamicSource) {
+        let id = source.id.as_str();
+        for source_type in SOURCE_TYPE_LABELS {
+            let _ = self
+                .source_resolves_total
+                .remove_label_values(&[id, source_type]);
+        }
+        for kind in SOURCE_ERROR_KINDS {
+            let _ = self.source_resolve_errors.remove_label_values(&[id, kind]);
+        }
+        let _ = self.source_last_resolved.remove_label_values(&[id]);
+        self.forget_watchlist_series(id);
+        self.forget_stix_series(id);
+    }
+
+    /// Remove the series of `old` that its replacement `new`, a changed
+    /// definition with the same ID, no longer produces.
+    ///
+    /// Only the old `source_type` label goes from the resolve counter, and the
+    /// watchlist and STIX families go only when `new` is not one, so the
+    /// series the new definition already wrote stay.
+    pub fn forget_replaced_source(
+        &self,
+        old: &rsigma_eval::pipeline::sources::DynamicSource,
+        new: &rsigma_eval::pipeline::sources::DynamicSource,
+    ) {
+        use rsigma_eval::pipeline::sources::SourceType;
+        let id = old.id.as_str();
+        let old_type = super::instrumented_resolver::source_type_label(&old.source_type);
+        if old_type != super::instrumented_resolver::source_type_label(&new.source_type) {
+            let _ = self
+                .source_resolves_total
+                .remove_label_values(&[id, old_type]);
+        }
+        if matches!(old.source_type, SourceType::Watchlist { .. })
+            && !matches!(new.source_type, SourceType::Watchlist { .. })
+        {
+            self.forget_watchlist_series(id);
+        }
+        if super::source_reload::declares_stix(old) && !super::source_reload::declares_stix(new) {
+            self.forget_stix_series(id);
+        }
+    }
+
+    fn forget_watchlist_series(&self, id: &str) {
+        let _ = self.watchlist_indicators.remove_label_values(&[id]);
+        let _ = self.watchlist_refresh_pending.remove_label_values(&[id]);
+        let _ = self
+            .watchlist_refresh_delay_seconds
+            .remove_label_values(&[id]);
+        for op in WATCHLIST_OPS {
+            let _ = self.watchlist_changes_total.remove_label_values(&[id, op]);
+        }
+    }
+
+    #[cfg_attr(not(feature = "stix-source"), allow(unused_variables))]
+    fn forget_stix_series(&self, id: &str) {
+        #[cfg(feature = "stix-source")]
+        {
+            let _ = self.stix_source_indicators.remove_label_values(&[id]);
+            let _ = self.stix_source_objects_total.remove_label_values(&[id]);
+            for reason in STIX_SKIP_REASONS {
+                let _ = self
+                    .stix_source_skipped_total
+                    .remove_label_values(&[id, reason]);
+            }
+        }
+    }
+
     pub fn encode(&self) -> String {
         let encoder = TextEncoder::new();
         let metric_families = self.registry.gather();
@@ -2330,6 +2583,72 @@ impl MetricsHook for Metrics {
 
     fn on_correlation_absence_late_negatives(&self, count: u64) {
         self.correlation_absence_late_negatives_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_held(&self, count: u64) {
+        self.correlation_absence_held_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_retracted(&self, count: u64) {
+        self.correlation_absence_retracted_total.inc_by(count);
+    }
+
+    fn on_correlation_absence_restored(&self, count: u64) {
+        self.correlation_absence_restored_total.inc_by(count);
+    }
+
+    fn on_correlation_maintenance(&self, kind: &'static str, count: u64) {
+        self.correlation_maintenance_total
+            .with_label_values(&[kind])
+            .inc_by(count);
+    }
+
+    fn set_correlation_maintenance_windows(&self, origin: &'static str, count: u64) {
+        self.correlation_maintenance_windows
+            .with_label_values(&[origin])
+            .set(count as i64);
+    }
+
+    fn set_correlation_absence_source_lag(&self, source: &str, seconds: f64) {
+        self.correlation_absence_source_lag_seconds
+            .with_label_values(&[source])
+            .set(seconds);
+    }
+
+    fn remove_correlation_absence_source_lag(&self, source: &str) {
+        let _ = self
+            .correlation_absence_source_lag_seconds
+            .remove_label_values(&[source]);
+    }
+
+    fn set_correlation_reorder_held(&self, count: u64) {
+        self.correlation_reorder_held.set(count as i64);
+    }
+
+    fn on_correlation_reorder_late(&self, count: u64) {
+        self.correlation_reorder_late_total.inc_by(count);
+    }
+
+    fn on_correlation_reorder_forced(&self, count: u64) {
+        self.correlation_reorder_forced_total.inc_by(count);
+    }
+
+    fn on_input_stall(&self, count: u64) {
+        self.input_stalls_total.inc_by(count);
+    }
+
+    fn set_input_stalled_tenants(&self, count: u64) {
+        self.input_stalled_tenants.set(count as i64);
+    }
+
+    fn on_alert_retraction_resolution(&self, target: &'static str, count: u64) {
+        self.alert_retraction_resolutions_total
+            .with_label_values(&[target])
+            .inc_by(count);
+    }
+
+    fn on_risk_retraction(&self, count: u64) {
+        self.risk_retractions_total.inc_by(count);
     }
 
     fn on_correlation_window_truncated(&self, count: u64) {
@@ -2891,6 +3210,35 @@ impl MetricsHook for Metrics {
     }
 }
 
+/// Error labels a source resolution records.
+pub(crate) const SOURCE_ERROR_KINDS: &[&str] = &[
+    "Fetch",
+    "Parse",
+    "Extract",
+    "Timeout",
+    "ResourceLimit",
+    "Panic",
+];
+
+/// Every `source_type` label a source may resolve under.
+pub(crate) const SOURCE_TYPE_LABELS: &[&str] =
+    &["file", "command", "http", "nats", "watchlist", "taxii"];
+
+/// Watchlist change operations.
+pub(crate) const WATCHLIST_OPS: &[&str] = &["add", "update", "remove", "expire"];
+
+/// The metric label for a source resolution error.
+pub(crate) fn source_error_kind(kind: &rsigma_runtime::SourceErrorKind) -> &'static str {
+    match kind {
+        rsigma_runtime::SourceErrorKind::Fetch(_) => "Fetch",
+        rsigma_runtime::SourceErrorKind::Parse(_) => "Parse",
+        rsigma_runtime::SourceErrorKind::Extract(_) => "Extract",
+        rsigma_runtime::SourceErrorKind::Timeout => "Timeout",
+        rsigma_runtime::SourceErrorKind::ResourceLimit(_) => "ResourceLimit",
+        rsigma_runtime::SourceErrorKind::Panic(_) => "Panic",
+    }
+}
+
 #[cfg(feature = "stix-source")]
 const STIX_SKIP_REASONS: &[&str] = &[
     "revoked",
@@ -2990,6 +3338,87 @@ mod tests {
         assert!(output.contains("rsigma_correlation_matches_by_rule_total"));
         assert!(output.contains(r#"rule_title="Corr Rule""#));
         assert!(output.contains(r#"correlation_type="event_count""#));
+        assert!(output.contains("rsigma_source_reloads_total"));
+        assert!(output.contains(r#"result="success""#));
+        assert!(output.contains(r#"result="error""#));
+    }
+
+    fn source(id: &str) -> rsigma_eval::pipeline::sources::DynamicSource {
+        rsigma_eval::pipeline::sources::DynamicSource {
+            id: id.to_owned(),
+            source_type: rsigma_eval::pipeline::sources::SourceType::File {
+                path: std::path::PathBuf::from("feed.json"),
+                format: rsigma_eval::pipeline::sources::DataFormat::Json,
+                extract: None,
+                stix: None,
+            },
+            refresh: rsigma_eval::pipeline::sources::RefreshPolicy::Once,
+            timeout: None,
+            on_error: rsigma_eval::pipeline::sources::ErrorPolicy::Fail,
+            required: true,
+            default: None,
+            wildcards: false,
+        }
+    }
+
+    #[test]
+    fn forgetting_a_source_removes_its_series() {
+        let m = Metrics::new();
+        let feed = source("feed");
+        m.source_resolves_total
+            .with_label_values(&["feed", "file"])
+            .inc();
+        m.source_resolve_errors
+            .with_label_values(&["feed", "Fetch"])
+            .inc();
+        m.source_last_resolved.with_label_values(&["feed"]).set(1.0);
+        m.watchlist_indicators.with_label_values(&["feed"]).set(2);
+        m.watchlist_refresh_pending
+            .with_label_values(&["feed"])
+            .set(1);
+        m.watchlist_refresh_delay_seconds
+            .with_label_values(&["feed"])
+            .observe(0.1);
+        m.watchlist_changes_total
+            .with_label_values(&["feed", "add"])
+            .inc();
+        assert!(m.encode().contains(r#"source_id="feed""#));
+
+        m.forget_source(&feed);
+        assert!(!m.encode().contains(r#"source_id="feed""#));
+    }
+
+    #[test]
+    fn replacing_a_source_keeps_the_series_of_the_new_definition() {
+        let m = Metrics::new();
+        let old = source("feed");
+        let mut new = source("feed");
+        new.source_type = rsigma_eval::pipeline::sources::SourceType::Watchlist {
+            max_indicators: 10,
+            max_value_length: 64,
+            default_ttl: None,
+        };
+        m.source_resolves_total
+            .with_label_values(&["feed", "file"])
+            .inc();
+        m.source_resolves_total
+            .with_label_values(&["feed", "watchlist"])
+            .inc();
+        m.source_last_resolved.with_label_values(&["feed"]).set(1.0);
+        m.watchlist_indicators.with_label_values(&["feed"]).set(0);
+
+        m.forget_replaced_source(&old, &new);
+        let output = m.encode();
+        assert!(!output.contains(r#"source_id="feed",source_type="file""#));
+        assert!(output.contains(r#"source_id="feed",source_type="watchlist""#));
+        assert!(output.contains(r#"rsigma_source_last_resolved_timestamp{source_id="feed"}"#));
+        assert!(output.contains(r#"rsigma_watchlist_indicators{source_id="feed"}"#));
+
+        m.forget_replaced_source(&new, &old);
+        assert!(
+            !m.encode()
+                .contains(r#"rsigma_watchlist_indicators{source_id="feed"}"#)
+        );
     }
 
     #[test]
@@ -3121,8 +3550,31 @@ mod tests {
             "rsigma_correlation_absence_refused_total",
             "rsigma_correlation_absence_evicted_total",
             "rsigma_correlation_absence_late_negatives_total",
+            "rsigma_correlation_absence_held_total",
+            "rsigma_correlation_absence_retracted_total",
+            "rsigma_correlation_absence_restored_total",
+            "rsigma_correlation_maintenance_total",
+            "rsigma_correlation_maintenance_windows",
+            "rsigma_correlation_reorder_held",
+            "rsigma_correlation_reorder_late_total",
+            "rsigma_correlation_reorder_forced_total",
+            "rsigma_input_stalls_total",
+            "rsigma_input_stalled_tenants",
+            "rsigma_alert_retraction_resolutions_total",
+            "rsigma_risk_retractions_total",
         ] {
             assert!(output.contains(family), "missing {family}");
+        }
+        for label in [
+            r#"kind="obligation_dropped""#,
+            r#"kind="deadman_extended""#,
+            r#"kind="correlation_suppressed""#,
+            r#"origin="static""#,
+            r#"origin="api""#,
+            r#"target="dedup""#,
+            r#"target="incident""#,
+        ] {
+            assert!(output.contains(label), "missing {label}");
         }
         for reason in ["global_cap", "tenant_quota", "group_cap"] {
             assert!(

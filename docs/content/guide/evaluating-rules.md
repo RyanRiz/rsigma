@@ -1,25 +1,29 @@
 ---
 description: "Evaluate Sigma rules against log events with rsigma engine eval: input modes, envelopes, non-JSON formats, correlation, match detail, and CI exit codes."
+sandbox: daemon
 ---
 
 # Evaluating Rules
 
 `rsigma engine eval` runs Sigma rules against events as a one-shot command. Use it for ad-hoc hunting, forensic replay, and CI gates. For a long-running daemon with hot-reload and metrics, see [Streaming Detection](streaming-detection.md).
 
-This page covers the four event input modes, envelopes and non-JSON formats, correlation flags in eval, stdout shape (`--include-event`, `--match-detail`), debugging misses with `engine explain`, and exit codes for CI.
+This page covers event inputs, envelopes and non-JSON formats, correlation flags in eval, stdout shape (`--include-event`, `--match-detail`), debugging misses with `engine explain`, and exit codes for CI.
 
 ## Modes of input
 
-`engine eval` reads events from one of four places. The mode is chosen by which flags you pass:
+Use `-e` (`--event`) to select file inputs or one inline event. Omit it to read stdin.
 
 | Mode | How to invoke | Behavior |
 |------|---------------|----------|
 | Inline JSON | `--event '{"...": "..."}'` | Parse the argument as a single JSON object and evaluate it. |
 | NDJSON file | `--event @path/to/events.ndjson` | Read the file line by line, one event per line. Blank lines are skipped. |
 | EVTX file | `--event @path/to/log.evtx` | Parse the Windows Event Log binary file and evaluate each record. Requires the `evtx` feature. |
-| stdin NDJSON | omit `--event`, or `--event @-` | Same streaming semantics as the NDJSON file mode, but from stdin. Exits after EOF. |
+| Directories and files | `-e @samples/ -e @events.ndjson` | Read each path in argument order. Walk directories recursively, sorting files by relative path. {{ added "unreleased" }} |
+| stdin NDJSON | omit `--event` | Evaluate each event as it arrives. Exit after EOF. |
 
 Every mode produces the same `EvaluationResult` JSON on stdout, one object per match (a single event can fire many rules). Stderr carries status lines.
+
+For parallel detection, pass a regular NDJSON or EVTX file with `-e @path`. The engine evaluates bounded batches and keeps correlation and output in input order. Use `--detect-threads` to [set the worker count](performance-tuning.md#offline-file-evaluation). Redirecting a file to stdin still processes one event at a time. {{ added "unreleased" }}
 
 ### Inline events
 
@@ -39,7 +43,7 @@ The `@` prefix reads from a file instead of treating the argument as inline JSON
 
 - One JSON object per line (no pretty-printed multiline JSON).
 - Blank lines and lines starting with `//` are silently skipped, matching how detection engineers tend to keep test fixtures.
-- Parse errors on individual lines go to stderr but do not abort the run.
+- Lines that fail to parse are skipped without a message and do not abort the run; they still count toward `Processed N events`.
 - Stderr closes with `Processed N events, M matches.`
 
 To reproduce a miss locally, capture a window from a running daemon with [`rsigma engine tap`](../cli/engine/tap.md) (optionally redacting fields), then replay it:
@@ -49,18 +53,35 @@ rsigma engine tap -o fixture.ndjson
 rsigma engine eval -r candidate-rules/ -e @fixture.ndjson
 ```
 
+### Directories and multiple files
+
+{{ added "unreleased" }}
+
+Pass `-e @samples/` to read a directory. Repeat `-e` with an `@` before each path to include more files or directories. Inline JSON must be the only `-e` argument.
+
+```bash
+rsigma engine eval -r rules/ -e @samples/ -e @events.ndjson -o matches.ndjson
+```
+
+If `samples/` contains `incident.ndjson` and `normal-day.ndjson`, eval reads them in that order, then reads `events.ndjson`. Each file uses its own [input format](input-formats.md#file-inputs). Keep `-o` outside every input directory. Eval checks all inputs before opening the output and rejects links to input files.
+
+Files are independent. For example, two failed logins in one file and three in the next cannot satisfy a five-login threshold. To correlate across files, feed the events in the desired order as a single NDJSON stream on stdin.
+
 ### EVTX (Windows Event Log) files
 
 ```bash
 rsigma engine eval -r rules/ -e @Security.evtx
 rsigma engine eval -r rules/ -p sysmon -e @Microsoft-Windows-Sysmon%4Operational.evtx
+rsigma engine eval -r nested-rules/ -e @Security.evtx --evtx-shape nested
 ```
 
-EVTX is detected by the `.evtx` extension (case-insensitive). The adapter walks the binary file, converts each record to JSON, and feeds it into the engine. Pair with the bundled `sysmon` pipeline when you need `EventID` routing into per-event-id selections. Available when the `evtx` feature is compiled in.
+With the `evtx` feature, the reader recognizes `.evtx` files by extension (case-insensitive). Rules see flat fields such as `EventID` and `TargetUserName` by default. If a rule still references `Event.*` after pipelines run, eval warns on stderr. Use `--evtx-shape nested` for existing dotted paths or `--evtx-shape both` for mixed rules. See [EVTX record shapes](input-formats.md#choose-a-record-shape). {{ added "unreleased" }}
+
+For Sysmon files, `-p sysmon` adds an `EventID` condition to supported rule categories, such as `EventID: 1` for `process_creation`. [Schema classification](../reference/schema-signatures.md#specificity) identifies the event's structure. [Logsource routing](logsource-routing.md) skips incompatible rules and uses Windows as the default product for EVTX. Neither step adds those `EventID` conditions.
 
 ### stdin
 
-Omit `--event` (or pass `--event @-`) to read NDJSON from stdin. That is the default for unix pipelines: collectors and `tail` feed events until EOF, then eval exits.
+Omit `--event` to read NDJSON from stdin. Collectors and `tail` can feed events until EOF, then eval exits.
 
 ```bash
 cat events.ndjson | rsigma engine eval -r rules/
@@ -72,7 +93,7 @@ Use eval for one-shot pipes and batch replay. For a long-lived service, start [`
 
 ## Loading rule directories
 
-{{ added "unreleased" }}
+{{ added "0.29.0" }}
 
 `-r` takes a rule file or a directory. A directory is walked recursively for `.yml` and `.yaml` files, the same way by `engine eval`, `engine daemon`, `rule validate`, `rule lint`, `backend convert`, and the MCP server:
 
@@ -128,7 +149,9 @@ See [Input Formats](input-formats.md) for the full matrix and flags.
 
 ## Correlation in eval mode
 
-Correlation rules build state in memory for the duration of the run. That state is discarded when eval exits; use the daemon with `--state-db` when windows must survive restarts. [Correlation Rules](correlations.md) explains the correlation types, windows, and chaining.
+Correlation rules keep state in memory for one file or stdin stream. At each file boundary, eval drains any reordered events, finalizes pending correlations once, and starts the next file with empty windows. This also applies to schema routing and named rulesets. {{ added "unreleased" }}
+
+Use the daemon with `--state-db` when windows must survive restarts. [Correlation Rules](correlations.md) explains the correlation types, windows, and chaining.
 
 ```bash
 rsigma engine eval -r rules/ --suppress 5m < events.ndjson
@@ -168,7 +191,7 @@ Every correlation result that carries `events` or `event_refs` also carries `eve
 
 When a tumbling or session parent window resets, the parent clears its events, but a child that fires in the new window can deliver older events it still holds, because they contributed to that firing. {{ added "0.28.0" }}
 
-At the end of the input, eval fires every pending absence obligation, regardless of the clock, because a finite input is the whole observation; this matches a converted query over the same dataset. Armed deadman entities are not fired at the end: a host that went silent mid-file alerts, and a host still alive at the end does not. Output is deterministic for the same input file: absence deadlines come from event time, not the run time, so two runs produce byte-identical results. {{ added "unreleased" }} `--dump-correlation-state` prints after this finalization.
+At the end of the input, eval fires every pending absence obligation, regardless of the clock, because a finite input is the whole observation; this matches a converted query over the same dataset. Armed deadman entities are not fired at the end: a host that went silent mid-file alerts, and a host still alive at the end does not. Output is deterministic for the same input file: absence deadlines come from event time, not the run time, so two runs produce byte-identical results. {{ added "0.29.0" }} `--dump-correlation-state` prints after this finalization.
 
 | Flag | Purpose |
 |------|---------|
@@ -178,13 +201,36 @@ At the end of the input, eval fires every pending absence obligation, regardless
 | `--no-detections` | Deprecated compatibility flag. Correlation-only detections are already suppressed by default. |
 | `--correlation-event-mode <none,full,refs>` | Include contributing events: `none` (zero overhead), `full` (deflate-compressed bodies), `refs` (timestamp + ID only). Chained parents carry the events their child correlations retained, with `event_sources`. {{ added "0.28.0" }} |
 | `--max-correlation-events N` | Cap events stored per correlation window. Default 10. A chained parent applies its own cap to the events it receives. {{ added "0.28.0" }} |
-| `--max-state-entries N` | Hard cap on correlation state entries across all correlations and group keys. Default 100,000. Absence groups with a pending deadline do not count. {{ added "unreleased" }} |
-| `--max-group-entries N` | Cap retained entries within a single group's window. Unset = 10,000, raised for an `event_count` or `value_count` condition with a larger threshold. {{ added "unreleased" }} |
-| `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "unreleased" }} Must not be larger than `--max-state-entries`; left at its default, it follows a lower one. {{ added "unreleased" }} |
-| `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "unreleased" }} |
-| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "unreleased" }} |
+| `--max-state-entries N` | Hard cap on correlation state entries across all correlations and group keys. Default 100,000. Absence groups with a pending deadline do not count. {{ added "0.29.0" }} |
+| `--max-group-entries N` | Cap retained entries within a single group's window. Unset = 10,000, raised for an `event_count` or `value_count` condition with a larger threshold. {{ added "0.29.0" }} |
+| `--max-absence-entries N` | Hard cap on absence groups with a pending deadline. Default 100,000; a hit that would make a group pending at the cap is refused. {{ added "0.29.0" }} Must not be larger than `--max-state-entries`; left at its default, it follows a lower one. {{ added "0.29.0" }} |
+| `--max-future-skew DURATION` | How far an event timestamp may be ahead of the wall clock before the event is skipped for correlation. Default `5m`; a smaller lead is clamped to the wall clock. {{ added "0.29.0" }} |
+| `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `syslog.timestamp`, `EventTime`, `TimeCreated`, `eventTime`). The syslog header timestamp, `syslog.timestamp`, is in the default list. {{ added "0.29.0" }} For `flat` and `both` EVTX records, `TimeCreated` is the first default after explicit fields. {{ added "unreleased" }} |
+| `--absence-max-lag DURATION` | Default max lag for absence correlations: how long a due deadline may be held while a negated source lags. Default `0s`, which never holds one. `rsigma.absence_max_lag` on a rule overrides it. {{ added "0.30.0" }} |
+| `--absence-retract DURATION` | Default retraction horizon for absence correlations: how long after its deadline a fired alert can be retracted by a late negated hit. Unset disables retraction. `rsigma.absence_retract` on a rule overrides it. {{ added "0.30.0" }} |
+| `--reorder-window DURATION` | Hold correlation input until the tenant watermark, the newest event time minus this window, passes it, then apply it in timestamp order. Default `0s`, which applies it as it arrives. {{ added "0.30.0" }} |
+| `--max-reorder-events N` | Cap on events held for reordering, across all tenants. Default 100,000; at the cap the oldest held event is released early. {{ added "0.30.0" }} |
+| `--maintenance PATH` | Maintenance window file whose `windows:` drop or suppress matching correlation alerts. {{ added "0.30.0" }} |
 
 For continuous correlation, see [streaming detection](streaming-detection.md).
+
+### Late events and maintenance in replays
+
+{{ added "0.30.0" }}
+
+A replay takes the same late-event settings as the daemon, and every decision they make is on event time, so the output stays deterministic for the same input file. [Late and delayed events](correlations.md#late-and-delayed-events) explains each one.
+
+```bash
+rsigma engine eval -r rules/ --reorder-window 30s --absence-max-lag 10m \
+    --absence-retract 1h --maintenance maintenance.yml < events.ndjson
+```
+
+- `--reorder-window` holds correlation input until the watermark, the newest event time minus the window, passes it, so a file whose lines are slightly out of order correlates as if it were sorted. Detections still print as each line is read. At the end of the input, every held event is applied before the finalization.
+- `--absence-max-lag` holds an absence deadline while a negated source lags behind the rest of the file. The finalization at the end of the input fires every obligation still pending, whatever it was waiting for, so the max lag only changes when a deadline fires inside the file.
+- `--absence-retract` lets a negated hit later in the file retract an alert already printed, as a result with `absence.status: retracted`. An alert fired by the finalization has no later input that could retract it.
+- `--maintenance` loads a maintenance file. Windows are compared with event time, so a replay of last month's logs honors last month's windows. Only the `windows:` list matters here: the limits on API windows have no effect, and eval warns when no correlation rule is loaded.
+
+With these settings, `--dump-correlation-state` also prints each tenant's source clocks and reorder watermark and the loaded maintenance windows.
 
 ## Detection output
 
@@ -205,7 +251,7 @@ Each match prints one JSON `EvaluationResult` on stdout. Detection and correlati
 
 `matched_selections` lists, once each, the selections whose match decides the condition, and `matched_fields` comes from those selections only. A selection that matched but did not make the rule fire is left out: `(s1 and s2) or s3` firing on `s3` reports only `s3` even when `s1` matched, and `a and not b` never reports `b`. {{ added "0.25.0" }}
 
-A detection also carries `"evaluation": "undecided_budget"` when the rule fired because its `expand` or `fieldref` comparisons ran out of the [runtime placeholder budget](../reference/modifiers.md#runtime-placeholder-budget) before they could decide its condition, or a filter's. The field is absent from every decided detection. {{ added "unreleased" }}
+A detection also carries `"evaluation": "undecided_budget"` when the rule fired because its `expand` or `fieldref` comparisons ran out of the [runtime placeholder budget](../reference/modifiers.md#runtime-placeholder-budget) before they could decide its condition, or a filter's. The field is absent from every decided detection. {{ added "0.29.0" }}
 
 ### Including the event body
 
@@ -257,14 +303,14 @@ rsigma engine explain -r rules/ -e '{"Image":"C:\\Windows\\cmd.exe"}'
 ```
 
 ```text
-Suspicious PowerShell (ps-1): NO MATCH
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11): NO MATCH
   FAIL all of:
     FAIL selection
-      FAIL Image|endswith "\powershell.exe"  actual="C:\Windows\cmd.exe" (value mismatch)
-      PASS CommandLine|contains "-enc" (matched)
-    FAIL not:
-      PASS filter
-        PASS User|exact "system" (matched)
+      FAIL Image|endswith "\\powershell.exe"  actual="C:\\Windows\\cmd.exe" (value mismatch)
+      FAIL CommandLine|contains "-enc" (field absent)
+    PASS not:
+      FAIL filter
+        FAIL User|exact "system" (field absent)
 ```
 
 Each failed leaf carries a reason: `field absent`, `value mismatch` (with the actual value), `case mismatch`, an existence-check failure, or no keyword match. The verdict always agrees with `engine eval`, since it runs the same matchers. Add `--output-format json` for a machine-readable trace, `--rule-id` to focus one rule, and `-p` to explain through a pipeline (with `--show-pipeline` to print the rewrite first).
@@ -274,7 +320,7 @@ Array object-scope traces include the member index, each predicate, and nested s
 When the field name itself is in doubt, [`pipeline diff`](../cli/pipeline/diff.md) shows how a pipeline rewrites the rule before evaluation:
 
 ```bash
-rsigma pipeline diff -r rules/ -p ecs_windows --rule-id ps-1
+rsigma pipeline diff -r rules/ -p ecs_windows --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11
 ```
 
 For correlations, [`engine eval --dump-correlation-state`](../cli/engine/eval.md) prints the final window state after a replay. The daemon exposes the same view live at `GET /api/v1/correlations/state`.
@@ -290,9 +336,9 @@ echo $?
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success. Events were processed cleanly. With `--fail-on-detection`, no rule fired. Per-rule parse errors are logged as warnings and do not change the exit code. |
+| 0 | Success. Events were processed cleanly. With `--fail-on-detection`, no rule fired. Rules that fail to parse are logged as warnings and skipped, as long as at least one rule loads. |
 | 1 | Findings. With `--fail-on-detection`, at least one detection or correlation fired. |
-| 2 | The rules path itself could not be read (missing directory, permission denied). Use `rule validate` for a strict gate that fails on per-rule parse or compile errors. |
+| 2 | The rules path itself could not be read (missing directory, permission denied), or a rule failed to compile. Every rule failed to parse, or, with `--strict-rules`, any rule did. {{ added "0.31.0" }} Use `rule validate` for a strict gate that fails on per-rule parse or compile errors. |
 | 3 | Configuration error. A pipeline file could not be loaded, a CLI argument was invalid, or a `--suppress` duration was malformed. |
 
 The [CI/CD guide](ci-cd.md) shows how to plug this into GitHub Actions, GitLab CI, and similar systems.
