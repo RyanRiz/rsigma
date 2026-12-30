@@ -7,7 +7,8 @@ on:
   schedule:
     - cron: "17 5 * * 1"
   # Rebuild a release by dispatching from its tag: `gh workflow run docker.yml --ref vX.Y.Z`.
-  # The signing identity names the dispatched ref, so any other ref is refused.
+  # The fork has no releases, so dispatching from main publishes `latest`. The
+  # signing identity names the dispatched ref, so any other ref is refused.
   workflow_dispatch:
 
 permissions: {}
@@ -44,10 +45,10 @@ jobs:
       packages: write # push image by digest to GHCR
 
     steps:
-      - name: Require a release tag
+      - name: Require main or a release tag
         run: |
-          if [[ ! "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Images are published only from a vX.Y.Z tag, not ${GITHUB_REF}."
+          if [[ ! "${GITHUB_REF}" =~ ^refs/(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Images are published only from main or a vX.Y.Z tag, not ${GITHUB_REF}."
             exit 1
           fi
 
@@ -181,6 +182,10 @@ jobs:
       - name: Check whether this is the latest release
         id: release
         run: |
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            echo "latest=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
           latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
           echo "latest=$([[ "${latest}" == "${GITHUB_REF_NAME}" ]] && echo true || echo false)" >> "${GITHUB_OUTPUT}"
         env:
@@ -238,10 +243,13 @@ jobs:
       - name: Verify the signature and provenance as users do
         run: |
           image="${REGISTRY}/${IMAGE_NAME}@${MANIFEST_DIGEST}"
-          cosign verify \
-            --certificate-identity-regexp "${SIGNER_IDENTITY_REGEXP}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${image}" > /dev/null
+          # The pattern covers release tags; the exact check below covers main too.
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            cosign verify \
+              --certificate-identity-regexp "${SIGNER_IDENTITY_REGEXP}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${image}" > /dev/null
+          fi
           cosign verify \
             --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
