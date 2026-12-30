@@ -41,6 +41,7 @@ mod author_ads;
 #[cfg(test)]
 mod confinement_tests;
 mod convert_rules;
+mod create_maintenance_window;
 mod create_silence;
 #[cfg(all(test, unix))]
 mod directory_walk_tests;
@@ -55,8 +56,10 @@ mod list_backends;
 mod list_builtin_pipelines;
 mod list_fields;
 mod list_incidents;
+mod list_maintenance_windows;
 mod list_risk_entities;
 mod list_silences;
+mod lower_rules;
 mod parse_condition;
 mod parse_rule;
 mod post_disposition;
@@ -277,7 +280,8 @@ impl RsigmaMcp {
             + Self::author_ads_router()
             + Self::reverse_router()
             + Self::tune_rules_router()
-            + Self::test_exemplars_router();
+            + Self::test_exemplars_router()
+            + Self::lower_rules_router();
         if has_daemon {
             router = router
                 + Self::list_incidents_router()
@@ -285,9 +289,13 @@ impl RsigmaMcp {
                 + Self::get_incident_bundle_router()
                 + Self::list_risk_entities_router()
                 + Self::get_rule_quality_router()
-                + Self::list_silences_router();
+                + Self::list_silences_router()
+                + Self::list_maintenance_windows_router();
             if allow_writes {
-                router = router + Self::create_silence_router() + Self::post_disposition_router();
+                router = router
+                    + Self::create_silence_router()
+                    + Self::create_maintenance_window_router()
+                    + Self::post_disposition_router();
             }
         }
         router
@@ -325,12 +333,12 @@ impl ServerHandler for RsigmaMcp {
         if self.daemon().is_some() {
             instructions.push_str(
                 " A daemon URL is configured, so operate tools are available: list_incidents, \
-                 get_incident, get_incident_bundle, list_risk_entities, get_rule_quality, and \
-                 list_silences.",
+                 get_incident, get_incident_bundle, list_risk_entities, get_rule_quality, \
+                 list_silences, and list_maintenance_windows.",
             );
             if self.state.allow_operate_writes {
                 instructions.push_str(
-                    " Write tools are also enabled: create_silence and post_disposition.",
+                    " Write tools are also enabled: create_silence, create_maintenance_window, and post_disposition.",
                 );
             }
         }
@@ -553,6 +561,19 @@ tags:
     - attack.execution
 "#;
 
+/// A lowered IR document of [`VALID_RULE`], for tools that accept documents.
+#[cfg(test)]
+pub(crate) fn ir_document() -> String {
+    let collection = rsigma_parser::parse_sigma_yaml(VALID_RULE).unwrap();
+    let rule =
+        rsigma_ir::lower_rule(&collection.rules[0], &rsigma_ir::LowerOptions::default()).unwrap();
+    rsigma_ir::encode_document_json(
+        &rsigma_ir::IrDocument::new(vec![rule], Vec::new(), None),
+        false,
+    )
+    .unwrap()
+}
+
 /// A fuller rule used by the golden snapshot tests.
 #[cfg(test)]
 pub(crate) const GOLDEN_RULE: &str = r#"
@@ -589,7 +610,7 @@ mod tests {
                 .any(|m| m["name"] == "contains")
         );
         let cat = to_value(&catalogue());
-        assert_eq!(cat.as_array().unwrap().len(), 103);
+        assert_eq!(cat.as_array().unwrap().len(), 107);
     }
 
     #[test]

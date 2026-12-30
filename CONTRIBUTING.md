@@ -121,7 +121,43 @@ The PostgreSQL and LynxDB runs also check SigmaHQ rules whose conditions need gr
 RSIGMA_SIGMA_CORPUS=/path/to/sigma cargo test -p rsigma-convert --test engine_postgres -- --ignored
 RSIGMA_SIGMA_CORPUS=/path/to/sigma cargo test -p rsigma-convert --test engine_lynxdb -- --ignored
 ```
-In CI each engine has its own workflow (`.github/workflows/engine-*.yml`) that runs only when its backend, its harness, the shared cases, or the conversion core changes.
+In CI each engine has its own job in `.github/workflows/engines.yml`, which runs only when its backend, its harness, the shared cases, or the conversion core changes. `scripts/ci-engine-changes.sh` holds each job's path list.
+
+### Python bindings
+
+`crates/rsigma-py` builds the `rsigma` Python package with [maturin](https://www.maturin.rs/). It is a Python extension module, so a Rust test binary that links it needs a Python interpreter to link against; its tests are written in Python instead. The CI steps that link Rust test binaries for the whole workspace (`cargo nextest`, `cargo test --doc`, the interop run, and coverage) pass `--exclude rsigma-py`, and locally `cargo test --workspace --exclude rsigma-py` does the same. `.github/workflows/python.yml` builds and tests the bindings and the pySigma backend.
+
+Build and test them with [uv](https://docs.astral.sh/uv/), which installs the dev tools pinned in `crates/rsigma-py/uv.lock`. `UV_NO_SYNC=1` keeps `uv run` from rebuilding over what `maturin develop` installed:
+
+```bash
+cd crates/rsigma-py
+export UV_NO_SYNC=1
+uv sync --no-install-project
+uv run maturin develop --uv
+cargo build -p rsigma
+RSIGMA_BIN=../../target/debug/rsigma uv run pytest tests
+```
+
+Tests marked `cli` compare the bindings with the binary named by `RSIGMA_BIN` and skip without it (under `CI=true` they fail instead). Run `pytest -m "not cli"` to skip them on purpose. Build with `uv run maturin develop --uv --no-default-features` to test without the `daemon` feature; the daemon tests then skip. `uv run ruff check python`, `uv run ruff format --check python`, `uv run mypy --strict python/rsigma`, and `uv run python -m mypy.stubtest rsigma._rsigma` check the Python layer and the stubs.
+
+### pySigma backend
+
+`python/pysigma-backend-rsigma` is the pure-Python `pysigma-backend-rsigma` package, built with uv's `uv_build` backend. `uv sync` sets up its environment with the package in editable mode and the dev tools pinned in its `uv.lock`:
+
+```bash
+cd python/pysigma-backend-rsigma
+uv sync
+```
+
+The tests use three pytest markers. `cli` tests run the binary named by `RSIGMA_BIN` (build it with `cargo build -p rsigma`), and skip without it locally and fail without it under `CI=true`. `engine` tests need the `rsigma` bindings, which `uv sync --extra engine` builds from `crates/rsigma-py` into the same environment. `corpus` tests convert a SigmaHQ checkout named by `SIGMA_CORPUS` and are slow.
+
+```bash
+RSIGMA_BIN=../../target/debug/rsigma uv run pytest -m "not corpus"
+uv run pytest -m "not corpus and not engine and not cli"
+SIGMA_CORPUS=/path/to/sigma RSIGMA_BIN=../../target/debug/rsigma uv run pytest -m corpus
+```
+
+With the bindings installed, `uv run python ../../scripts/pysigma/run_upstream_matching.py` runs pySigma's own matching tests against `RSigmaMatcher` from a temporary clone, with the deselections in `tests/conformance/upstream_deselect.txt`. Differences between `SigmaMatcher` and `RSigmaMatcher` in the conformance suite must be listed in `tests/conformance/expectations.yaml`. `uv run ruff check .`, `uv run ruff format --check .`, and `uv run mypy --strict sigma` lint the package. `.github/workflows/python.yml` runs the tests with the binary, with the bindings, and with neither.
 
 ## Documentation
 
@@ -139,9 +175,24 @@ The site publishes from `main`, so docs for a change that is not in a release ye
 
 Every page under `docs/content/` starts with YAML frontmatter holding a `description:` of at most 160 characters. It becomes the page's meta description, the text search engines show under the result, the summary in link previews, and the page's entry in `llms.txt`, so write it for someone deciding whether to click: say what the page covers and name the command or feature, and do not repeat another page's description. The docs plugin fails the build when a page has none or it is too long.
 
-From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run docs:validate` before pushing docs changes; `.github/workflows/docs.yml` enforces both on every PR. `.github/workflows/docs-audit.yml` also checks the docs catalogues, CLI pages, config schema, MCP tool list, backend samples, and YAML examples against the code on every PR; see [Testing: Docs audit](https://rsigma.io/developers/testing/#docs-audit) for running the two scripts locally.
+The site's [browser sandbox](https://rsigma.io/getting-started/try-in-browser/) gives every shell code block whose first program is in the sandbox (such as `rsigma`, `curl`, or `jq`) a Run button, so examples must work as written in the page's workspace. The workspaces are defined in `docs/sandbox/scenarios/`: `base` holds the shared files (rules, events, pipelines, configs) and each other directory adds files and per-machine setup scripts (`setup.soc.sh`, `setup.endpoint.sh`). A page picks its workspace with `sandbox: <name>` in its frontmatter (`daemon`, `streaming`, `taxii`, `scratch`, and so on), or `sandbox: off` to remove its Run buttons. On a fence, after the language:
+
+- `{sandbox="reason"}` disables the block's Run button and shows the reason, for examples that need what the sandbox lacks, such as internet access or PostgreSQL.
+- `{sandbox-machine="endpoint"}` runs the block on the second machine.
+- `{sandbox-exit=N}` declares that the block exits with `N` on purpose, such as a lint example that reports findings.
+
+After `npm run docs:build`, `cd docs/sandbox && node test/blocks.mjs ../site` runs every runnable block in a VM and reports the ones that fail; pass page paths to run only the pages whose paths contain them, or add `--exact` to run only the pages with exactly those paths (such as `/` or `cli/`). It needs Node 26 or later and the guest programs, which `docs/sandbox/build-assets.sh` builds into `docs/sandbox/.bin/` (Docker required). In CI, a pull request runs the blocks of the pages it changes. Every block runs on pushes to `main`, on manual runs of the Docs workflow, and on pull requests that change the sandbox, the docs plugin, `docs/_data/`, the docmd config or packages, the Docs workflow, or the rsigma build.
+
+From `docs/`, run `npm install` once, then `npm run docs:build` and `npm run docs:validate` before pushing docs changes; `.github/workflows/docs.yml` enforces both on every PR. The `cli-smoke` job in `.github/workflows/ci.yml` also checks the docs catalogues, CLI pages, config schema, MCP tool list, backend samples, and YAML examples against the code on every PR; see [Testing: Docs audit](https://rsigma.io/developers/testing/#docs-audit) for running the two scripts locally.
 
 Each PR adds its `CHANGELOG.md` entry at the top of `## [Unreleased]`, so the section lists the newest change first, as the released sections do. A `CHANGELOG.md` entry under `## [X.Y.Z] - YYYY-MM-DD` is part of the release commit (the same content gets copied to the GitHub Release body). For features with public-API impact, the release notes mention the affected README and `docs/` pages so reviewers can sanity-check the doc sync.
+
+## Releases
+
+A release publishes the crates to crates.io (`publish.yml`), the `rsigma` and `rsigma-cli` wheels to PyPI (`publish-python.yml`), and `pysigma-backend-rsigma` to PyPI (`publish-pysigma-backend.yml`), which waits until `rsigma==X.Y.Z` and `rsigma-cli==X.Y.Z` can be installed so its extras always resolve. `rsigma-py` is not published to crates.io, and takes the workspace version like every other crate. All three run on a published GitHub release; a manual run of either PyPI workflow builds without uploading.
+
+- The release PR sets `version` and both extra pins (`engine = ["rsigma==X.Y.Z"]` and `cli = ["rsigma-cli==X.Y.Z"]`) in `python/pysigma-backend-rsigma/pyproject.toml` to the new workspace version, then runs `uv lock` in that directory. A test fails when the pins drift from the root `Cargo.toml`, and `uv sync --locked` fails in CI until the lockfile follows.
+- The PyPI uploads run `uv publish` with trusted publishing, after `astral-sh/attest-action` generates the attestations, so there is no upload token. Before the first release, a maintainer registers a pending trusted publisher on PyPI for each package: `rsigma` (workflow `publish-python.yml`, environment `pypi-rsigma`), `rsigma-cli` (workflow `publish-python.yml`, environment `pypi-rsigma-cli`), and `pysigma-backend-rsigma` (workflow `publish-pysigma-backend.yml`, environment `pypi-pysigma-backend-rsigma`). PyPI rejects two pending publishers with the same workflow and environment, so each package has its own environment.
 
 ## Architecture
 
@@ -154,7 +205,8 @@ rsigma is a Cargo workspace with the following crates:
 | `rsigma-convert` | Backend conversion (PostgreSQL, LynxDB, Fibratus) |
 | `rsigma-runtime` | Streaming I/O, daemon engine, input adapters |
 | `rsigma-mcp` | Model Context Protocol server exposing rsigma to AI agents |
-| `rsigma-cli` | CLI binary (validate, lint, convert, daemon) |
+| `rsigma-cli` | CLI binary (validate, lint, convert, daemon) and the `rsigma` library for embedding the daemon |
+| `rsigma-py` | Python bindings, published to PyPI as `rsigma` |
 | `rsigma-lsp` | Language Server Protocol implementation |
 | `rstix` | STIX 2.1 library: typed objects, bundle parse/stream, semantic validation (TAXII client planned) |
 

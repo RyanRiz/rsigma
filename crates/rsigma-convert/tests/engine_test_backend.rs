@@ -15,10 +15,10 @@ use engines::Problem;
 use rsigma_convert::backends::test::TextQueryTestBackend;
 use serde_json::{Value, json};
 
-const IMAGE: &str = "rsigma-engine-pysigma:2.1.0";
+const IMAGE: &str = "rsigma-engine-pysigma:2.4.0";
 
 #[test]
-#[ignore = "engine test: needs Docker; run by the test backend engine workflow"]
+#[ignore = "engine test: needs Docker; run by the test backend engine job"]
 fn test_backend_matches_pysigma() {
     engines::require_docker();
     let image = engines::docker_build("pysigma", IMAGE);

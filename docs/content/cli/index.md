@@ -15,7 +15,7 @@ This reference documents every subcommand with its flag table, verified examples
 | Group | Subcommands | What it does |
 |-------|-------------|--------------|
 | [`engine`](engine/eval.md) | `eval`, `explain`, `classify`, `discover-schemas`, `status`, `incidents export`, `tap`, `tail`, `daemon` | Run and inspect Sigma rules against events: one-shot, explain, classify, or long-running |
-| [`rule`](rule/parse.md) | `parse`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`, `coverage`, `scorecard`, `visibility`, `hygiene`, `condition`, `stdin`, `migrate-sources` | Inspect, draft, lint, format, tune, reverse-convert, backtest, score, and ATT&CK-map Sigma rule files |
+| [`rule`](rule/parse.md) | `parse`, `lower`, `validate`, `lint`, `fmt`, `fields`, `draft`, `tune`, `reverse`, `doc`, `test`, `backtest`, `coverage`, `scorecard`, `visibility`, `hygiene`, `condition`, `stdin`, `migrate-sources` | Inspect, lower, draft, lint, format, tune, reverse-convert, backtest, score, and ATT&CK-map Sigma rule files |
 | [`backend`](backend/convert.md) | `convert`, `build`, `targets`, `formats` | Convert Sigma rules into backend-native queries (PostgreSQL, LynxDB, Fibratus, and delegated sigma-cli targets), and build every configured group into query files and manifests |
 | [`pipeline`](pipeline/diff.md) | `diff`, `resolve` | Diff pipeline rewrites and test dynamic sources |
 | [`ruleset`](ruleset/list.md) | `list`, `show`, `build`, `diff` | Curate named rule sets declared in `rsigma.yaml`, materialize them, and compare them with a lockfile {{ added "0.28.0" }} |
@@ -23,20 +23,21 @@ This reference documents every subcommand with its flag table, verified examples
 | [`mcp`](mcp/serve.md) | `serve` | Run the Model Context Protocol server for agent tooling (`mcp` feature) |
 | [`taxii`](taxii/sync.md) | `sync`, `store` | TAXII collection sync and local bundle import into a STIX store (`taxii-sync` feature) |
 | [`config`](config/init.md) | `init`, `validate`, `show`, `schema`, `path`, `reload` | Scaffold, validate, introspect, and reload the YAML config file |
-| [`completions`](completions.md) | | Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish {{ added "unreleased" }} |
+| [`completions`](completions.md) | | Print a tab-completion script for bash, zsh, fish, PowerShell, or elvish {{ added "0.29.0" }} |
 
 ## Global flags
 
-Every subcommand accepts six global flags. The first five share the same layered precedence as the rest of the configuration: **flag > `RSIGMA_GLOBAL__*` env > `global.*` in the YAML config > built-in default**. The `--output-format` and `--color` defaults are TTY-aware where a command emits structured or tabular data; see the [Output reference](../reference/output.md) for per-command defaults.
+Every subcommand accepts seven global flags. The output, color, and TLS client policy flags share the same layered precedence as the rest of the configuration: **flag > `RSIGMA_GLOBAL__*` env > `global.*` in the YAML config > built-in default**. The `--output-format` and `--color` defaults are TTY-aware where a command emits structured or tabular data; see the [Output reference](../reference/output.md) for per-command defaults.
 
 | Flag | Default | Values | Effect |
 |------|---------|--------|--------|
 | `--log-format` | unset | `json`, `text` | Emit structured diagnostic logs to stderr via `tracing-subscriber`. Verbosity controlled by `RUST_LOG` (default `info`). Has no effect on `engine daemon`, which always logs JSON. |
 | `--output-format` | TTY-aware | `json`, `ndjson`, `table`, `csv`, `tsv` | Selects the wire format for any tabular data the subcommand emits. Many structured commands default to pretty `json` on a TTY and `ndjson` when piped; human-oriented commands often default to `table`. |
 | `--color` | `auto` | `auto`, `always`, `never` | Controls ANSI color on human-readable paths (lint findings, summaries). Honors [`NO_COLOR`](https://no-color.org/) when `auto`. |
+| `--tls-client-kx-policy` | `prefer-pq` | `prefer-pq`, `require-pq`, `cnsa2` | Key exchange policy for every outbound TLS connection the process opens: HTTP enrichers and sources, webhooks, OTLP export, TAXII, NATS, the daemon client, the CLI's own HTTPS clients, and `hunt run` against PostgreSQL. `prefer-pq` advertises hybrid ML-KEM first while still reaching classical peers; `require-pq` accepts only post-quantum groups; `cnsa2` restricts key exchange to ML-KEM-1024, cipher suites to AES-256-GCM, and certificate algorithms to ECDSA P-384 or ML-DSA-87. Config key: `global.tls_client_kx_policy`; env: `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. See [Post-quantum cryptography](../reference/security.md#post-quantum-cryptography). {{ added "0.30.0" }} |
 | `--quiet` / `-q` | off | flag | Suppress every non-data line (progress, summary, fallback warnings). Errors still go to stderr. |
 | `--no-stats` | off | flag | Suppress only the trailing summary/stats line. Progress messages still appear. |
-| `--follow-external-links` | off | flag | Follow symlinks and junctions in rule, ruleset, pipeline source, and corpus directories that resolve outside the directory being loaded, instead of skipping them with a warning. Cycles are still detected and each file still loads once. It has no environment variable or config key, so a project config file cannot turn it on. See [Directory loading](../reference/security.md#directory-loading). {{ added "unreleased" }} |
+| `--follow-external-links` | off | flag | Follow symlinks and junctions in rule, ruleset, pipeline source, and corpus directories that resolve outside the directory being loaded, instead of skipping them with a warning. Cycles are still detected and each file still loads once. It has no environment variable or config key, so a project config file cannot turn it on. See [Directory loading](../reference/security.md#directory-loading). {{ added "0.29.0" }} |
 
 `--log-format` adds the diagnostic-log stream alongside the existing stdout/stderr output; it never replaces them. See [Observability](../guide/observability.md) for the full RUST_LOG target catalog. For the output formats and color resolution model see the [Output reference](../reference/output.md).
 
@@ -59,6 +60,7 @@ rsigma
 │   └── daemon                 long-running streaming detection (`daemon` feature)
 ├── rule
 │   ├── parse                  parse a single rule file, dump AST as JSON
+│   ├── lower                  print rules as a versioned IR JSON document
 │   ├── validate               parse + compile a rule file or a directory of rules
 │   ├── lint                   run the {{ rsigma.lint.rules }} lint checks
 │   ├── fmt                    format rules into the canonical layout

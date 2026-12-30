@@ -3,13 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "docs:dev": "docmd dev",
-    "docs:build": "docmd build",
+    "sandbox:build": "npm --prefix sandbox run build",
+    "diagram:build": "npm --prefix home-diagram run build",
+    "docs:dev": "npm run sandbox:build && npm run diagram:build && docmd dev",
+    "docs:build": "npm run sandbox:build && npm run diagram:build && docmd build",
     "docs:validate": "docmd validate"
   },
   "devDependencies": {
-    "@docmd/core": "0.10.1",
-    "@docmd/plugin-git": "0.10.1",
+    "@docmd/core": "0.10.2",
+    "@docmd/plugin-git": "0.10.2",
     "docmd-plugin-rsigma": "file:docmd-plugin-rsigma"
   }
 }

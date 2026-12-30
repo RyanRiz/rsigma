@@ -67,6 +67,7 @@ pub mod scope;
 pub mod selector;
 pub mod sources;
 pub mod tap;
+pub mod tls;
 
 pub use alert_pipeline::{
     AlertPipeline, AlertPipelineConfigError, AlertPipelineFile, AlertPipelineSnapshot,
@@ -80,8 +81,8 @@ pub use alert_pipeline::{
     SILENCE_REGEX_LIMITS, SILENCE_REGEX_MEMORY_OPERATOR_RESERVE, SNAPSHOT_VERSION, Silence,
     SilenceError, SilenceLimits, SilenceOrigin, SilenceRejection, SilenceRemoval, SilenceSpec,
     SilenceState, SilenceStore, SilenceView, SnapshotSkips, TickOutput, build_alert_pipeline,
-    load_alert_pipeline_file, parse_alert_pipeline_config, strip_auto_retained_event,
-    strip_event_payloads,
+    load_alert_pipeline_file, parse_alert_pipeline_config, record_identity_digest,
+    strip_auto_retained_event, strip_event_payloads,
 };
 pub use capture::{
     AdmittedEvent, AdmittedMatch, CaptureConfig, CaptureConfigError, CaptureIncompatibility,
@@ -127,16 +128,16 @@ pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
 pub use error::RuntimeError;
 pub use finding_links::FindingLinks;
 pub use http_guard::{HostGuard, Rejection as HostRejection};
-pub use input::{EventInputDecoded, InputFormat, parse_line, parse_line_counted};
+pub use input::{EventInputDecoded, IdentifiedEvent, InputFormat, parse_line, parse_line_counted};
 pub use io::webhook::{
     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
     build_webhooks, load_webhooks_file,
 };
 pub use io::{
     AckToken, DeadLetters, DeliveryConfig, DeliveryContext, DeliveryFailure, DeliveryScope,
-    DeliverySink, Dispatcher, EventSource, FileSink, FormattedIncidentEnvelope, FramedLine,
-    IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull, RawEvent, Sink, SinkFormat,
-    StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
+    DeliverySink, Dispatcher, EmbeddedEvent, EmbeddedSink, EmbeddedSource, EventSource, FileSink,
+    FormattedIncidentEnvelope, FramedLine, IncidentEnvelope, LineFramer, MAX_LINE_BYTES, OnFull,
+    RawEvent, Sink, SinkFormat, StdinReadStatus, StdinSource, StdoutSink, WithTenant, spawn_source,
     validate_nats_subject_template,
 };
 #[cfg(all(unix, feature = "uds"))]
@@ -145,7 +146,8 @@ pub use io::{
 };
 pub use metrics::{MetricsHook, NoopMetrics};
 pub use processor::{
-    BatchProcessOutcome, EventFilter, LogProcessor, detection_threads, init_detection_pool,
+    BatchProcessOutcome, EventFilter, LogProcessor, StallRecord, detection_threads,
+    init_detection_pool,
 };
 pub use risk::{
     CapTrim as RiskCapTrim, IncidentConfig as RiskIncidentConfig, RiskCaps, RiskConfigError,
@@ -153,7 +155,10 @@ pub use risk::{
     RiskRef, RiskSnapshotSkips, RiskState, RiskStateSnapshot,
     SNAPSHOT_VERSION as RISK_SNAPSHOT_VERSION, build_risk_layer, load_risk_file, parse_risk_config,
 };
-pub use ruleset::{PipelineRef, RuleSource, RulesetBinding, load_pipelines, watch_paths};
+pub use ruleset::{
+    PipelineRef, RuleDocumentTargets, RuleSource, RulesetBinding, load_pipelines,
+    rule_document_targets, watch_paths,
+};
 pub use selector::{Selector, SelectorParseError};
 pub use tap::{TapPayload, TapRegistry, TapSessionHandle, TapStage};
 
@@ -163,7 +168,8 @@ pub use rsigma_eval::{
     SchemaObserver, SchemaPruning, TenantId, UnknownShapeEntry, load_schema_signatures,
 };
 pub use sources::refresh::{
-    RefreshRequests, RefreshResult, RefreshScheduler, RefreshTrigger, SourceSubscription,
+    RefreshControl, RefreshRequests, RefreshResult, RefreshScheduler, RefreshTrigger, SourceDiff,
+    SourceSubscription,
 };
 pub use sources::{
     AddSummary, DefaultSourceResolver, RemoveSummary, ReplaceSummary, ResolvedValue, SourceCache,
@@ -172,10 +178,10 @@ pub use sources::{
 };
 
 #[cfg(feature = "nats")]
-pub use io::{NatsConnectConfig, NatsSink, NatsSource, ReplayPolicy};
+pub use io::{NatsConnectConfig, NatsSink, NatsSource, ReplayPolicy, nats_stream_name};
 
 #[cfg(feature = "evtx")]
-pub use input::evtx::{EvtxError, EvtxFileReader};
+pub use input::evtx::{EvtxError, EvtxFileReader, EvtxShape};
 
 #[cfg(feature = "otlp")]
 pub use io::otlp::{

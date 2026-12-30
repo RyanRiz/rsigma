@@ -26,7 +26,7 @@ rsigma rule lint rules/ -v
 ```
 
 ```text
-rules/whoami.yml
+rules/windows/whoami.yml
   info[missing_author]: missing recommended field 'author'
     --> /author
 
@@ -63,7 +63,7 @@ The lint rules are grouped by what part of a rule they inspect (counts match the
 
 | Category | Count | Examples |
 |----------|------:|----------|
-| Infrastructure | 5 | `yaml_parse_error`, `not_a_mapping`, `file_read_error`, `schema_violation`, `skipped_path` |
+| Infrastructure | 6 | `yaml_parse_error`, `not_a_mapping`, `file_read_error`, `schema_violation`, `skipped_path`, `ir_document_error` {{ added "0.30.0" }} |
 | Shared metadata | 17 | `missing_title`, `invalid_status`, `invalid_level`, `taxonomy_too_long`, `non_lowercase_key` |
 | Detection rules | 20 | `missing_detection`, `missing_condition`, `invalid_tag`, `duplicate_fields`, `flattened_array_correlation` |
 | Correlation rules | 17 | `missing_correlation_type`, `missing_correlation_timespan`, `invalid_correlation_type`, `missing_condition_field` |
@@ -135,13 +135,13 @@ tag_namespaces:
   - internal
 ```
 
-A relative target path is searched no higher than the working directory, and an absolute one no higher than your home directory or the filesystem it is on. A lint config inside the checkout you lint (up to its repository root, a directory holding `.git`, `.hg`, or `.svn`) is used as is, like the rules next to it. One above the checkout, such as a config shared by several repositories, must pass the same [ownership check](../reference/configuration.md#file-ownership) as a project `rsigma.yaml`; one that another account could have written is skipped with a warning. Pass `--config` to read a file as given. {{ added "unreleased" }}
+A relative target path is searched no higher than the working directory, and an absolute one no higher than your home directory or the filesystem it is on. A lint config inside the checkout you lint (up to its repository root, a directory holding `.git`, `.hg`, or `.svn`) is used as is, like the rules next to it. One above the checkout, such as a config shared by several repositories, must pass the same [ownership check](../reference/configuration.md#file-ownership) as a project `rsigma.yaml`; one that another account could have written is skipped with a warning. Pass `--config` to read a file as given. {{ added "0.29.0" }}
 
 `severity_overrides` lets you keep a rule active but change how loud it is. Setting `title_too_long: info` keeps the check but stops it from failing `--fail-level warning` builds.
 
 The same `.rsigma-lint.yml` carries the opt-in `ads:` block that turns on the [detection-strategy checks](detection-strategy.md) (`enforce_status`, `required`, `severity`); without it, the `ads_missing_*` rules never fire. See [Lint Rules: ADS detection-strategy metadata](../reference/lint-rules.md#ads-detection-strategy-metadata-11).
 
-A `pipelines:` list turns on the [`unresolved_placeholder`](../reference/lint-rules.md#unresolved_placeholder) check, which reports each `|expand` item whose placeholders those pipelines leave for match time. Entries are builtin pipeline names or paths; a relative path resolves against the directory of the config file. `rule lint -p` replaces the list for one run. Without pipelines the check does not run. {{ added "unreleased" }}
+A `pipelines:` list turns on the [`unresolved_placeholder`](../reference/lint-rules.md#unresolved_placeholder) check, which reports each `|expand` item whose placeholders those pipelines leave for match time. Entries are builtin pipeline names or paths; a relative path resolves against the directory of the config file. `rule lint -p` replaces the list for one run. Without pipelines the check does not run. {{ added "0.29.0" }}
 
 ```yaml
 pipelines:
@@ -186,10 +186,12 @@ Inline `#` inside quoted YAML strings is not treated as a comment, so `EventID: 
 
 The linter can optionally validate each rule against a JSON schema, surfacing structural issues that the spec-derived rules miss. Two modes:
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ schema"}
 # Download and cache the official SigmaHQ schema for 7 days
 rsigma rule lint rules/ --schema default
+```
 
+```bash
 # Validate against your own local schema
 rsigma rule lint rules/ --schema ./my-schema.json
 ```
@@ -257,6 +259,12 @@ git diff --exit-code rules/
 ```
 
 Exit code 1 means a fix was applied that you have not yet committed.
+
+## Linting IR documents
+
+{{ added "0.30.0" }}
+
+`rule lint` also reads [IR documents](ir-documents.md), alone or in a directory next to Sigma YAML. Each rule and correlation in the document is raised back to Sigma and linted, and a finding's path starts with the entry it belongs to, such as `/rules/1/tags`. Cross-file checks such as `unknown_rule_reference` see the rules of every document in the directory. JSON has no comments, so inline suppressions do not apply; use `--disable` or `.rsigma-lint.yml`. `--fix` rewrites the document as canonical JSON with the safe fixes applied, and `--schema` validates each raised rule. A document that cannot be decoded or loaded is one `ir_document_error` finding.
 
 ## See also
 

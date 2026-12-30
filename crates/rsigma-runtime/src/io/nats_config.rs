@@ -14,6 +14,9 @@ pub struct NatsConnectConfig {
     pub nkey: Option<String>,
     pub tls_client_cert: Option<PathBuf>,
     pub tls_client_key: Option<PathBuf>,
+    /// CA certificate (PEM) the server's certificate must chain to, trusted
+    /// instead of the system's roots.
+    pub tls_ca: Option<PathBuf>,
     pub require_tls: bool,
 }
 
@@ -57,30 +60,16 @@ impl NatsConnectConfig {
             options = options.add_client_certificate(cert.clone(), key.clone());
         }
 
+        if let Some(ref ca) = self.tls_ca {
+            options = options.add_root_certificates(ca.clone());
+        }
+
         if self.require_tls {
             options = options.require_tls(true);
         }
 
-        ensure_crypto_provider();
+        crate::tls::ensure_crypto_provider();
 
         options.connect(url).await.map_err(|e| e.into())
-    }
-}
-
-/// Pin the process-default rustls `CryptoProvider` before async-nats builds its
-/// TLS client config, which it does from the process default whenever the
-/// connection is upgraded: `require_tls`, a `tls://` URL, or a server whose
-/// INFO requires TLS. Called before every NATS connection in this crate,
-/// all of which go through [`NatsConnectConfig::connect_to`].
-///
-/// With the `otlp` feature, tonic pulls aws-lc-rs and async-nats pulls ring, so
-/// rustls cannot auto-select a default and the upgrade would panic; pin
-/// aws-lc-rs to match the daemon's other TLS surfaces. Without `otlp` this
-/// crate brings a single provider, so this is a no-op, and a binary that links
-/// another installs its own default (the CLI does at startup).
-pub(crate) fn ensure_crypto_provider() {
-    #[cfg(feature = "otlp")]
-    {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }

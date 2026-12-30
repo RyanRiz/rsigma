@@ -43,7 +43,7 @@ Write the artifact with `--report scorecard.md` (or `.html`) and attach it to th
 
 The scorecard is a reporting command by default (`--fail-on none`), but `--fail-on` turns it into a gate. Use it as the metrics gate atop the backtest and coverage steps:
 
-```bash
+```bash {sandbox="Reads metrics from a Prometheus server, which the sandbox does not run"}
 # 1. Backtest the rules against the corpus, writing the JSON report.
 rsigma rule backtest -r rules/ --corpus ci/corpus/ \
     --expectations ci/expectations.yml --report backtest.json
@@ -58,7 +58,7 @@ rsigma rule scorecard --backtest backtest.json --coverage coverage.json \
 
 `--fail-on retire` fails only on retire-grade rules; `--fail-on tune` is stricter and fails on tune as well. See [CI/CD](ci-cd.md) for the full pipeline.
 
-A `scorecard.metrics` URL is honored from the user or system config, `--config`, or the flag, but not from a project file (`./rsigma.yaml`, `.rsigmarc`), which may name only a local snapshot. Fetches follow the [`default` egress policy](../reference/security.md#cli-downloads), so loopback and private Prometheus addresses work and link-local or cloud-metadata addresses are refused. {{ added "unreleased" }}
+A `scorecard.metrics` URL is honored from the user or system config, `--config`, or the flag, but not from a project file (`./rsigma.yaml`, `.rsigmarc`), which may name only a local snapshot. Fetches follow the [`default` egress policy](../reference/security.md#cli-downloads), so loopback and private Prometheus addresses work and link-local or cloud-metadata addresses are refused. {{ added "0.29.0" }}
 
 ## See also
 

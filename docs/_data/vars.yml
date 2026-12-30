@@ -10,18 +10,18 @@ rsigma:
   # sync with the enum in crates/rsigma-parser/src/lint and the per-severity
   # breakdown table in docs/reference/lint-rules.md.
   lint:
-    rules: 102 # built-in checks emitted in production
+    rules: 106 # built-in checks emitted in production
     autofix: 15 # built-in checks with a safe --fix
     reserved: 1 # enum values declared but not emitted (empty_filter_rules)
-    total: 103 # rules + reserved
+    total: 107 # rules + reserved
   # Prometheus metric catalogue sizes for `engine daemon` under `--all-features`.
   # Referenced as {{ rsigma.metrics.names }} etc. Keep in sync with
   # crates/rsigma-cli/src/daemon/metrics.rs and docs/content/reference/metrics.md.
   metrics:
-    names: 155 # total metric names in the definition catalogue
-    always: 142 # registered without feature gates (names - otlp - tls - stix)
+    names: 170 # total metric names in the definition catalogue
+    always: 156 # registered without feature gates (names - otlp - tls - stix)
     otlp: 4 # daemon-otlp
-    tls: 3 # daemon-tls
+    tls: 4 # daemon-tls
     stix: 3 # stix-source
   crates:
     - { name: rsigma-parser, role: "Parse Sigma YAML into a strongly-typed AST" }
@@ -32,4 +32,5 @@ rsigma:
     - { name: rsigma, role: "CLI for parsing, validating, linting, evaluating, converting rules, and running the daemon" }
     - { name: rsigma-mcp, role: "Model Context Protocol (MCP) server exposing the toolchain to AI agents" }
     - { name: rsigma-lsp, role: "Language Server Protocol (LSP) server for IDE support" }
+    - { name: rsigma-py, role: "Python bindings (PyO3, abi3 3.11+) published to PyPI as rsigma" }
     - { name: rstix, role: "STIX 2.1 library: typed objects, bundle parse/stream, T0/T1/T2 validation tiers, pattern parse/eval, graph/marking/store" }

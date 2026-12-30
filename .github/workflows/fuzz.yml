@@ -102,8 +102,12 @@ jobs:
             max_len: 4096
           - target: fuzz_input_formats
             max_len: 4096
+          - target: fuzz_evtx
+            max_len: 135168
           - target: fuzz_syslog_header_lookup
             max_len: 4096
+          - target: fuzz_ir_document
+            max_len: 65536
           - target: fuzz_rule_tune
             max_len: 65536
           - target: fuzz_draft_groups
@@ -196,6 +200,10 @@ jobs:
             max_len: 8192
           - target: fuzz_correlation_chain
             max_len: 8192
+          - target: fuzz_correlation_reorder
+            max_len: 8192
+          - target: fuzz_maintenance_request
+            max_len: 65600
           - target: fuzz_parse_json_event
             max_len: 16384
           - target: fuzz_terminal_escape

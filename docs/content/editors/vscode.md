@@ -19,7 +19,9 @@ The extension also runs as-is in [Cursor](https://cursor.sh/) and any other VS C
 | Document symbols | Hierarchical outline of `title`, `logsource`, `detection`, `correlation`, used by VS Code's Outline view and breadcrumb. |
 | Formatting | Whole-document and selection formatting with rsigma's canonical layout. Comments, anchors, tags, and directives are kept, and the semantic guard refuses any change to what a rule means. |
 
-All capabilities target Sigma detection, correlation, and filter rules. Processing pipeline YAML is not a first-class LSP document type; open pipelines may produce generic YAML/Sigma parse noise rather than pipeline-aware diagnostics.
+All capabilities target Sigma detection, correlation, and filter rules. The extension also recognizes rsigma IR documents: a `.json` file whose content declares `format: "rsigma-ir"` gets diagnostics, formatting, and safe-fix code actions for its rules. Formatting rewrites the whole document as canonical JSON, and the code action is one `Apply safe lint fixes to this document` fix-all. The server leaves completion and hover to VS Code's JSON support: point the document's optional `$schema` key at the committed JSON Schema so the editor completes and validates it. See [IR Documents](../guide/ir-documents.md). {{ added "0.30.0" }}
+
+Processing pipeline YAML is not a first-class LSP document type; open pipelines may produce generic YAML/Sigma parse noise rather than pipeline-aware diagnostics.
 
 ## Install
 
@@ -48,7 +50,7 @@ code --install-extension rsigma-0.1.0.vsix     # VS Code
 cursor --install-extension rsigma-0.1.0.vsix   # Cursor
 ```
 
-The extension activates on any `.yml` or `.yaml` workspace; you do not have to mark a file as a Sigma rule manually.
+The extension activates on any `.yml`, `.yaml`, or `.json` workspace; you do not have to mark a file as a Sigma rule manually. JSON files that are not IR documents are ignored by the language server. {{ added "0.30.0" }}
 
 ## Settings
 
@@ -57,7 +59,7 @@ The extension activates on any `.yml` or `.yaml` workspace; you do not have to m
 | `rsigma.serverPath` | `rsigma-lsp` | Path to the `rsigma-lsp` binary. Resolved against `$PATH` if not absolute. Override this if you keep `rsigma-lsp` in a non-standard location. Set it in user settings, or remote settings for a remote window; VS Code ignores it in a workspace or folder `.vscode/settings.json`, so a cloned repository cannot choose which program the extension runs. The value is not carried by Settings Sync. {{ added "0.27.0" }} |
 | `rsigma.trace.server` | `off` | LSP wire-trace level: `off`, `messages`, or `verbose`. Set to `verbose` only when filing a bug; it prints every JSON-RPC frame to the `rsigma` output channel. |
 
-The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any directory between it and your rules. The language server reads a lint config only from inside an open workspace folder. {{ added "unreleased" }} The pipeline files that config's `pipelines:` list names must lie inside the same workspace folder (relative paths resolve against it) and be regular files of at most 1 MiB; any other entry is skipped and logged. {{ added "unreleased" }}
+The extension respects the same `.rsigma-lint.yml` files and `# rsigma-disable` inline suppressions that the CLI uses. Drop one in your workspace root or any directory between it and your rules. The language server reads a lint config only from inside an open workspace folder. {{ added "0.29.0" }} The pipeline files that config's `pipelines:` list names must lie inside the same workspace folder (relative paths resolve against it) and be regular files of at most 1 MiB; any other entry is skipped and logged. {{ added "0.29.0" }}
 
 ## Recommended workspace settings
 

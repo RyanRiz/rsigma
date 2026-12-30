@@ -26,7 +26,7 @@ It consumes event data, so it lives under `engine` (the `rule` group stays stati
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to explain. Repeatable. Conflicts with `--ruleset`. |
+| `-r, --rules <PATH>...` | required unless `--ruleset` | Sigma rule file(s) or director(ies) to explain. Repeatable. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to explain instead of `--rules`. Conflicts with `--rules`. {{ added "0.28.0" }} |
 | `--config <PATH>` | discovery | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 | `-e, --event <JSON\|@FILE\|->` | stdin | The event to explain against: inline JSON, `@path` to a JSON file, or `-` (or omitted) to read a single JSON object from stdin. |
@@ -41,17 +41,17 @@ The global [`--output-format`](../../reference/output.md) flag selects the rende
 The default human renderer is an indented tree with `PASS`/`FAIL` markers and a one-line reason per failed leaf:
 
 ```text
-Suspicious PowerShell (ps-1): NO MATCH
+Suspicious PowerShell (0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11): NO MATCH
   FAIL all of:
     FAIL selection
-      FAIL Image|endswith "\powershell.exe"  actual="C:\Windows\cmd.exe" (value mismatch)
+      FAIL Image|endswith "\\powershell.exe"  actual="C:\\Windows\\cmd.exe" (value mismatch)
       PASS CommandLine|contains "-enc" (matched)
     FAIL not:
       PASS filter
         PASS User|exact "system" (matched)
 ```
 
-`--output-format json` serializes `RuleExplanation` (one array entry per rule): a tree of condition nodes (`selection`, `and`, `or`, `not`, `quantified`), each detection's items, and per-item `matcher`, `pattern`, `actual`, `matched`, and `reason`. JSON `reason` values are snake_case: `matched`, `field_absent`, `value_mismatch`, `case_mismatch`, `existence`, `no_keyword_match`, and `budget_exhausted` for a comparison that ran out of the [runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). {{ added "unreleased" }} A rule that fires only because the budget left it undecided carries `"evaluation": "undecided_budget"` and prints `MATCH (undecided: step budget exhausted)`. {{ added "unreleased" }} The human tree prints the same reasons as spaced phrases (`field absent`, `value mismatch`, `existence check failed`, …).
+`--output-format json` serializes `RuleExplanation` (one array entry per rule): a tree of condition nodes (`selection`, `and`, `or`, `not`, `quantified`), each detection's items, and per-item `matcher`, `pattern`, `actual`, `matched`, and `reason`. JSON `reason` values are snake_case: `matched`, `field_absent`, `value_mismatch`, `case_mismatch`, `existence`, `no_keyword_match`, and `budget_exhausted` for a comparison that ran out of the [runtime placeholder budget](../../reference/modifiers.md#runtime-placeholder-budget). {{ added "0.29.0" }} A rule that fires only because the budget left it undecided carries `"evaluation": "undecided_budget"` and prints `MATCH (undecided: step budget exhausted)`. {{ added "0.29.0" }} The human tree prints the same reasons as spaced phrases (`field absent`, `value mismatch`, `existence check failed`, …).
 
 Array object-scope detections serialize as `array_match` nodes: `field`, `quantifier` (`any`/`all`/`all_or_empty`/`none`), `matched`, `member_count`, `matched_count` (body-matching members counted over the full array, so truncation never understates it), optional `scalar`/`empty_reason`/`truncated`/`omitted`, and a `members` array of `{index, matched, detection}`. Extended `condition:` bodies serialize as `conditional` with a nested condition tree. Human output indents `member[i]` under `array_match "field" quantifier (N members, matched [...])`; when truncation omits matching members the list ends with `+N more`; fieldless items inside a member render as `.`. Recorded members are capped at 32 per node, keeping the decisive class first (binding members for `any`/`none`, failing members for `all`/`all_or_empty`) and listed in index order. CSV/TSV emit one row per leaf with an indexed FIELD (`connections[0].protocol`, `connections[0]` for the member itself, `rules[0].ip[1]` for nested arrays). {{ added "0.22.0" }}
 
@@ -66,7 +66,7 @@ rsigma engine explain -r rules/ -e '{"Image":"C:\\Windows\\cmd.exe"}'
 Read the event from a file and focus one rule:
 
 ```bash
-rsigma engine explain -r rules/ --rule-id ps-1 -e @event.json
+rsigma engine explain -r rules/ --rule-id 0b5b8e47-6c0f-4a43-9a27-3f8f4c1d2e11 -e @event.json
 ```
 
 Explain through a pipeline and show the transformation summary first:

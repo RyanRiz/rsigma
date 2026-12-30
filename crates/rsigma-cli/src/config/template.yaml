@@ -22,6 +22,9 @@ global:
   # Default structured output format: json | ndjson | table | csv | tsv.
   # Default behavior (when unset): pretty JSON on a TTY, NDJSON when piped.
   # output_format: json
+  # Key exchange policy for every outbound TLS connection:
+  # prefer-pq | require-pq | cnsa2. Default: prefer-pq.
+  # tls_client_kx_policy: prefer-pq
 
 daemon:
   # Path to a Sigma rule file or directory.
@@ -43,6 +46,9 @@ daemon:
   # alert_pipeline: /etc/rsigma/alert-pipeline.yml
   # Risk-based alerting config file (annotation + per-entity risk incidents).
   # risk: /etc/rsigma/risk.yml
+  # Stall a watched tenant that delivers no input for this long, which
+  # freezes its absence deadlines instead of firing them.
+  # stall_after: 5m
 
   api:
     # Bind address for health, metrics, and the HTTP/OTLP API. A non-loopback
@@ -51,7 +57,7 @@ daemon:
     # allow_unauthenticated). Loopback and unix:// addresses are exempt. A
     # project file (./rsigma.yaml, .rsigmarc) may only set a loopback address
     # or a unix:// path inside the project.
-    # addr: "0.0.0.0:9090"
+    # addr: "127.0.0.1:9090"
     # Serve an unauthenticated API on a non-loopback address. Use only behind
     # an authenticating proxy or network policy.
     # allow_unauthenticated: false
@@ -74,6 +80,7 @@ daemon:
     #   key: /etc/rsigma/tls/key.pem
     #   client_ca: /etc/rsigma/tls/ca.pem
     #   min_version: "1.3"
+    #   kx_policy: prefer-pq
     #   allow_plaintext: false
     #   handshake_timeout: 10s
     # Bearer-token authentication with resource:action permissions. Absent =
@@ -188,6 +195,16 @@ daemon:
     # deadman; a hit that would make a group pending at the cap is refused.
     # Must not be larger than max_state_entries.
     max_absence_entries: 100000
+    # How long an absence deadline may be held while its negated source lags.
+    absence_max_lag: 0s
+    # How long after its deadline a fired absence alert can be retracted.
+    # absence_retract: 1h
+    # Event-time reorder window for correlation input; 0s applies at once.
+    reorder_window: 0s
+    # Maximum correlation events held for reordering, across all tenants.
+    max_reorder_events: 100000
+    # Maintenance window file (`windows:` plus API limits).
+    # maintenance: /etc/rsigma/maintenance.yml
     # Cap on retained entries within a single group's window state.
     # Unset = 10000, raised for count conditions with a larger threshold.
     # max_group_entries: 10000
@@ -207,6 +224,8 @@ daemon:
     # db: /var/lib/rsigma/state.db
     # Seconds between periodic state snapshots.
     save_interval: 30
+    # How long saved indicators of a removed watchlist stay archived.
+    watchlist_archive_max_age: 90d
 
   engine:
     # Enable bloom-filter pre-filtering of positive substring matchers.
@@ -373,12 +392,18 @@ eval:
   #       schemas: [aws_cloudtrail]
   # pipelines: [sysmon]
   input_format: auto
+  evtx_shape: flat
+  # timestamp_fields: ["@timestamp"]
+  timestamp_fallback: wallclock
   syslog_tz: "+00:00"
   # Strip a leading UTF-8 BOM from RFC 5424 syslog messages. Set false to keep it.
   syslog_strip_bom: true
   # Write results to a file instead of stdout (NDJSON unless --output-format is set).
   # output: ./detections.ndjson
   fail_on_detection: false
+  # Refuse to evaluate when any rule fails to parse (exit 2). Off: rules that
+  # fail to parse are skipped; a load in which every rule fails is refused.
+  strict_rules: false
   # Rules that fill expand placeholders from event fields at match time:
   # allow (no warning), warn (one warning per rule), or reject (exit 2).
   runtime_placeholders: warn

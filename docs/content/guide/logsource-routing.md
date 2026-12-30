@@ -28,7 +28,7 @@ The extractor resolves each dimension independently, taking the first value it f
 
 1. **Event fields.** The event carries `product`/`service`/`category` (or the field names you configure with `--logsource-field-map`). The most accurate per-event signal.
 2. **Static override.** `--event-logsource product=windows,...` fills a dimension only when that field is absent on the event. Useful for a run dedicated to one source, since the shipper already knows what it is collecting.
-3. **EVTX-only format default.** `engine eval -e @file.evtx` implies `product: windows` when no event field or static product is set, because EVTX is a Windows-only format. The daemon never applies a format default.
+3. **EVTX-only format default.** `engine eval -e @file.evtx` implies `product: windows` when no event field or static product is set, because EVTX is a Windows-only format. The daemon never applies a format default. With [directories or repeated `-e @path` arguments](evaluating-rules.md#directories-and-multiple-files), this fallback applies only to `.evtx` files, regardless of input order. {{ added "unreleased" }}
 4. **Schema-derived (with schema routing).** When [schema routing](schema-routing.md#schema-derived-logsource) is also enabled, a recognized schema fills any dimension still unset (for example `sysmon` implies `product: windows, service: sysmon`, including custom dimensions for off-taxonomy schemas).
 5. **Otherwise unset**, so pruning fails open and every rule is evaluated.
 
@@ -110,7 +110,7 @@ The daemon exposes these metrics (see [metrics](../reference/metrics.md)):
 
 - `rsigma_rules_pruned_by_logsource_total`: rules skipped by product conflict, both those the index's product partitioning never offers as candidates and those the residual check drops during evaluation.
 - `rsigma_events_without_logsource_total`: events with no extractable logsource, evaluated against every rule (fail-open visibility).
-- `rsigma_events_ambiguous_logsource_total`: events whose recognized schema tied with a schema implying a different logsource, evaluated without the schema-derived logsource (fail-open visibility, with [schema routing](schema-routing.md#ambiguous-classifications)). {{ added "unreleased" }}
+- `rsigma_events_ambiguous_logsource_total`: events whose recognized schema tied with a schema implying a different logsource, evaluated without the schema-derived logsource (fail-open visibility, with [schema routing](schema-routing.md#ambiguous-classifications)). {{ added "0.29.0" }}
 - `rsigma_schema_rules_eligible{schema}` and `rsigma_schema_rules_pruned{schema}`: per-schema eligible-versus-pruned rule counts, set when [schema routing](schema-routing.md) is also active. `engine eval` prints the same per-schema summary at the end of a run.
 
 ## Guarantees

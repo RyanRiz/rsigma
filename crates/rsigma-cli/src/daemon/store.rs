@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use rsigma_runtime::{AlertPipelineSnapshot, DispositionSnapshot, RiskStateSnapsh
 /// informed decision about whether to restore state during replay:
 /// restoring is safe when the replay starts *after* the stored position,
 /// but would cause double-counting when replaying backwards.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourcePosition {
     /// JetStream stream sequence of the last acked message.
     pub sequence: u64,
@@ -25,6 +26,11 @@ pub struct StateCut {
     pub correlation: Option<CorrelationSnapshot>,
     /// Source position the correlation snapshot covers, stored with it.
     pub position: Option<SourcePosition>,
+    /// The position in each JetStream stream the snapshot covers, by stream
+    /// name, when the daemon reads several (`daemon.input.nats_tenants`).
+    /// Each stream numbers its messages on its own, so `position`, the
+    /// highest of them, cannot place any one stream.
+    pub stream_positions: BTreeMap<String, SourcePosition>,
     pub alert_pipeline: Option<AlertPipelineSnapshot>,
     pub risk: Option<RiskStateSnapshot>,
     pub dispositions: Option<DispositionSnapshot>,
@@ -62,6 +68,11 @@ CREATE TABLE IF NOT EXISTS rsigma_risk_state (
     snapshot TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rsigma_input_stall (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    stalls TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rsigma_audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -81,6 +92,15 @@ CREATE TABLE IF NOT EXISTS rsigma_watchlist_indicators (
     expires_at TEXT,
     PRIMARY KEY (source_id, value)
 );
+CREATE TABLE IF NOT EXISTS rsigma_watchlist_removed_indicators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL,
+    value TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    expires_at TEXT,
+    removed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsigma_watchlist_removed_at ON rsigma_watchlist_removed_indicators(removed_at);
 "#;
 
 /// The audit table as builds before tenant binding created it; `migrate`
@@ -124,6 +144,10 @@ fn expected_definitions() -> std::collections::HashMap<String, Vec<String>> {
         forms.push(append(
             &base,
             "source_sequence integer,source_timestamp integer",
+        ));
+        forms.push(append(
+            &base,
+            "source_sequence integer,source_timestamp integer,source_positions text",
         ));
     }
     if let Some(forms) = expected.get_mut("rsigma_audit_log") {
@@ -386,6 +410,16 @@ impl SqliteStateStore {
                 "State store schema migrated",
             );
         }
+        if !has_column("source_positions")? {
+            conn.execute_batch(
+                "ALTER TABLE rsigma_correlation_state ADD COLUMN source_positions TEXT;",
+            )
+            .map_err(|e| format!("migrate source positions column: {e}"))?;
+            tracing::debug!(
+                added_columns = "source_positions",
+                "State store schema migrated",
+            );
+        }
 
         let audit_has_tenant = {
             let mut stmt = conn
@@ -447,6 +481,14 @@ impl SqliteStateStore {
             .sum();
         let seq = state.position.map(|p| p.sequence as i64);
         let ts = state.position.map(|p| p.timestamp);
+        let positions = if state.stream_positions.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&state.stream_positions)
+                    .map_err(|e| format!("serialize source positions: {e}"))?,
+            )
+        };
         let conn = self.conn.clone();
         let updated_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -461,12 +503,14 @@ impl SqliteStateStore {
             if let Some(json) = &correlation {
                 tx.execute(
                     "INSERT INTO rsigma_correlation_state
-                        (id, snapshot, updated_at, source_sequence, source_timestamp)
-                     VALUES (1, ?1, ?2, ?3, ?4)
+                        (id, snapshot, updated_at, source_sequence, source_timestamp,
+                         source_positions)
+                     VALUES (1, ?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (id) DO UPDATE SET
                         snapshot = ?1, updated_at = ?2,
-                        source_sequence = ?3, source_timestamp = ?4",
-                    rusqlite::params![json, updated_at, seq, ts],
+                        source_sequence = ?3, source_timestamp = ?4,
+                        source_positions = ?5",
+                    rusqlite::params![json, updated_at, seq, ts, positions],
                 )
                 .map_err(|e| format!("save snapshot: {e}"))?;
             }
@@ -489,6 +533,48 @@ impl SqliteStateStore {
             }
             tx.commit().map_err(|e| format!("commit state save: {e}"))?;
             Ok(bytes)
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Persist the input stall records as JSON.
+    pub async fn save_input_stalls(&self, stalls: &str) -> Result<(), String> {
+        let conn = self.conn.clone();
+        let stalls = stalls.to_string();
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            c.execute(
+                "INSERT INTO rsigma_input_stall (id, stalls, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT (id) DO UPDATE SET stalls = ?1, updated_at = ?2",
+                rusqlite::params![stalls, updated_at],
+            )
+            .map_err(|e| format!("save input stalls: {e}"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Load the persisted input stall records.
+    pub async fn load_input_stalls(&self) -> Result<Option<String>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let mut stmt = c
+                .prepare("SELECT stalls FROM rsigma_input_stall WHERE id = 1")
+                .map_err(|e| format!("prepare input stalls: {e}"))?;
+            let mut rows = stmt.query([]).map_err(|e| format!("query: {e}"))?;
+            let Some(row) = rows.next().map_err(|e| format!("next: {e}"))? else {
+                return Ok(None);
+            };
+            let json: String = row.get(0).map_err(|e| format!("get stalls: {e}"))?;
+            Ok(Some(json))
         })
         .await
         .map_err(|e| format!("spawn_blocking: {e}"))?
@@ -532,6 +618,35 @@ impl SqliteStateStore {
                 Ok(Some((snapshot, position)))
             } else {
                 Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Load the position in each stream the stored correlation snapshot
+    /// covers, by stream name. Empty when nothing is saved, or when the
+    /// snapshot was saved from a single source or by an earlier build.
+    #[cfg_attr(not(feature = "daemon-nats"), allow(dead_code))]
+    pub async fn load_stream_positions(&self) -> Result<BTreeMap<String, SourcePosition>, String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let json: Option<String> = c
+                .query_row(
+                    "SELECT source_positions FROM rsigma_correlation_state WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    e => Err(e),
+                })
+                .map_err(|e| format!("load source positions: {e}"))?;
+            match json {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| format!("deserialize source positions: {e}")),
+                None => Ok(BTreeMap::new()),
             }
         })
         .await
@@ -902,13 +1017,91 @@ impl SqliteStateStore {
         .map_err(|e| format!("spawn_blocking: {e}"))?
     }
 
-    /// Remove every watchlist indicator. Used by `--clear-state`.
-    pub async fn clear_watchlist_indicators(&self) -> Result<(), String> {
+    /// Move every saved row of `source_ids` into the removed-indicator archive.
+    ///
+    /// One transaction: the rows are copied into the archive and deleted from
+    /// the live table together. Returns how many rows moved.
+    pub async fn archive_watchlist_rows(
+        &self,
+        source_ids: &[String],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<usize, String> {
+        let source_ids = source_ids.to_vec();
+        let removed_at = watchlist_stamp(now);
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let tx = c
+                .transaction()
+                .map_err(|e| format!("begin watchlist archive: {e}"))?;
+            let mut moved = 0usize;
+            for source_id in source_ids {
+                moved += tx
+                    .execute(
+                        "INSERT INTO rsigma_watchlist_removed_indicators
+                            (source_id, value, added_at, expires_at, removed_at)
+                         SELECT source_id, value, added_at, expires_at, ?1
+                         FROM rsigma_watchlist_indicators WHERE source_id = ?2",
+                        rusqlite::params![removed_at, source_id],
+                    )
+                    .map_err(|e| format!("archive watchlist row: {e}"))?;
+                tx.execute(
+                    "DELETE FROM rsigma_watchlist_indicators WHERE source_id = ?1",
+                    rusqlite::params![source_id],
+                )
+                .map_err(|e| format!("delete archived watchlist row: {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("commit watchlist archive: {e}"))?;
+            Ok(moved)
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Delete archived rows past their expiry or older than `max_age`.
+    pub async fn prune_watchlist_archive(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        max_age: std::time::Duration,
+    ) -> Result<usize, String> {
+        let now_stamp = watchlist_stamp(now);
+        let age_cutoff = chrono::Duration::from_std(max_age)
+            .ok()
+            .and_then(|max_age| now.checked_sub_signed(max_age))
+            .map(watchlist_stamp)
+            .unwrap_or_default();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let c = conn.lock().map_err(|_| "state store lock poisoned")?;
-            c.execute("DELETE FROM rsigma_watchlist_indicators", [])
+            let deleted = c
+                .execute(
+                    "DELETE FROM rsigma_watchlist_removed_indicators
+                     WHERE (expires_at IS NOT NULL AND expires_at <= ?1)
+                        OR removed_at <= ?2",
+                    rusqlite::params![now_stamp, age_cutoff],
+                )
+                .map_err(|e| format!("prune watchlist archive: {e}"))?;
+            Ok(deleted)
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking: {e}"))?
+    }
+
+    /// Remove every watchlist indicator, live and archived. Used by `--clear-state`.
+    pub async fn clear_watchlist_indicators(&self) -> Result<(), String> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut c = conn.lock().map_err(|_| "state store lock poisoned")?;
+            let tx = c
+                .transaction()
+                .map_err(|e| format!("begin clear watchlist: {e}"))?;
+            tx.execute("DELETE FROM rsigma_watchlist_indicators", [])
                 .map_err(|e| format!("clear watchlist indicators: {e}"))?;
+            tx.execute("DELETE FROM rsigma_watchlist_removed_indicators", [])
+                .map_err(|e| format!("clear watchlist archive: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("commit clear watchlist: {e}"))?;
             Ok(())
         })
         .await
@@ -953,6 +1146,7 @@ mod tests {
             event_ref_buffers: HashMap::new(),
             tenants: Vec::new(),
             rulesets: BTreeMap::new(),
+            maintenance: Vec::new(),
         }
     }
 
@@ -1003,6 +1197,40 @@ mod tests {
         let p = loaded_pos.unwrap();
         assert_eq!(p.sequence, 42);
         assert_eq!(p.timestamp, 1714500000);
+    }
+
+    #[tokio::test]
+    async fn each_stream_keeps_its_own_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::open(&dir.path().join("test.db")).unwrap();
+        assert!(store.load_stream_positions().await.unwrap().is_empty());
+
+        let acme = SourcePosition {
+            sequence: 50_000,
+            timestamp: 5000,
+        };
+        let globex = SourcePosition {
+            sequence: 900,
+            timestamp: 4000,
+        };
+        let positions = BTreeMap::from([
+            ("rsigma-tenants-acme-events".to_string(), acme),
+            ("rsigma-tenants-globex-events".to_string(), globex),
+        ]);
+        store
+            .save_all(&StateCut {
+                correlation: Some(empty_snapshot()),
+                position: Some(acme),
+                stream_positions: positions.clone(),
+                ..StateCut::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.load_stream_positions().await.unwrap(), positions);
+
+        // A save from a single source clears them.
+        save_correlation(&store, empty_snapshot(), Some(acme)).await;
+        assert!(store.load_stream_positions().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1327,6 +1555,7 @@ mod tests {
                 sequence: 7,
                 timestamp: 70,
             }),
+            stream_positions: BTreeMap::new(),
             alert_pipeline: Some(alert_pipeline),
             risk: Some(risk_snapshot()),
             dispositions: Some(dispositions),
@@ -1733,6 +1962,190 @@ mod tests {
 
         store.clear_watchlist_indicators().await.unwrap();
         assert!(store.load_watchlist_rows().await.unwrap().is_empty());
+    }
+
+    fn archive_rows(store: &SqliteStateStore) -> Vec<(String, String, String)> {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_id, value, removed_at
+                 FROM rsigma_watchlist_removed_indicators ORDER BY source_id, value",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[tokio::test]
+    async fn archiving_moves_only_the_named_watchlists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        store
+            .replace_watchlist_rows(
+                "gone",
+                &[
+                    indicator("gone", "198.51.100.7", None),
+                    indicator("gone", "203.0.113.9", None),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .replace_watchlist_rows("kept", &[indicator("kept", "192.0.2.1", None)])
+            .await
+            .unwrap();
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let moved = store
+            .archive_watchlist_rows(&["gone".to_string()], now)
+            .await
+            .unwrap();
+        assert_eq!(moved, 2);
+
+        let live = store.load_watchlist_rows().await.unwrap();
+        assert_eq!(live, vec![indicator("kept", "192.0.2.1", None)]);
+        let archived = archive_rows(&store);
+        assert_eq!(archived.len(), 2);
+        assert!(
+            archived.iter().all(|(id, _, removed_at)| {
+                id == "gone" && removed_at == "2026-07-01T00:00:00Z"
+            })
+        );
+
+        // The same value can be saved again for a re-added watchlist.
+        store
+            .replace_watchlist_rows("gone", &[indicator("gone", "198.51.100.7", None)])
+            .await
+            .unwrap();
+        assert_eq!(store.load_watchlist_rows().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pruning_the_archive_drops_expired_and_old_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        store
+            .replace_watchlist_rows(
+                "gone",
+                &[
+                    indicator("gone", "198.51.100.7", Some("2026-06-01T00:00:00Z")),
+                    indicator("gone", "203.0.113.9", None),
+                ],
+            )
+            .await
+            .unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-07-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        store
+            .archive_watchlist_rows(&["gone".to_string()], now)
+            .await
+            .unwrap();
+
+        let pruned = store
+            .prune_watchlist_archive(now, std::time::Duration::from_secs(90 * 24 * 3600))
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1, "the expired row is gone");
+        assert_eq!(archive_rows(&store).len(), 1);
+
+        let later = now + chrono::Duration::days(91);
+        let pruned = store
+            .prune_watchlist_archive(later, std::time::Duration::from_secs(90 * 24 * 3600))
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1, "the aged row is gone");
+        assert!(archive_rows(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unrepresentable_archive_age_keeps_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        store
+            .replace_watchlist_rows("gone", &[indicator("gone", "203.0.113.9", None)])
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        store
+            .archive_watchlist_rows(&["gone".to_string()], now)
+            .await
+            .unwrap();
+        let max_age = humantime::parse_duration("1000000years").unwrap();
+        let pruned = store.prune_watchlist_archive(now, max_age).await.unwrap();
+        assert_eq!(pruned, 0);
+        assert_eq!(archive_rows(&store).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clearing_empties_the_live_table_and_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("test.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        store
+            .replace_watchlist_rows("kept", &[indicator("kept", "192.0.2.1", None)])
+            .await
+            .unwrap();
+        store
+            .replace_watchlist_rows("gone", &[indicator("gone", "198.51.100.7", None)])
+            .await
+            .unwrap();
+        store
+            .archive_watchlist_rows(&["gone".to_string()], chrono::Utc::now())
+            .await
+            .unwrap();
+        store.clear_watchlist_indicators().await.unwrap();
+        assert!(store.load_watchlist_rows().await.unwrap().is_empty());
+        assert!(archive_rows(&store).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_the_archive_table_opens() {
+        let old_schema = SCHEMA
+            .replace(
+                "CREATE TABLE IF NOT EXISTS rsigma_watchlist_removed_indicators (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    source_id TEXT NOT NULL,\n    value TEXT NOT NULL,\n    added_at TEXT NOT NULL,\n    expires_at TEXT,\n    removed_at TEXT NOT NULL\n);\n",
+                "",
+            )
+            .replace(
+                "CREATE INDEX IF NOT EXISTS idx_rsigma_watchlist_removed_at ON rsigma_watchlist_removed_indicators(removed_at);\n",
+                "",
+            );
+        assert!(!old_schema.contains("rsigma_watchlist_removed_indicators"));
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(&old_schema)
+            .unwrap();
+        let store = SqliteStateStore::open(&db).unwrap();
+        store
+            .replace_watchlist_rows("gone", &[indicator("gone", "198.51.100.7", None)])
+            .await
+            .unwrap();
+        let moved = store
+            .archive_watchlist_rows(&["gone".to_string()], chrono::Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+        drop(store);
+
+        let db = dir.path().join("new.db");
+        let store = SqliteStateStore::open(&db).unwrap();
+        drop(store);
+        SqliteStateStore::open(&db).unwrap();
     }
 
     #[tokio::test]

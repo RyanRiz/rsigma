@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::selector::Selector;
+use crate::selector::{Resolution, Selector};
 
 /// One selector's resolved value inside an [`IdentityKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -41,6 +41,9 @@ pub(crate) enum KeyValue {
     String(String),
     /// An array or object as canonical JSON (object keys sorted).
     Json(String),
+    /// The selector reads the field of an enricher that was skipped or shed
+    /// for the result, so its value was not computed.
+    Unenriched,
 }
 
 impl KeyValue {
@@ -110,6 +113,7 @@ impl RuleIdentity {
 ///         evaluation: None,
 ///     }),
 ///     enrichment_status: Default::default(),
+///     identity_digest: None,
 /// };
 /// let by = [Selector::parse("match.Port").unwrap()];
 /// assert_eq!(
@@ -248,7 +252,7 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
         Self::build(
             Some(RuleIdentity::of(result)),
@@ -278,7 +282,7 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
         Self::build(None, names, selectors, result, enrichment_fields)
     }
@@ -288,19 +292,22 @@ impl IdentityKey {
         names: &Arc<[String]>,
         selectors: &[Selector],
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        enrichment_fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> Self {
-        let incomplete = selectors
+        let values: Vec<KeyValue> = selectors
             .iter()
-            .any(|sel| sel.reads_unenriched(result, enrichment_fields));
+            .map(|sel| match sel.resolve_checked(result, enrichment_fields) {
+                Resolution::Value(value) => KeyValue::of(Some(value)),
+                Resolution::Absent => KeyValue::Absent,
+                Resolution::Unenriched => KeyValue::Unenriched,
+            })
+            .collect();
+        let incomplete = values.contains(&KeyValue::Unenriched);
         Self::from_parts(KeyParts {
             tenant: result.header.tenant_id.clone(),
             rule,
             names: Arc::clone(names),
-            values: selectors
-                .iter()
-                .map(|sel| KeyValue::of(sel.resolve(result)))
-                .collect(),
+            values,
             content: incomplete.then(|| content_digest(result)),
         })
     }
@@ -358,6 +365,7 @@ impl IdentityKey {
                 KeyValue::Number(n) => put(&mut hasher, 3, n),
                 KeyValue::String(s) => put(&mut hasher, 4, s),
                 KeyValue::Json(j) => put(&mut hasher, 5, j),
+                KeyValue::Unenriched => hasher.update([7]),
             }
         }
         if let Some(content) = &parts.content {
@@ -388,10 +396,33 @@ impl IdentityKey {
     }
 }
 
-/// SHA-256 over the canonical JSON of the result's header (its enrichments
-/// included) and body, in hex. Skipped and shed enrichers wrote nothing, so
-/// only the fields that were enriched take part.
+/// Record the digest an incomplete identity keys `result` on, as
+/// [`EvaluationResult::identity_digest`], while the result still holds its
+/// event.
+///
+/// Call it once enrichment has finished and before anything strips the
+/// event. It does nothing for a result whose `enrichment_status` is empty,
+/// or whose digest is already recorded.
+pub fn record_identity_digest(result: &mut EvaluationResult) {
+    if result.identity_digest.is_none() && !result.enrichment_status.is_empty() {
+        result.identity_digest = Some(digest_of(result));
+    }
+}
+
+/// The result's recorded [`EvaluationResult::identity_digest`], or else the
+/// digest of the result as it is now, in hex.
 fn content_digest(result: &EvaluationResult) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in result.identity_digest.unwrap_or_else(|| digest_of(result)) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// SHA-256 over the canonical JSON of the result's header (its enrichments
+/// included) and body (its event included, when retained). Skipped and shed
+/// enrichers wrote nothing, so only the fields that were enriched take part.
+fn digest_of(result: &EvaluationResult) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"rsigma.content.v1");
     for (tag, value) in [
@@ -402,11 +433,7 @@ fn content_digest(result: &EvaluationResult) -> String {
         canonical_json(&value.unwrap_or(Value::Null), &mut text);
         put(&mut hasher, tag, &text);
     }
-    let mut out = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hasher.finalize().into()
 }
 
 /// A tagged, length-prefixed field, so no field can run into the next.
@@ -677,6 +704,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -822,6 +850,39 @@ mod tests {
                 Some(key)
             );
         }
+    }
+
+    #[test]
+    fn identical_results_still_fold() {
+        let by = sels(&["rule", "enrichment.geo"]);
+        let fields = HashMap::from([(vec!["geo".to_string()], vec!["geoip".to_string()])]);
+        let shed = || {
+            let mut r = result(vec![("A", json!("x"))]);
+            r.enrichment_status.insert("geoip".to_string(), "shed");
+            if let ResultBody::Detection(d) = &mut r.body {
+                d.event = Some(json!({"User": "alice"}));
+            }
+            r
+        };
+        let key =
+            |r: &EvaluationResult| IdentityKey::dedup_named(&selector_names(&by), &by, r, &fields);
+        assert_eq!(key(&shed()), key(&shed()));
+
+        let (mut a, mut b) = (shed(), shed());
+        for r in [&mut a, &mut b] {
+            record_identity_digest(r);
+            assert!(r.identity_digest.is_some());
+            super::super::strip_event_payloads(r);
+        }
+        let (ka, kb) = (key(&a), key(&b));
+        assert!(ka.is_incomplete());
+        assert_eq!(ka, kb);
+        assert_eq!(ka.display_id(0), kb.display_id(0));
+        assert_eq!(
+            ka,
+            key(&shed()),
+            "the recorded digest is the digest of the unstripped result"
+        );
     }
 
     #[test]

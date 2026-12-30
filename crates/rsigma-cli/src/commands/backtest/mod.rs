@@ -14,7 +14,7 @@ pub(crate) mod expectations;
 mod report;
 
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -24,9 +24,14 @@ use clap::{ArgMatches, Args};
 use rsigma_eval::{CorrelationConfig, CorrelationEngine, Engine, EvaluationResult, Pipeline};
 use rsigma_parser::SigmaCollection;
 
+use super::corpus::{CorpusFile, CorpusKind, walk_dir};
 #[cfg(feature = "evtx")]
 use super::eval_stream::stream_evtx_events;
-use super::eval_stream::{CorrelationProcessor, DetectionProcessor, EventProcessor, stream_events};
+use super::eval_stream::{
+    CorrelationProcessor, DetectionProcessor, EventProcessor, LineInput, configure_detection_pool,
+    stream_events,
+};
+use super::evtx::{self, EvtxShape, NestedWarning, TimestampOrder};
 use crate::commands::reports::BacktestReport;
 use crate::config;
 use crate::exit_code;
@@ -61,6 +66,15 @@ pub(crate) struct BacktestArgs {
     /// Required unless supplied via `backtest.corpus` in the config file.
     #[arg(long = "corpus", value_name = "PATH")]
     pub corpus: Vec<PathBuf>,
+
+    #[cfg(feature = "evtx")]
+    #[command(flatten)]
+    pub evtx: evtx::EvtxArgs,
+
+    /// Worker threads for file detection and EVTX decoding (at least 1).
+    /// Defaults to RAYON_NUM_THREADS, then Rayon's default.
+    #[arg(long, value_name = "N")]
+    pub detect_threads: Option<std::num::NonZeroUsize>,
 
     /// Expectations YAML (per-rule fire-count assertions). Without it, backtest
     /// still runs and reports per-rule statistics; it just has nothing to diff.
@@ -247,6 +261,7 @@ fn overlay_backtest_config(
 /// Run the backtest. Returns the process exit code (0 pass, 1 findings,
 /// 2 rule error, 3 config error). Rule and config errors exit directly.
 pub(crate) fn cmd_backtest(args: BacktestArgs, ctx: OutputCtx) -> i32 {
+    configure_detection_pool(args.detect_threads);
     let finding_ocsf = args.finding_format.as_deref() == Some("ocsf");
     ctx.ensure_finding_ocsf_available("rule backtest", finding_ocsf);
     if args.ocsf_version.is_some() && !finding_ocsf {
@@ -384,16 +399,30 @@ fn run(
     let detection_engine =
         (!has_correlations).then(|| build_detection_engine(&collection, pipelines));
 
+    #[cfg(feature = "evtx")]
+    let shape = Some(args.evtx.evtx_shape);
+    #[cfg(not(feature = "evtx"))]
+    let shape: Option<EvtxShape> = None;
+    // All files use the same rules and pipelines. Check once at load time,
+    // even when the first file in a mixed corpus is not EVTX.
+    let mut warning_shape =
+        shape.filter(|_| corpus_files.iter().any(|cf| cf.kind == CorpusKind::Evtx));
     for cf in &corpus_files {
         acc.note_file();
         let events = if has_correlations {
-            let mut engine = build_correlation_engine(&collection, pipelines);
+            let input_shape = shape.filter(|_| cf.kind == CorpusKind::Evtx);
+            let mut engine = build_correlation_engine(&collection, pipelines, input_shape);
+            NestedWarning::default().check(warning_shape.take(), || {
+                evtx::correlation_uses_nested(&engine)
+            });
             let mut processor = CorrelationProcessor {
                 engine: &mut engine,
             };
             stream_corpus_file(cf, &mut processor, event_filter, args, &mut acc, findings)
         } else {
             let engine = detection_engine.as_ref().expect("detection engine built");
+            NestedWarning::default()
+                .check(warning_shape.take(), || evtx::detection_uses_nested(engine));
             let mut processor = DetectionProcessor { engine };
             stream_corpus_file(cf, &mut processor, event_filter, args, &mut acc, findings)
         };
@@ -461,7 +490,14 @@ fn stream_corpus_file<P: EventProcessor>(
         CorpusKind::Evtx => {
             #[cfg(feature = "evtx")]
             {
-                stream_evtx_events(&cf.path, event_filter, None, processor, &mut on_result)
+                stream_evtx_events(
+                    &cf.path,
+                    args.evtx.evtx_shape,
+                    event_filter,
+                    None,
+                    processor,
+                    &mut on_result,
+                )
             }
             #[cfg(not(feature = "evtx"))]
             {
@@ -485,7 +521,7 @@ fn stream_corpus_file<P: EventProcessor>(
                 }
             };
             stream_events(
-                BufReader::new(file),
+                LineInput::file(file),
                 event_filter,
                 format,
                 &args.syslog_tz,
@@ -513,12 +549,15 @@ fn build_detection_engine(collection: &SigmaCollection, pipelines: &[Pipeline]) 
 fn build_correlation_engine(
     collection: &SigmaCollection,
     pipelines: &[Pipeline],
+    shape: Option<EvtxShape>,
 ) -> CorrelationEngine {
     // Backtest counts fires per rule, including rules a correlation references.
-    let mut engine = CorrelationEngine::new(CorrelationConfig {
+    let mut config = CorrelationConfig {
         emit_detections: true,
         ..CorrelationConfig::default()
-    });
+    };
+    let timestamps = TimestampOrder::prepare(shape, &mut config);
+    let mut engine = CorrelationEngine::new(config);
     for p in pipelines {
         engine.add_pipeline(p.clone());
     }
@@ -526,44 +565,8 @@ fn build_correlation_engine(
         eprintln!("Error compiling rules: {e}");
         process::exit(exit_code::RULE_ERROR);
     }
+    timestamps.apply(engine.timestamp_fields_mut());
     engine
-}
-
-// ---------------------------------------------------------------------------
-// Corpus traversal
-// ---------------------------------------------------------------------------
-
-/// How a corpus file is parsed, decided by its extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CorpusKind {
-    /// `.ndjson` / `.jsonl`: forced JSON parsing.
-    Ndjson,
-    /// `.evtx`: the feature-gated Windows Event Log adapter.
-    Evtx,
-    /// Anything else: parsed through `--input-format`.
-    Other,
-}
-
-/// A discovered corpus file plus its report key (path relative to the
-/// `--corpus` root, with `/` separators for cross-platform stability).
-#[derive(Debug)]
-struct CorpusFile {
-    key: String,
-    path: PathBuf,
-    kind: CorpusKind,
-}
-
-fn classify(path: &Path) -> CorpusKind {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("ndjson" | "jsonl") => CorpusKind::Ndjson,
-        Some("evtx") => CorpusKind::Evtx,
-        _ => CorpusKind::Other,
-    }
 }
 
 /// `--findings` must not name a corpus input, a report output, or a file
@@ -607,43 +610,13 @@ fn collect_corpus_files(roots: &[PathBuf]) -> Result<Vec<CorpusFile>, String> {
             return Err(format!("corpus path not found: {}", root.display()));
         }
         if root.is_file() {
-            let key = root
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-            out.push(CorpusFile {
-                key,
-                kind: classify(root),
-                path: root.clone(),
-            });
+            out.push(CorpusFile::single(root));
         } else if root.is_dir() {
             walk_dir(root, &mut out)?;
         }
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(out)
-}
-
-fn walk_dir(root: &Path, out: &mut Vec<CorpusFile>) -> Result<(), String> {
-    let options = crate::walk_options().accept(rsigma_parser::walk::any_file);
-    let walk = rsigma_parser::walk::walk_files(root, &options)
-        .map_err(|e| format!("could not read corpus directory {}: {e}", root.display()))?;
-    for skipped in &walk.skipped {
-        eprintln!("Warning: {skipped}");
-    }
-    for file in walk.files {
-        let path = file.path;
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let key = rel
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        out.push(CorpusFile {
-            key,
-            kind: classify(&path),
-            path,
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -708,24 +681,19 @@ mod tests {
     }
 
     #[test]
-    fn classify_by_extension() {
-        assert_eq!(classify(Path::new("a.ndjson")), CorpusKind::Ndjson);
-        assert_eq!(classify(Path::new("a.jsonl")), CorpusKind::Ndjson);
-        assert_eq!(classify(Path::new("a.evtx")), CorpusKind::Evtx);
-        assert_eq!(classify(Path::new("a.log")), CorpusKind::Other);
-        assert_eq!(classify(Path::new("noext")), CorpusKind::Other);
-    }
-
-    #[test]
     fn corpus_walk_is_sorted_and_relative() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.ndjson"), "{}").unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub").join("a.ndjson"), "{}").unwrap();
 
-        let files = collect_corpus_files(&[dir.path().to_path_buf()]).unwrap();
+        let files = collect_corpus_files(&[
+            dir.path().to_path_buf(),
+            dir.path().join("sub").join("a.ndjson"),
+        ])
+        .unwrap();
         let keys: Vec<&str> = files.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, vec!["b.ndjson", "sub/a.ndjson"]);
+        assert_eq!(keys, vec!["a.ndjson", "b.ndjson", "sub/a.ndjson"]);
     }
 
     #[test]

@@ -75,7 +75,7 @@ pub(crate) struct LineEncoding<'a> {
 
 impl LineEncoding<'_> {
     /// The lines of `result` this sink writes, after the first `skip`.
-    fn lines(
+    pub(crate) fn lines(
         &self,
         result: &ProcessResult,
         ctx: Option<&DeliveryContext>,
@@ -630,6 +630,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 

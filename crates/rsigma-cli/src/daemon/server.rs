@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
+
+use super::DaemonExit;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -22,7 +24,7 @@ use rsigma_runtime::{
     RoutingSpec, RuntimeEngine, SchemaClassifier, SchemaObserver, Silence, SilenceError,
     SilenceRejection, SilenceRemoval, SilenceSpec, Sink, SinkFormat, StdinReadStatus, StdinSource,
     StdoutSink, build_alert_pipeline, build_risk_layer, load_alert_pipeline_file, load_risk_file,
-    load_schema_signatures, spawn_source, strip_auto_retained_event,
+    load_schema_signatures, record_identity_digest, spawn_source, strip_auto_retained_event,
 };
 
 use super::auth::AuthIdentity;
@@ -241,7 +243,7 @@ struct AppState {
     #[cfg(feature = "daemon-otlp")]
     otlp_budgets: super::otlp::OtlpBudgets,
     /// The daemon-wide source registry for API endpoints.
-    source_registry: Arc<rsigma_runtime::sources::registry::DaemonSourceRegistry>,
+    source_registry: Arc<ArcSwap<rsigma_runtime::sources::registry::DaemonSourceRegistry>>,
     /// Opt-in field observer. `Some` when the daemon was started with
     /// `--observe-fields`; the engine task records observed field keys
     /// and the `/api/v1/fields/*` handlers (Phase 4) consume snapshots.
@@ -281,6 +283,29 @@ struct AppState {
     audit: Option<Arc<super::audit::AuditLog>>,
     /// Indicator push API for `type: watchlist` sources.
     watchlists: super::watchlist_api::WatchlistApi,
+    /// Limits for API maintenance windows.
+    maintenance_limits: Arc<ArcSwap<MaintenanceLimits>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MaintenanceLimits {
+    max_duration: Option<Duration>,
+    max_windows: usize,
+    max_per_tenant: Option<usize>,
+}
+
+impl MaintenanceLimits {
+    fn new(file: Option<&crate::maintenance_file::MaintenanceFile>, quota: Option<usize>) -> Self {
+        Self {
+            max_duration: file.map_or(Some(rsigma_eval::DEFAULT_MAX_MAINTENANCE_DURATION), |f| {
+                f.max_duration
+            }),
+            max_windows: file.map_or(rsigma_eval::DEFAULT_MAX_MAINTENANCE_WINDOWS, |f| {
+                f.max_windows
+            }),
+            max_per_tenant: quota,
+        }
+    }
 }
 
 impl axum::extract::FromRef<AppState> for super::watchlist_api::WatchlistApi {
@@ -289,7 +314,28 @@ impl axum::extract::FromRef<AppState> for super::watchlist_api::WatchlistApi {
     }
 }
 
-#[derive(Clone)]
+/// How the daemon learns to shut down.
+pub enum ShutdownSource {
+    /// Install SIGINT/SIGTERM handlers.
+    Signals,
+    /// Wait for the host to signal shutdown.
+    External(tokio::sync::oneshot::Receiver<()>),
+}
+
+/// The running daemon's reload handle and bound API address, sent once it is
+/// ready.
+pub struct DaemonReady {
+    pub reload: tokio::sync::mpsc::Sender<()>,
+    pub api_addr: Option<std::net::SocketAddr>,
+}
+
+/// In-process channels an embedded daemon uses for `embedded://` input and
+/// output.
+pub struct EmbeddedChannels {
+    pub input: Option<tokio::sync::mpsc::Receiver<rsigma_runtime::EmbeddedEvent>>,
+    pub output: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+}
+
 pub struct DaemonConfig {
     pub rules_path: PathBuf,
     pub rulesets: Vec<rsigma_runtime::RulesetBinding>,
@@ -297,6 +343,10 @@ pub struct DaemonConfig {
     pub pipelines: Vec<Pipeline>,
     pub pipeline_paths: Vec<PathBuf>,
     pub corr_config: CorrelationConfig,
+    /// Input stall limit, when configured.
+    pub stall_after: Option<Duration>,
+    /// Static maintenance window file, when configured.
+    pub maintenance: Option<PathBuf>,
     /// Logical multi-tenancy settings.
     pub tenancy: super::tenancy::TenancySettings,
     /// Tenant bound to the single selected pull source.
@@ -307,12 +357,29 @@ pub struct DaemonConfig {
     /// Enrichers that read the event also turn retention on.
     pub include_event: bool,
     pub pretty: bool,
-    pub api_addr: super::listen::ListenAddr,
+    /// `None` serves no API, which only an embedded daemon does.
+    pub api_addr: Option<super::listen::ListenAddr>,
     /// Host validation, connection limits, and timeouts for the API listener.
     pub api_listener: ApiListenerSettings,
+    /// Spawned tasks report a fatal failure on the sender, and `run_daemon`
+    /// stops and returns the first one it receives. `None` creates the
+    /// channel.
+    pub fatal: Option<(
+        tokio::sync::mpsc::Sender<DaemonExit>,
+        tokio::sync::mpsc::Receiver<DaemonExit>,
+    )>,
+    /// How the daemon learns to shut down.
+    pub shutdown: ShutdownSource,
+    /// Sent once the engine has loaded, the API listener is bound, and the
+    /// event source and output sinks are running.
+    pub ready: Option<tokio::sync::oneshot::Sender<DaemonReady>>,
+    /// In-process channels for `embedded://` input and output.
+    pub embedded: Option<EmbeddedChannels>,
     pub event_filter: Arc<EventFilter>,
     pub state_db: Option<PathBuf>,
     pub state_save_interval: u64,
+    /// How long saved indicators of a removed watchlist stay archived.
+    pub watchlist_archive_max_age: Duration,
     pub input: String,
     pub stdin_mode: StdinMode,
     /// Limits on how far one OTLP logs request may expand into events.
@@ -425,6 +492,8 @@ pub struct DaemonConfig {
     /// pipeline-embedded `sources:` blocks. Collision-checked at
     /// construction time.
     pub source_registry: rsigma_runtime::sources::registry::DaemonSourceRegistry,
+    /// The `--source` files and directories a reload re-reads.
+    pub source_paths: Vec<PathBuf>,
     /// Effective live event-tap limits (`daemon.tap.*` + `--enable-tap`).
     pub tap: TapSettings,
     /// Effective live detection-tail limits (`daemon.tail.*` + `--enable-tail`).
@@ -542,7 +611,10 @@ fn applied_from_capture(processor: &LogProcessor, captured: &AppliedSources) -> 
     }
 }
 
-fn refresh_watchlist_caps(registry: &rsigma_runtime::WatchlistRegistry, processor: &LogProcessor) {
+pub(crate) fn refresh_watchlist_caps(
+    registry: &rsigma_runtime::WatchlistRegistry,
+    processor: &LogProcessor,
+) {
     let over = registry.apply_reference_limits(
         &referenced_source_ids(processor),
         rsigma_eval::MAX_PLACEHOLDER_COMBINATIONS,
@@ -613,7 +685,7 @@ fn watch_dir_for_file(path: &Path) -> PathBuf {
 fn checked_alert_pipeline(
     path: &Path,
     input: &super::tenancy::InputSubjects,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<AlertPipeline, String> {
     let pipeline = load_alert_pipeline_file(path)
         .and_then(|file| build_alert_pipeline(file, enrichment_fields))
@@ -629,7 +701,7 @@ fn checked_alert_pipeline(
 fn checked_risk_layer(
     path: &Path,
     input: &super::tenancy::InputSubjects,
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 ) -> Result<RiskLayer, String> {
     let layer = load_risk_file(path)
         .and_then(|file| build_risk_layer(file, enrichment_fields))
@@ -647,7 +719,7 @@ fn checked_risk_layer(
 /// enrichment pipeline, empty without one.
 fn enrichment_fields_of(
     swap: &ArcSwap<Option<Arc<EnrichmentPipeline>>>,
-) -> Arc<HashMap<Vec<String>, String>> {
+) -> Arc<HashMap<Vec<String>, Vec<String>>> {
     swap.load()
         .as_ref()
         .as_ref()
@@ -655,7 +727,21 @@ fn enrichment_fields_of(
         .unwrap_or_default()
 }
 
-pub async fn run_daemon(config: DaemonConfig) -> i32 {
+pub async fn run_daemon(mut config: DaemonConfig) -> Result<(), DaemonExit> {
+    if config.embedded.is_none() {
+        if config.input == "embedded://" {
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                "--input embedded:// is only available to embedded daemons",
+            ));
+        }
+        if config.output.iter().any(|output| output == "embedded://") {
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                "--output embedded:// is only available to embedded daemons",
+            ));
+        }
+    }
     let batch = config.runs_batch();
     let metrics = Arc::new(Metrics::new());
     let health = HealthState::new();
@@ -693,14 +779,20 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         Arc::new(std::sync::RwLock::new(RiskState::default()));
 
     // Open SQLite state store if configured
-    let state_store = config.state_db.as_ref().map(|path| {
-        let store = SqliteStateStore::open(path).unwrap_or_else(|e| {
-            tracing::error!(error = %e, path = %path.display(), "Failed to open state database");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        });
-        tracing::info!(path = %path.display(), "State database opened");
-        Arc::new(store)
-    });
+    let state_store = match config.state_db.as_ref() {
+        Some(path) => {
+            let store = SqliteStateStore::open(path).map_err(|e| {
+                tracing::error!(error = %e, path = %path.display(), "Failed to open state database");
+                DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to open state database: {e}"),
+                )
+            })?;
+            tracing::info!(path = %path.display(), "State database opened");
+            Some(Arc::new(store))
+        }
+        None => None,
+    };
 
     let mut engine = if config.rulesets.is_empty() {
         RuntimeEngine::new(
@@ -738,7 +830,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             config.schema_config.as_deref(),
             config.on_unknown.as_deref(),
             config.schema_partition_rules,
-        )));
+        )?));
         tracing::info!("Schema routing enabled");
     }
 
@@ -756,16 +848,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 tracing::info!("Logsource routing enabled");
             }
             Err(e) => {
-                eprintln!("Error in logsource routing options: {e}");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Error in logsource routing options: {e}"),
+                ));
             }
         }
     }
 
     // Set up dynamic source resolver if the registry has sources or any
     // pipeline references external sources.
-    let has_dynamic =
-        !config.source_registry.is_empty() || config.pipelines.iter().any(|p| p.is_dynamic());
+    let has_dynamic = !config.source_registry.is_empty()
+        || config.pipelines.iter().any(|p| p.is_dynamic())
+        || !config.source_paths.is_empty();
     let mut source_requests: Option<rsigma_runtime::RefreshRequests> = None;
     let mut source_results: Option<
         tokio::sync::watch::Receiver<Option<rsigma_runtime::RefreshResult>>,
@@ -773,6 +868,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let mut source_resolver_val: Option<Arc<super::instrumented_resolver::InstrumentedResolver>> =
         None;
+    let mut source_control: Option<rsigma_runtime::RefreshControl> = None;
 
     let declared_sources: Vec<_> = config
         .source_registry
@@ -799,15 +895,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     );
     super::watchlist_api::preregister_metrics(&metrics, &watchlist_ids);
     for source in &declared_sources {
-        let stix = match &source.source_type {
-            rsigma_eval::pipeline::sources::SourceType::Taxii { .. } => true,
-            rsigma_eval::pipeline::sources::SourceType::File { format, .. }
-            | rsigma_eval::pipeline::sources::SourceType::Http { format, .. } => {
-                *format == rsigma_eval::pipeline::sources::DataFormat::Stix
-            }
-            _ => false,
-        };
-        if stix {
+        if super::source_reload::declares_stix(source) {
             metrics.register_stix_source(&source.id);
         }
     }
@@ -818,6 +906,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             &watchlist_ids,
             &metrics,
             config.state_restore_mode == StateRestoreMode::ForceClear,
+            config.watchlist_archive_max_age,
         )
         .await;
     }
@@ -830,8 +919,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         instrumented.set_nats_config(config.nats_config.clone());
         if let Err(err) = instrumented.prepare_taxii(&declared_sources) {
             tracing::error!(error = %err, "Failed to prepare TAXII sources");
-            eprintln!("Error preparing TAXII sources: {err}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Error preparing TAXII sources: {err}"),
+            ));
         }
         let instrumented = Arc::new(instrumented);
         source_resolver_val = Some(instrumented.clone());
@@ -852,7 +943,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         // Resolve dynamic sources at startup (blocks on required sources)
         if let Err(e) = engine.resolve_dynamic_pipelines().await {
             tracing::error!(error = %e, "Failed to resolve required dynamic sources at startup");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::logged(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Failed to resolve required dynamic sources at startup: {e}"),
+            ));
         }
 
         // Resolve external (registry-only) sources at startup
@@ -878,7 +972,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to resolve required external sources at startup");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to resolve required external sources at startup: {e}"),
+                    ));
                 }
             }
         }
@@ -892,18 +989,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             .cloned()
             .collect();
 
-        if !all_sources.is_empty() {
+        if !all_sources.is_empty() || !config.source_paths.is_empty() {
             let scheduler = rsigma_runtime::sources::refresh::RefreshScheduler::new();
+            source_control = Some(scheduler.control());
             source_results = Some(scheduler.result_receiver());
             source_requests = Some(scheduler.requests());
-            if !watchlist_ids.is_empty() {
-                super::watchlist_api::spawn_sweeper(
-                    watchlist_registry.clone(),
-                    source_requests.clone(),
-                    metrics.clone(),
-                    state_store.clone(),
-                );
-            }
+            super::watchlist_api::spawn_sweeper(
+                watchlist_registry.clone(),
+                source_requests.clone(),
+                metrics.clone(),
+                state_store.clone(),
+                config.watchlist_archive_max_age,
+            );
 
             // Spawn NATS control subject listener for remote re-resolution triggers
             #[cfg(feature = "daemon-nats")]
@@ -955,6 +1052,49 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     let processor = Arc::new(LogProcessor::new(engine, metrics.clone()));
     processor.set_tenant_allowlist(config.tenancy.metrics_tenant_allowlist.clone());
+    let maintenance_file = match config.maintenance.as_deref() {
+        Some(path) => Some(
+            crate::maintenance_file::load_maintenance_file(path)
+                .map_err(|e| DaemonExit::new(crate::exit_code::CONFIG_ERROR, e))?,
+        ),
+        None => None,
+    };
+    if let Some(file) = &maintenance_file {
+        processor.set_static_maintenance_windows(file.windows.clone());
+    }
+    let maintenance_limits = Arc::new(ArcSwap::from_pointee(MaintenanceLimits::new(
+        maintenance_file.as_ref(),
+        config.tenancy.quotas.maintenance,
+    )));
+    if let Some(limit) = config.stall_after {
+        processor.set_stall_after(Some(limit));
+        let mut watched = Vec::new();
+        if !config.tenancy.enabled {
+            watched.push(None);
+        }
+        if let Some(tenant) = &config.input_tenant {
+            watched.push(Some(tenant.clone()));
+        }
+        watched.extend(
+            config
+                .nats_tenants
+                .iter()
+                .map(|binding| Some(binding.tenant.clone())),
+        );
+        if let Some(auth) = &config.api_auth {
+            watched.extend(auth.bound_tenants().into_iter().map(Some));
+        }
+        watched.sort();
+        watched.dedup();
+        processor.set_watched_tenants(watched);
+    }
+    if config.state_restore_mode != StateRestoreMode::ForceClear
+        && let Some(store) = state_store.as_ref()
+        && let Ok(Some(json)) = store.load_input_stalls().await
+        && let Ok(records) = serde_json::from_str::<Vec<rsigma_runtime::StallRecord>>(&json)
+    {
+        processor.restore_stalls(records);
+    }
     for tenant in &config.tenancy.metrics_tenant_allowlist {
         metrics.register_tenant(tenant.as_str());
     }
@@ -997,7 +1137,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             } else {
                 crate::exit_code::CONFIG_ERROR
             };
-            std::process::exit(code);
+            return Err(DaemonExit::logged(
+                code,
+                format!("Failed to load initial rules: {e}"),
+            ));
         }
     }
 
@@ -1014,19 +1157,77 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // restores; the correlation block below refines this for the NATS
     // backward-replay case. The alert-pipeline restore reuses the decision.
     let mut restore_state = config.state_restore_mode != StateRestoreMode::ForceClear;
+    // The stored positions the restored correlation state covers. The acked
+    // positions start from them, so a stream that acks nothing before the next
+    // save keeps its position instead of losing it.
+    let mut seed_position: Option<SourcePosition> = None;
+    let mut seed_stream_positions: BTreeMap<String, SourcePosition> = BTreeMap::new();
     if let Some(ref store) = state_store {
         match store.load().await {
             Ok(Some((snapshot, stored_position))) => {
-                let should_restore = decide_state_restore(
-                    config.state_restore_mode,
-                    stored_position,
-                    #[cfg(feature = "daemon-nats")]
-                    &config.replay_policy,
+                // With one stream per tenant (`nats_tenants`), each tenant is
+                // decided against its own stream's stored position and its own
+                // replay start: the streams number their messages apart.
+                #[cfg(feature = "daemon-nats")]
+                let (should_restore, cleared, streams) = if config.nats_tenants.is_empty() {
+                    let restore = decide_state_restore(
+                        config.state_restore_mode,
+                        stored_position,
+                        &config.replay_policy,
+                    );
+                    (restore, Vec::new(), BTreeMap::new())
+                } else {
+                    let mut stored = store.load_stream_positions().await.unwrap_or_else(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "Stored stream positions could not be read; deciding each tenant without one"
+                        );
+                        BTreeMap::new()
+                    });
+                    single_stream_fallback(&config.nats_tenants, &mut stored, stored_position);
+                    let cleared = tenants_not_restored(
+                        config.state_restore_mode,
+                        &config.nats_tenants,
+                        &stored,
+                        &config.replay_policy,
+                    );
+                    let streams =
+                        restored_stream_positions(&config.nats_tenants, &cleared, &stored);
+                    (cleared.len() < config.nats_tenants.len(), cleared, streams)
+                };
+                #[cfg(not(feature = "daemon-nats"))]
+                let (should_restore, cleared, streams) = (
+                    decide_state_restore(config.state_restore_mode, stored_position),
+                    Vec::<TenantId>::new(),
+                    BTreeMap::new(),
                 );
-                restore_state = should_restore;
+                #[cfg(feature = "daemon-nats")]
+                let snapshot = if should_restore && !cleared.is_empty() {
+                    let mut snapshot = snapshot;
+                    without_tenants(&mut snapshot, &cleared);
+                    let names: Vec<&str> = cleared.iter().map(TenantId::as_str).collect();
+                    tracing::info!(
+                        tenants = %names.join(","),
+                        "Correlation state of these tenants cleared, the other tenants' restored; alert-pipeline, risk, and disposition state start fresh"
+                    );
+                    snapshot
+                } else {
+                    snapshot
+                };
+                // Alert-pipeline, risk, and disposition state are restored only
+                // when every tenant's correlation state is.
+                restore_state = should_restore && cleared.is_empty();
                 if should_restore {
                     let stats = processor.import_state_detailed(&snapshot);
                     if let Some(stats) = &stats {
+                        // The acked positions start from the stored ones this
+                        // state covers: the global one only when every
+                        // tenant's state was restored, as a cleared tenant's
+                        // no longer covers its stream's old position.
+                        seed_stream_positions = streams;
+                        if cleared.is_empty() {
+                            seed_position = stored_position;
+                        }
                         if stats.discarded_untenanted > 0 || stats.discarded_tenanted > 0 {
                             tracing::warn!(
                                 untenanted = stats.discarded_untenanted,
@@ -1046,13 +1247,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         );
                     } else {
                         if batch {
-                            batch::exit_unrestorable(
+                            return Err(batch::unrestorable(
                                 "correlation",
                                 &format!(
                                     "snapshot version {} is not supported, or its ruleset layout does not match the loaded rules",
                                     snapshot.version
                                 ),
-                            );
+                            ));
                         }
                         tracing::warn!(
                             snapshot_version = snapshot.version,
@@ -1071,7 +1272,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // A --clear-state run never attempts a restore, so an
                 // unreadable snapshot is not a failure there.
                 if batch && restore_state {
-                    batch::exit_unrestorable("correlation", &e);
+                    return Err(batch::unrestorable("correlation", &e));
                 }
                 tracing::warn!(error = %e, "Failed to load state from database, starting fresh");
             }
@@ -1085,32 +1286,40 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // cleanly because no I/O has started yet.
     let initial_source_cache = source_resolver_val.as_ref().map(|r| r.arc_cache());
     #[cfg(feature = "stix-enrich")]
-    let stix_fs_store: Option<std::sync::Arc<rstix::store::FsStore>> = config
+    let stix_fs_store: Option<std::sync::Arc<rstix::store::FsStore>> = match config
         .stix_store_path
         .as_ref()
-        .map(|path| {
-            let parse_options = rstix::model::ParseOptions::default()
-                .allow_custom(config.stix_store_allow_custom);
+    {
+        Some(path) => {
+            let parse_options =
+                rstix::model::ParseOptions::default().allow_custom(config.stix_store_allow_custom);
             match rstix::store::FsStore::open_with_parse_options(path, parse_options) {
-            Ok(store) => {
-                let report = store.load_report();
-                warn_skipped_stix_files(&report);
-                tracing::info!(
-                    path = %path.display(),
-                    versions = report.versions_loaded,
-                    skipped = report.skipped.len(),
-                    "STIX store opened for enrichment"
-                );
-                std::sync::Arc::new(store)
+                Ok(store) => {
+                    let report = store.load_report();
+                    warn_skipped_stix_files(&report);
+                    tracing::info!(
+                        path = %path.display(),
+                        versions = report.versions_loaded,
+                        skipped = report.skipped.len(),
+                        "STIX store opened for enrichment"
+                    );
+                    Some(std::sync::Arc::new(store))
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, path = %path.display(), "Failed to open STIX store");
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to open STIX store: {e}"),
+                    ));
+                }
             }
-            Err(e) => {
-                tracing::error!(error = %e, path = %path.display(), "Failed to open STIX store");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            }
-            }
-        });
+        }
+        None => None,
+    };
+    let mut startup_enricher_lookups = std::collections::BTreeMap::new();
     if let Some(path) = config.enrichers_path.as_ref() {
         match super::enrichment::load_enrichers_file(path).and_then(|file| {
+            let lookups = file.lookup_sources();
             super::enrichment::build_enrichers_full(
                 file,
                 super::enrichment::EnricherResources {
@@ -1122,8 +1331,19 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 },
                 enrichment_metrics.clone(),
             )
+            .map(|pipeline| (lookups, pipeline))
         }) {
-            Ok(p) => {
+            Ok((lookups, p)) => {
+                for (source_id, enrichers) in &lookups {
+                    if config.source_registry.get(source_id).is_none() {
+                        tracing::warn!(
+                            source_id,
+                            enrichers = ?enrichers,
+                            "lookup enricher names a source that is not declared; it misses until the source is declared"
+                        );
+                    }
+                }
+                startup_enricher_lookups = lookups;
                 tracing::info!(
                     enrichers = p.len(),
                     path = %path.display(),
@@ -1134,7 +1354,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build enrichment pipeline");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build enrichment pipeline: {e}"),
+                ));
             }
         }
     }
@@ -1154,6 +1377,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     state
                         .silences
                         .set_static(pipeline.static_silences().to_vec());
+                    state.set_enrichment_fields(enrichment_fields.clone());
                 }
                 // Restore persisted alert-pipeline state (unless --clear-state),
                 // pruning entries past their window at boot.
@@ -1204,10 +1428,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                                 tracing::info!("Alert-pipeline state restored from database");
                             } else {
                                 if batch {
-                                    batch::exit_unrestorable(
+                                    return Err(batch::unrestorable(
                                         "alert_pipeline",
                                         &format!("snapshot version {version} is not supported"),
-                                    );
+                                    ));
                                 }
                                 tracing::warn!(
                                     "Incompatible alert-pipeline snapshot version, starting fresh"
@@ -1217,7 +1441,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         Ok(None) => {}
                         Err(e) => {
                             if batch {
-                                batch::exit_unrestorable("alert_pipeline", &e);
+                                return Err(batch::unrestorable("alert_pipeline", &e));
                             }
                             tracing::warn!(error = %e, "Failed to load alert-pipeline state");
                         }
@@ -1227,18 +1451,27 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     && let Some(err) = pipeline.capture_incompatibility()
                 {
                     tracing::error!(error = %err, "Capture requires a compatible group_by alert pipeline");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Capture requires a compatible group_by alert pipeline: {err}"),
+                    ));
                 }
                 alert_pipeline_swap.store(Arc::new(Some(Arc::new(pipeline))));
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build alert pipeline");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build alert pipeline: {e}"),
+                ));
             }
         }
     } else if config.capture.enabled {
         tracing::error!("Capture requires --alert-pipeline with group.mode: group_by");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            "Capture requires --alert-pipeline with group.mode: group_by",
+        ));
     }
 
     let capture_ring: Option<Arc<std::sync::Mutex<CaptureRing>>> =
@@ -1271,7 +1504,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 Ok(spool) => Some(spool),
                 Err(e) => {
                     tracing::error!(error = %e, "Failed to initialize capture spool");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to initialize capture spool: {e}"),
+                    ));
                 }
             }
         }
@@ -1325,10 +1561,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                                 tracing::info!("Risk state restored from database");
                             } else {
                                 if batch {
-                                    batch::exit_unrestorable(
+                                    return Err(batch::unrestorable(
                                         "risk",
                                         &format!("snapshot version {version} is not supported"),
-                                    );
+                                    ));
                                 }
                                 tracing::warn!(
                                     "Incompatible risk snapshot version, starting fresh"
@@ -1338,7 +1574,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         Ok(None) => {}
                         Err(e) => {
                             if batch {
-                                batch::exit_unrestorable("risk", &e);
+                                return Err(batch::unrestorable("risk", &e));
                             }
                             tracing::warn!(error = %e, "Failed to load risk state");
                         }
@@ -1348,7 +1584,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to build risk layer");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to build risk layer: {e}"),
+                ));
             }
         }
     }
@@ -1409,9 +1648,23 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     {
         watched.push((watch_dir_for_file(path), false));
     }
+    for path in &config.source_paths {
+        if path.is_dir() {
+            watched.push((path.clone(), false));
+        } else {
+            watched.push((watch_dir_for_file(path), false));
+        }
+    }
+    if let Some(path) = &config.dispositions.source {
+        watched.push((watch_dir_for_file(path), false));
+    }
     watched.sort();
     watched.dedup();
-    let _watcher = reload::spawn_file_watcher(&watched, reload_tx.clone());
+    let _watcher = reload::spawn_file_watcher(
+        &watched,
+        rsigma_runtime::rule_document_targets(&rule_source),
+        reload_tx.clone(),
+    );
 
     let start_time = Instant::now();
 
@@ -1540,10 +1793,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         tracing::info!("Disposition state restored from database");
                     } else {
                         if batch {
-                            batch::exit_unrestorable(
+                            return Err(batch::unrestorable(
                                 "dispositions",
                                 &format!("snapshot version {version} is not supported"),
-                            );
+                            ));
                         }
                         tracing::warn!("Incompatible disposition snapshot version, starting fresh");
                     }
@@ -1551,7 +1804,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 Ok(None) => {}
                 Err(e) => {
                     if batch {
-                        batch::exit_unrestorable("dispositions", &e);
+                        return Err(batch::unrestorable("dispositions", &e));
                     }
                     tracing::warn!(error = %e, "Failed to load disposition state");
                 }
@@ -1590,7 +1843,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         path = %src_path.display(),
                         "Failed to load disposition source"
                     );
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to load disposition source: {e}"),
+                    ));
                 }
             }
         }
@@ -1608,7 +1864,8 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             .expect("audit enabled without state db");
         let sink = if let Some(ref spec) = config.audit.sink {
             let spec = super::audit::audit_sink_spec(spec);
-            let (sink, _on_full) = build_sink(&spec, config.pretty, SinkRole::Audit, &config).await;
+            let (sink, _on_full) =
+                build_sink(&spec, config.pretty, SinkRole::Audit, &config).await?;
             Some(sink)
         } else {
             None
@@ -1633,8 +1890,24 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     };
     let audit_for_save = audit_log.clone();
 
-    let source_registry = Arc::new(config.source_registry.clone());
+    let source_registry = Arc::new(ArcSwap::from_pointee(config.source_registry.clone()));
     let reload_watchlists = watchlist_registry.clone();
+    let source_reloader = match (source_control, source_resolver_val.clone()) {
+        (Some(control), Some(resolver)) if !config.source_paths.is_empty() => {
+            Some(Arc::new(super::source_reload::SourceReloader::new(
+                config.source_paths.clone(),
+                crate::follow_external_links(),
+                source_registry.clone(),
+                resolver,
+                control,
+                source_requests.clone().unwrap_or_default(),
+                reload_watchlists.clone(),
+                metrics.clone(),
+                state_store.clone(),
+            )))
+        }
+        _ => None,
+    };
     let mut watchlists = super::watchlist_api::WatchlistApi::new(
         watchlist_registry,
         source_registry.clone(),
@@ -1667,7 +1940,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         otlp_limits: config.otlp_limits,
         #[cfg(feature = "daemon-otlp")]
         otlp_budgets: otlp_budgets.clone(),
-        source_registry,
+        source_registry: source_registry.clone(),
         field_observer: field_observer.clone(),
         schema_observer: schema_observer.clone(),
         tap: tap.clone(),
@@ -1680,6 +1953,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         disposition_state,
         audit: audit_log,
         watchlists: watchlists.clone(),
+        maintenance_limits: maintenance_limits.clone(),
     };
 
     let silence_routes =
@@ -1700,6 +1974,13 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         .route("/api/v1/incidents/{id}", get(get_incident))
         .route("/api/v1/incidents/{id}/bundle", get(get_incident_bundle))
         .route("/api/v1/risk", get(list_risk_entities))
+        .route(
+            "/api/v1/maintenance",
+            get(list_maintenance).post(create_maintenance).layer(
+                axum::extract::DefaultBodyLimit::max(rsigma_eval::MAX_MAINTENANCE_REQUEST_BYTES),
+            ),
+        )
+        .route("/api/v1/maintenance/{id}", delete(delete_maintenance))
         .route("/api/v1/silences", silence_routes)
         .route("/api/v1/silences/{id}", delete(delete_silence))
         .route(
@@ -1777,31 +2058,36 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     #[cfg(unix)]
     let mut _uds_guard: Option<rsigma_runtime::UnixSocketGuard> = None;
     let (bound, actual_addr) = match &config.api_addr {
-        ListenAddr::Tcp(addr) => {
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::error!(addr = %addr, error = %e, "Failed to bind API server");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
-                });
+        None => (None, None),
+        Some(ListenAddr::Tcp(addr)) => {
+            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+                tracing::error!(addr = %addr, error = %e, "Failed to bind API server");
+                DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to bind API server at {addr}: {e}"),
+                )
+            })?;
             let actual = listener
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| addr.to_string());
-            (BoundListener::Tcp(listener), actual)
+            (Some(BoundListener::Tcp(listener)), Some(actual))
         }
         #[cfg(unix)]
-        ListenAddr::Unix(path) => {
+        Some(ListenAddr::Unix(path)) => {
             let (listener, guard) = rsigma_runtime::bind_unix_listener(path)
                 .await
-                .unwrap_or_else(|e| {
+                .map_err(|e| {
                     tracing::error!(path = %path.display(), error = %e, "Failed to bind API server unix socket");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
-                });
+                    DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to bind API server unix socket '{}': {e}", path.display()),
+                    )
+                })?;
             _uds_guard = Some(guard);
             (
-                BoundListener::Unix(listener),
-                format!("unix://{}", path.display()),
+                Some(BoundListener::Unix(listener)),
+                Some(format!("unix://{}", path.display())),
             )
         }
     };
@@ -1817,19 +2103,26 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // before any client can observe the daemon as ready. The same streams
     // are moved into the serve task below, so a signal delivered during the
     // remaining setup is coalesced and still triggers a clean drain.
-    let shutdown_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-            let sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-            Box::pin(shutdown_signal(sigint, sigterm))
-        }
-        #[cfg(not(unix))]
-        {
-            Box::pin(shutdown_signal())
-        }
-    };
+    let external_shutdown = matches!(config.shutdown, ShutdownSource::External(_));
+    let shutdown_fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        match std::mem::replace(&mut config.shutdown, ShutdownSource::Signals) {
+            ShutdownSource::External(receiver) => Box::pin(async move {
+                let _ = receiver.await;
+            }),
+            ShutdownSource::Signals => {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let sigint = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+                    let sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+                    Box::pin(shutdown_signal(sigint, sigterm))
+                }
+                #[cfg(not(unix))]
+                {
+                    Box::pin(shutdown_signal())
+                }
+            }
+        };
 
     #[cfg(feature = "daemon-otlp")]
     let otlp_routes = {
@@ -1862,42 +2155,57 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         warn_if_cert_expiring_soon(state.expiry_unix.load(Ordering::Relaxed));
     }
 
-    #[cfg(feature = "daemon-otlp")]
-    if tls_enabled {
-        tracing::info!(addr = %actual_addr, "API server listening (HTTPS, HTTP/2 + gRPC)");
-    } else {
-        tracing::info!(addr = %actual_addr, "API server listening (HTTP/2 + gRPC)");
-    }
-    #[cfg(not(feature = "daemon-otlp"))]
-    if tls_enabled {
-        tracing::info!(addr = %actual_addr, "API server listening (HTTPS)");
-    } else {
-        tracing::info!(addr = %actual_addr, "API server listening");
+    if let Some(actual_addr) = &actual_addr {
+        #[cfg(feature = "daemon-otlp")]
+        if tls_enabled {
+            tracing::info!(addr = %actual_addr, "API server listening (HTTPS, HTTP/2 + gRPC)");
+        } else {
+            tracing::info!(addr = %actual_addr, "API server listening (HTTP/2 + gRPC)");
+        }
+        #[cfg(not(feature = "daemon-otlp"))]
+        if tls_enabled {
+            tracing::info!(addr = %actual_addr, "API server listening (HTTPS)");
+        } else {
+            tracing::info!(addr = %actual_addr, "API server listening");
+        }
     }
 
     // Spawn SIGHUP listener (Unix-only; routes the signal into the
     // same `reload_tx` channel the file watcher and HTTP endpoint
-    // use, so every reload trigger funnels through one task).
-    let sighup_reload_tx = reload_tx.clone();
-    let sighup_sources = source_requests.clone();
-    tokio::spawn(async move {
-        reload::sighup_listener(sighup_reload_tx, sighup_sources).await;
-    });
+    // use, so every reload trigger funnels through one task). An embedded
+    // daemon leaves signal handling to its host.
+    if !external_shutdown {
+        let sighup_reload_tx = reload_tx.clone();
+        let sighup_sources = source_requests.clone();
+        tokio::spawn(async move {
+            reload::sighup_listener(sighup_reload_tx, sighup_sources).await;
+        });
+    }
 
     // Spawn reload handler — uses LogProcessor::reload_rules for atomic hot-reload.
     // Also re-reads enricher config and (when `daemon-tls` is built in) the TLS
     // certificate / key so a single `POST /api/v1/reload`, SIGHUP, or file-watcher
     // event rotates every hot-reloadable component in one debounced pass.
     let reload_processor = processor.clone();
+    let reload_maintenance_path = config.maintenance.clone();
+    let reload_maintenance_limits = maintenance_limits.clone();
+    let reload_maintenance_quota = config.tenancy.quotas.maintenance;
     let reload_metrics = metrics.clone();
     let reload_health = health.clone();
     let reload_enrichment_swap = enrichment_swap.clone();
     let reload_enrichers_path = config.enrichers_path.clone();
+    let mut reload_enricher_lookups = startup_enricher_lookups;
+    let reload_source_registry = source_registry.clone();
     let reload_base_include_event = config.include_event;
     let reload_enrichment_metrics = enrichment_metrics.clone();
     let reload_source_cache = initial_source_cache.clone();
     let reload_applied = applied_sources.clone();
     let reload_source_requests = source_requests.clone();
+    let reload_source_reloader = source_reloader.clone();
+    let reload_dispositions = disposition_state_for_save.clone();
+    let reload_dispositions_source = config.dispositions.source.clone();
+    #[cfg(feature = "daemon-nats")]
+    let reload_nats_config = config.nats_config.clone();
     #[cfg(feature = "stix-enrich")]
     let reload_stix_fs_store = stix_fs_store.clone();
     let reload_alert_pipeline_swap = alert_pipeline_swap.clone();
@@ -1980,16 +2288,122 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             tracing::info!("Reloading rules and pipelines...");
             let captured = seed_applied(&reload_processor, reload_source_cache.as_deref());
 
+            // Load and build the candidate enrichers pipeline before the
+            // source change, so its lookup enrichers can decide whether a
+            // source may be removed. The swap happens after the rules step.
+            let mut candidate_enrichers: Option<EnrichmentPipeline> = None;
+            let mut candidate_lookups = reload_enricher_lookups.clone();
+            if let Some(path) = reload_enrichers_path.as_deref() {
+                #[cfg(feature = "stix-enrich")]
+                if let Some(store) = reload_stix_fs_store.clone() {
+                    let reloaded =
+                        match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
+                            Ok(reloaded) => reloaded,
+                            Err(err) if err.is_panic() => {
+                                std::panic::resume_unwind(err.into_panic())
+                            }
+                            Err(_) => continue,
+                        };
+                    match reloaded {
+                        Ok(report) => warn_skipped_stix_files(&report),
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                "Failed to reload STIX store from disk; keeping previous enrichment index"
+                            );
+                            reload_metrics.reloads_failed.inc();
+                        }
+                    }
+                }
+                match super::enrichment::load_enrichers_file(path) {
+                    Ok(file) => {
+                        let lookups = file.lookup_sources();
+                        match super::enrichment::build_enrichers_full(
+                            file,
+                            super::enrichment::EnricherResources {
+                                source_cache: reload_source_cache.clone(),
+                                #[cfg(feature = "stix-enrich")]
+                                stix_store: reload_stix_fs_store.clone().map(|store| {
+                                    store as std::sync::Arc<dyn rstix::store::StixStore>
+                                }),
+                            },
+                            reload_enrichment_metrics.clone(),
+                        ) {
+                            Ok(pipeline) => {
+                                candidate_lookups = lookups;
+                                candidate_enrichers = Some(pipeline);
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    error = %e,
+                                    path = %path.display(),
+                                    "Failed to reload enrichers config; keeping previous pipeline"
+                                );
+                                reload_metrics.reloads_failed.inc();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            path = %path.display(),
+                            "Failed to reload enrichers config; keeping previous pipeline"
+                        );
+                        reload_metrics.reloads_failed.inc();
+                    }
+                }
+            }
+
+            // Stage the maintenance file for whichever rebuild follows; a
+            // failed rebuild leaves the running engine's windows unchanged.
+            if let Some(path) = reload_maintenance_path.as_deref() {
+                match crate::maintenance_file::load_maintenance_file(path) {
+                    Ok(file) => {
+                        reload_maintenance_limits.store(Arc::new(MaintenanceLimits::new(
+                            Some(&file),
+                            reload_maintenance_quota,
+                        )));
+                        reload_processor.stage_static_maintenance_windows(file.windows);
+                    }
+                    Err(error) => tracing::warn!(
+                        error = %error,
+                        "Maintenance file reload failed; keeping the previous windows"
+                    ),
+                }
+            }
+            // Apply a changed source declaration first. A rejected change
+            // keeps the running sources, and the rules-only path below still
+            // applies rule edits against them.
+            let source_outcome = match &reload_source_reloader {
+                Some(reloader) => {
+                    Some(reloader.reload(&reload_processor, &candidate_lookups).await)
+                }
+                None => None,
+            };
             // With a refresh scheduler, sources are re-fetched in the
             // background and their new values trigger a rebuild, so a source
             // that does not answer cannot hold the reload.
-            let reloaded = match &reload_source_requests {
-                Some(requests) => {
-                    let reloaded = reload_processor.rebuild_from_sources();
-                    requests.request_all();
-                    reloaded
+            let reloaded = match source_outcome {
+                Some(super::source_reload::SourceReloadOutcome::Applied { stats, diff }) => {
+                    tracing::debug!(
+                        added = diff.added.len(),
+                        removed = diff.removed.len(),
+                        changed = diff.changed.len(),
+                        "Applied source change"
+                    );
+                    if let Some(requests) = &reload_source_requests {
+                        requests.request_all();
+                    }
+                    Ok(stats)
                 }
-                None => reload_processor.reload_rules(),
+                _ => match &reload_source_requests {
+                    Some(requests) => {
+                        let reloaded = reload_processor.rebuild_from_sources();
+                        requests.request_all();
+                        reloaded
+                    }
+                    None => reload_processor.reload_rules(),
+                },
             };
             match reloaded {
                 Ok(stats) => {
@@ -2032,77 +2446,101 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
             }
 
-            // Reload enrichers. Failures here log + bump
-            // `reloads_failed` and leave the previous pipeline in place
-            // so a typo in the enrichers config doesn't take down
-            // detection enrichment in production.
-            if let Some(path) = reload_enrichers_path.as_deref() {
-                #[cfg(feature = "stix-enrich")]
-                if let Some(store) = reload_stix_fs_store.clone() {
-                    let reloaded =
-                        match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
-                            Ok(reloaded) => reloaded,
-                            Err(err) if err.is_panic() => {
-                                std::panic::resume_unwind(err.into_panic())
+            // Re-read the dispositions pull source. A load or prepare error
+            // keeps the running subscription, so a broken file does not stop
+            // disposition ingestion.
+            if let Some(state) = &reload_dispositions
+                && let Some(path) = reload_dispositions_source.as_deref()
+            {
+                match rsigma_runtime::sources::registry::load_external_sources_with(
+                    std::slice::from_ref(&path.to_path_buf()),
+                    crate::follow_external_links(),
+                ) {
+                    Ok(loaded) => {
+                        let sources: Vec<_> =
+                            loaded.into_iter().map(|(source, _)| source).collect();
+                        #[cfg_attr(not(feature = "daemon-nats"), allow(unused_mut))]
+                        let mut resolver = rsigma_runtime::DefaultSourceResolver::new();
+                        #[cfg(feature = "daemon-nats")]
+                        resolver.set_nats_config(reload_nats_config.clone());
+                        match state.reload_source(sources, resolver).await {
+                            Ok(true) => tracing::info!("Disposition pull source reloaded"),
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::error!(
+                                    error = %e,
+                                    path = %path.display(),
+                                    "Failed to reload disposition pull source; keeping the running one"
+                                );
+                                reload_metrics.reloads_failed.inc();
                             }
-                            Err(_) => continue,
-                        };
-                    match reloaded {
-                        Ok(report) => warn_skipped_stix_files(&report),
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                "Failed to reload STIX store from disk; keeping previous enrichment index"
-                            );
-                            reload_metrics.reloads_failed.inc();
                         }
                     }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            path = %path.display(),
+                            "Failed to load disposition pull source; keeping the running one"
+                        );
+                        reload_metrics.reloads_failed.inc();
+                    }
                 }
-                match super::enrichment::load_enrichers_file(path).and_then(|file| {
-                    super::enrichment::build_enrichers_full(
-                        file,
-                        super::enrichment::EnricherResources {
-                            source_cache: reload_source_cache.clone(),
-                            #[cfg(feature = "stix-enrich")]
-                            stix_store: reload_stix_fs_store
-                                .clone()
-                                .map(|store| store as std::sync::Arc<dyn rstix::store::StixStore>),
-                        },
-                        reload_enrichment_metrics.clone(),
-                    )
-                }) {
-                    Ok(new_pipeline) => {
-                        let prev_count = reload_enrichment_swap
-                            .load()
-                            .as_ref()
-                            .as_ref()
-                            .map(|p| p.len())
-                            .unwrap_or(0);
-                        let new_count = new_pipeline.len();
-                        // Retain before the new enrichers can read the event,
-                        // and stop only once the old ones are gone.
-                        let retain = reload_base_include_event || new_pipeline.needs_event();
-                        if retain {
-                            apply_event_retention(&reload_processor, true);
-                        }
-                        reload_enrichment_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
-                        if !retain {
-                            apply_event_retention(&reload_processor, false);
-                        }
+            }
+
+            // Swap the candidate enrichers only when every lookup names a
+            // declared source. An undeclared ID the running pipeline already
+            // named (warned at startup) only warns again, so a config that
+            // was allowed to start does not fail every later reload.
+            if let Some(new_pipeline) = candidate_enrichers {
+                let registry = reload_source_registry.load();
+                let mut undeclared = Vec::new();
+                for (source_id, enrichers) in &candidate_lookups {
+                    if registry.get(source_id).is_some() {
+                        continue;
+                    }
+                    if reload_enricher_lookups.contains_key(source_id) {
+                        tracing::warn!(
+                            source_id,
+                            enrichers = ?enrichers,
+                            "lookup enricher names a source that is not declared; it misses until the source is declared"
+                        );
+                    } else {
+                        undeclared.push((source_id.clone(), enrichers.clone()));
+                    }
+                }
+                if let Some((source_id, enrichers)) = undeclared.first() {
+                    tracing::error!(
+                        source_id,
+                        enrichers = ?enrichers,
+                        "Failed to reload enrichers config: lookup enricher names an undeclared source; keeping previous pipeline"
+                    );
+                    reload_metrics.reloads_failed.inc();
+                } else {
+                    let prev_count = reload_enrichment_swap
+                        .load()
+                        .as_ref()
+                        .as_ref()
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    let new_count = new_pipeline.len();
+                    // Retain before the new enrichers can read the event,
+                    // and stop only once the old ones are gone.
+                    let retain = reload_base_include_event || new_pipeline.needs_event();
+                    if retain {
+                        apply_event_retention(&reload_processor, true);
+                    }
+                    reload_enrichment_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
+                    if !retain {
+                        apply_event_retention(&reload_processor, false);
+                    }
+                    reload_enricher_lookups = candidate_lookups.clone();
+                    if let Some(path) = reload_enrichers_path.as_deref() {
                         tracing::info!(
                             previous = prev_count,
                             current = new_count,
                             path = %path.display(),
                             "Enrichment pipeline reloaded"
                         );
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            path = %path.display(),
-                            "Failed to reload enrichers config; keeping previous pipeline"
-                        );
-                        reload_metrics.reloads_failed.inc();
                     }
                 }
             }
@@ -2133,6 +2571,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         state
                             .silences
                             .set_static(new_pipeline.static_silences().to_vec());
+                        state.set_enrichment_fields(reload_enrichment_fields.clone());
                         new_pipeline.enforce_caps(&mut state);
                         reload_alert_pipeline_swap.store(Arc::new(Some(Arc::new(new_pipeline))));
                         drop(state);
@@ -2224,13 +2663,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // High-water mark for the last acked NATS stream position.
     // Updated by the ack task, read by the periodic/shutdown state saver.
-    let high_water_seq = Arc::new(AtomicU64::new(0));
-    let high_water_ts = Arc::new(AtomicI64::new(0));
+    // Both start from the positions the restored state covers.
+    let high_water_seq = Arc::new(AtomicU64::new(seed_position.map_or(0, |p| p.sequence)));
+    let high_water_ts = Arc::new(AtomicI64::new(seed_position.map_or(0, |p| p.timestamp)));
+    // The same position per stream, when the daemon reads one stream per
+    // tenant (`nats_tenants`): each stream numbers its messages on its own.
+    let stream_positions: StreamPositions = Arc::new(std::sync::Mutex::new(seed_stream_positions));
 
     let state_sources = StateSources {
         processor: processor.clone(),
         high_water_seq: high_water_seq.clone(),
         high_water_ts: high_water_ts.clone(),
+        stream_positions: stream_positions.clone(),
         alert_pipeline: alert_pipeline_swap.clone(),
         alert_state: alert_state.clone(),
         risk_layer: risk_swap.clone(),
@@ -2242,6 +2686,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     if let Some(ref store) = state_store {
         let save_store = store.clone();
         let save_sources = state_sources.clone();
+        let save_processor = processor.clone();
         let save_interval_secs = config.state_save_interval;
         let save_audit = audit_for_save.clone();
         tokio::spawn(async move {
@@ -2251,6 +2696,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             loop {
                 interval.tick().await;
                 let cut = save_sources.capture();
+                if let Ok(json) = serde_json::to_string(&save_processor.stalls()) {
+                    let _ = save_store.save_input_stalls(&json).await;
+                }
                 let window_count = cut.correlation.as_ref().map_or(0, |s| s.windows.len());
                 let save_start = std::time::Instant::now();
                 match save_store.save_all(&cut).await {
@@ -2279,8 +2727,24 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
 
     // Select source based on --input flag
     let mut stdin_status: Option<StdinReadStatus> = None;
-    #[cfg_attr(not(feature = "daemon-otlp"), allow(unused_mut))]
+    let mut embedded_input = config
+        .embedded
+        .as_mut()
+        .and_then(|channels| channels.input.take());
     let mut source_handle: Option<tokio::task::JoinHandle<()>> = match config.input.as_str() {
+        "embedded://" => {
+            let Some(receiver) = embedded_input.take() else {
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    "--input embedded:// is only available to embedded daemons",
+                ));
+            };
+            let hook = Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>);
+            let source = rsigma_runtime::EmbeddedSource::new(receiver).with_metrics(hook.clone());
+            let h = spawn_input_source(source, config.input_tenant.clone(), event_tx, hook);
+            tracing::info!(input = "embedded://", "Event source started");
+            Some(h)
+        }
         "stdin" | "stdin://" => {
             let hook = Some(metrics.clone() as Arc<dyn rsigma_runtime::MetricsHook>);
             let source = StdinSource::with_metrics(hook.clone());
@@ -2314,7 +2778,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 match rsigma_runtime::NatsSource::connect(
                     &nats_cfg,
                     &binding.subject,
-                    &config.replay_policy,
+                    &binding_replay_policy(binding, &config.replay_policy),
                     durable.as_deref(),
                 )
                 .await
@@ -2343,7 +2807,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             tenant = binding.tenant.as_str(),
                             "Failed to connect tenant-bound NATS source"
                         );
-                        std::process::exit(crate::exit_code::CONFIG_ERROR);
+                        return Err(DaemonExit::logged(
+                            crate::exit_code::CONFIG_ERROR,
+                            format!("Failed to connect tenant-bound NATS source: {e}"),
+                        ));
                     }
                 }
             }
@@ -2396,7 +2863,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                         url = %rsigma_runtime::egress::display_url(&url),
                         "Failed to connect NATS source"
                     );
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to connect NATS source: {e}"),
+                    ));
                 }
             }
         }
@@ -2427,7 +2897,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
                 Err(e) => {
                     tracing::error!(error = %e, path = path, "Failed to bind unix socket source");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    return Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to bind unix socket source: {e}"),
+                    ));
                 }
             }
         }
@@ -2436,14 +2909,25 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 input = other,
                 "Unsupported input source (supported: stdin, http, nats://, unix://)"
             );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            return Err(DaemonExit::logged(
+                crate::exit_code::CONFIG_ERROR,
+                format!(
+                    "Unsupported input source '{other}' (supported: stdin, http, nats://, unix://)"
+                ),
+            ));
         }
     };
+    // A host pushing into a daemon that reads another input gets an error
+    // instead of filling a queue nobody drains.
+    drop(embedded_input);
+    let (fatal_tx, mut fatal_rx) = config.fatal.take().unwrap_or_else(|| mpsc::channel(4));
+    source_handle =
+        source_handle.map(|handle| watch_task("event source", handle, fatal_tx.clone()));
 
     // Build optional DLQ sink from --dlq flag
     let (dlq_tx, mut dlq_rx) = mpsc::channel::<DlqEntry>(buffer_size);
     let dlq_sink = if let Some(ref dlq_spec) = config.dlq {
-        let (sink, _) = build_sink(dlq_spec, false, SinkRole::Dlq, &config).await;
+        let (sink, _) = build_sink(dlq_spec, false, SinkRole::Dlq, &config).await?;
         tracing::info!(dlq = dlq_spec, "Dead-letter queue enabled");
         Some(sink)
     } else {
@@ -2515,7 +2999,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             };
             let processor = tick_processor.clone();
             let Ok(results) = tokio::task::spawn_blocking(move || {
-                if processor.has_absence_correlations() {
+                if processor.advances_when_idle() || processor.has_stall_watch() {
                     processor.advance_idle()
                 } else {
                     Vec::new()
@@ -2795,11 +3279,16 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             let mut tokens = Vec::with_capacity(batch.len());
             let mut tenants = Vec::with_capacity(batch.len());
             let mut formats = Vec::with_capacity(batch.len());
+            let mut event_ids = Vec::with_capacity(batch.len());
             for raw_event in batch {
                 formats.push(raw_event.format);
                 payloads.push(raw_event.payload);
                 tokens.push(raw_event.ack_token);
                 tenants.push(raw_event.tenant);
+                event_ids.push(raw_event.event_id);
+            }
+            if event_ids.iter().all(Option::is_none) {
+                event_ids.clear();
             }
 
             if payloads.is_empty() {
@@ -2816,10 +3305,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 // Keep the single-batch path on the engine task: no extra thread
                 // hop, same ordering as before concurrent detection.
                 let process_start = Instant::now();
-                let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                let outcome = processor.process_identified_batch_for_tenants(
                     &payloads,
                     &tenants,
                     &formats,
+                    &event_ids,
                     &format,
                     filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
                 );
@@ -2851,10 +3341,11 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             } else {
                 join_set.spawn_blocking(move || {
                     let process_start = Instant::now();
-                    let outcome = processor.process_batch_with_formats_detailed_for_tenants(
+                    let outcome = processor.process_identified_batch_for_tenants(
                         &payloads,
                         &tenants,
                         &formats,
+                        &event_ids,
                         &format,
                         filter.as_deref().map(|f| f as &rsigma_runtime::EventFilter),
                     );
@@ -2925,6 +3416,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         let _ = reducer_handle.await;
         tracing::info!("Event source exhausted, engine shutting down");
     });
+    // A startup failure below returns before the pipeline runs; the engine
+    // must not go on to drain and report on its own.
+    let mut engine_abort = AbortOnDrop(Some(engine_handle.abort_handle()));
 
     // Build leaf sinks from --output flags. The dispatcher runs one worker per
     // leaf, so fan-out is realized by the dispatcher rather than a FanOut sink.
@@ -2936,7 +3430,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     };
     let mut leaves: Vec<(Sink, OnFull, DeliveryConfig)> = Vec::new();
     for spec in &output_specs {
-        let (sink, on_full) = build_sink(spec, pretty, SinkRole::Findings, &config).await;
+        let (sink, on_full) = build_sink(spec, pretty, SinkRole::Findings, &config).await?;
         for leaf in sink.into_leaves() {
             let leaf = match leaf {
                 #[cfg(feature = "daemon-otlp")]
@@ -2963,7 +3457,10 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             }
             Err(e) => {
                 tracing::error!(error = %e, "Failed to load webhooks");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to load webhooks: {e}"),
+                ));
             }
         }
     }
@@ -3186,6 +3683,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                 }
                 continue;
             }
+            for r in &mut result {
+                record_identity_digest(r);
+            }
             if strip_retained_for_enrichment {
                 for r in &mut result {
                     strip_auto_retained_event(r);
@@ -3287,7 +3787,7 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             let alert_snapshot = alert_pipeline_swap_for_sink.load_full();
             if let Some(alert_pipeline) = alert_snapshot.as_ref() {
                 let now = chrono::Utc::now().timestamp();
-                let kept = {
+                let (kept, resolved) = {
                     let mut st = alert_state_for_sink
                         .write()
                         .unwrap_or_else(|e| e.into_inner());
@@ -3332,8 +3832,53 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                             strip_auto_retained_event(result);
                         }
                     }
-                    kept
+                    (kept, st.take_resolved())
                 };
+                for line in &resolved.dedup_lines {
+                    let json = match serde_json::to_string(line) {
+                        Ok(json) => json,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to serialize dedup summary");
+                            continue;
+                        }
+                    };
+                    let env = with_ocsf_lines(
+                        FormattedIncidentEnvelope::new(
+                            IncidentEnvelope::new(json, None).with_tenant(tenant_from_json(line)),
+                        ),
+                        &ocsf_options,
+                        "dedup summary",
+                        |opts| Ok(rsigma_runtime::ocsf::dedup_summary_finding_opts(line, opts)),
+                    );
+                    dispatcher.dispatch_formatted_incident(env).await;
+                }
+                let subject = alert_pipeline
+                    .incident_nats_subject()
+                    .map(|s| s.to_string());
+                for (incident, links) in resolved.incidents.into_iter().zip(resolved.finding_links)
+                {
+                    match serde_json::to_string(&incident) {
+                        Ok(json) => {
+                            let env = with_ocsf_lines(
+                                FormattedIncidentEnvelope::new(
+                                    IncidentEnvelope::new(json, subject.clone())
+                                        .with_tenant(incident.tenant_id.clone()),
+                                ),
+                                &ocsf_options,
+                                "incident",
+                                |opts| {
+                                    rsigma_runtime::ocsf::incident_finding_in_class(
+                                        &incident, &links, opts,
+                                    )
+                                },
+                            );
+                            dispatcher.dispatch_formatted_incident(env).await;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to serialize incident");
+                        }
+                    }
+                }
                 if kept.is_empty() {
                     for token in ack_tokens {
                         let _ = empty_ack_tx.send(token);
@@ -3394,10 +3939,18 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     // the high-water mark used by the state saver.
     #[cfg(feature = "daemon-nats")]
     let (ack_hw_seq, ack_hw_ts) = (high_water_seq.clone(), high_water_ts.clone());
+    // One stream per tenant: keep each stream's position as well.
+    #[cfg(feature = "daemon-nats")]
+    let ack_stream_positions = (!config.nats_tenants.is_empty()).then(|| stream_positions.clone());
     let ack_handle = tokio::spawn(async move {
         while let Some(token) = ack_rx.recv().await {
             #[cfg(feature = "daemon-nats")]
-            if let Some((seq, ts)) = token.nats_stream_position() {
+            if let Some((stream, seq, ts)) = token.nats_stream_source() {
+                // Like the high-water mark, moved only after the event was
+                // evaluated, and read before the snapshots are taken.
+                if let Some(positions) = &ack_stream_positions {
+                    advance_stream_position(positions, stream, seq, ts);
+                }
                 // Release pairs with the saver's acquire load of the sequence,
                 // so a saver that sees this position also sees the evaluation
                 // that preceded the ack.
@@ -3426,31 +3979,48 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         ));
     }
     let limits = config.api_listener.limits;
-    let mut serve_handle = match bound {
-        BoundListener::Tcp(listener) => {
-            #[cfg(feature = "daemon-tls")]
-            {
-                if let Some(state) = tls_state {
-                    let tls_listener = super::tls::RustlsListener::new(
-                        listener,
-                        state.config.clone(),
-                        super::tls::TlsListenerMetrics {
-                            active_connections: metrics.tls_active_connections.clone(),
-                            handshake_failures: metrics.tls_handshake_failures_total.clone(),
-                        },
-                        config.api_listener.tls_handshake_timeout,
-                    )
-                    .unwrap_or_else(|e| {
-                        tracing::error!(error = %e, "Failed to start the TLS listener");
-                        std::process::exit(crate::exit_code::CONFIG_ERROR);
-                    });
-                    tokio::spawn(rsigma_runtime::http_server::serve(
-                        tls_listener,
-                        unified_app,
-                        limits,
-                        shutdown_fut,
-                    ))
-                } else {
+    let mut serve_handle =
+        match bound {
+            // Without an API the serve task only waits for the shutdown signal.
+            None => tokio::spawn(shutdown_fut),
+            Some(BoundListener::Tcp(listener)) => {
+                #[cfg(feature = "daemon-tls")]
+                {
+                    if let Some(state) = tls_state {
+                        let tls_listener = super::tls::RustlsListener::new(
+                            listener,
+                            state.config.clone(),
+                            super::tls::TlsListenerMetrics {
+                                active_connections: metrics.tls_active_connections.clone(),
+                                handshake_failures: metrics.tls_handshake_failures_total.clone(),
+                                handshakes: metrics.tls_handshakes_total.clone(),
+                            },
+                            config.api_listener.tls_handshake_timeout,
+                        )
+                        .map_err(|e| {
+                            tracing::error!(error = %e, "Failed to start the TLS listener");
+                            DaemonExit::logged(
+                                crate::exit_code::CONFIG_ERROR,
+                                format!("Failed to start the TLS listener: {e}"),
+                            )
+                        })?;
+                        tokio::spawn(rsigma_runtime::http_server::serve(
+                            tls_listener,
+                            unified_app,
+                            limits,
+                            shutdown_fut,
+                        ))
+                    } else {
+                        tokio::spawn(rsigma_runtime::http_server::serve(
+                            listener,
+                            unified_app,
+                            limits,
+                            shutdown_fut,
+                        ))
+                    }
+                }
+                #[cfg(not(feature = "daemon-tls"))]
+                {
                     tokio::spawn(rsigma_runtime::http_server::serve(
                         listener,
                         unified_app,
@@ -3459,30 +4029,41 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
                     ))
                 }
             }
-            #[cfg(not(feature = "daemon-tls"))]
-            {
-                tokio::spawn(rsigma_runtime::http_server::serve(
-                    listener,
-                    unified_app,
-                    limits,
-                    shutdown_fut,
-                ))
-            }
-        }
-        // A unix:// listener never terminates TLS (rejected at config time), so
-        // it always serves plaintext over the socket.
-        #[cfg(unix)]
-        BoundListener::Unix(listener) => tokio::spawn(rsigma_runtime::http_server::serve(
-            listener,
-            unified_app,
-            limits,
-            shutdown_fut,
-        )),
-    };
+            // A unix:// listener never terminates TLS (rejected at config time), so
+            // it always serves plaintext over the socket.
+            #[cfg(unix)]
+            Some(BoundListener::Unix(listener)) => tokio::spawn(
+                rsigma_runtime::http_server::serve(listener, unified_app, limits, shutdown_fut),
+            ),
+        };
+
+    engine_abort.disarm();
+    if let Some(ready) = config.ready.take() {
+        let _ = ready.send(DaemonReady {
+            reload: reload_tx.clone(),
+            api_addr: actual_addr.as_deref().and_then(|addr| addr.parse().ok()),
+        });
+    }
 
     let mut task_failed = false;
+    let mut fatal: Option<DaemonExit> = None;
     let shutdown_triggered = tokio::select! {
-        _ = &mut serve_handle => true,
+        Some(exit) = fatal_rx.recv() => {
+            fatal = Some(exit);
+            true
+        }
+        served = &mut serve_handle => {
+            if let Err(error) = served
+                && error.is_panic()
+            {
+                tracing::error!("The API server task panicked");
+                fatal = Some(DaemonExit::logged(
+                    crate::exit_code::RUNTIME_ERROR,
+                    "the API server task panicked",
+                ));
+            }
+            true
+        }
         failed = async {
             let engine = batch::task_failed("engine", engine_handle.await);
             let dispatch = batch::task_failed("dispatch", dispatch_handle.await);
@@ -3553,6 +4134,9 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
     let state_save_failed = match &state_store {
         Some(store) => {
             let cut = state_sources.capture();
+            if let Ok(json) = serde_json::to_string(&processor.stalls()) {
+                let _ = store.save_input_stalls(&json).await;
+            }
             match store.save_all(&cut).await {
                 Ok(_) => {
                     match cut.position {
@@ -3573,12 +4157,20 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
         None => false,
     };
 
+    if let Some(exit) = fatal.or_else(|| fatal_rx.try_recv().ok()) {
+        return Err(exit);
+    }
+    drop(fatal_tx);
+
     let input_read_error = stdin_status.as_ref().is_some_and(StdinReadStatus::failed);
     if !batch {
         if input_read_error {
-            return crate::exit_code::RUNTIME_ERROR;
+            return Err(DaemonExit::logged(
+                crate::exit_code::RUNTIME_ERROR,
+                "the input read failed",
+            ));
         }
-        return crate::exit_code::SUCCESS;
+        return Ok(());
     }
 
     let failures = batch::BatchFailures {
@@ -3598,7 +4190,15 @@ pub async fn run_daemon(config: DaemonConfig) -> i32 {
             "Batch run did not complete cleanly"
         );
     }
-    failures.exit_code()
+    let code = failures.exit_code();
+    if code == crate::exit_code::SUCCESS {
+        Ok(())
+    } else {
+        Err(DaemonExit::logged(
+            code,
+            "batch run did not complete cleanly",
+        ))
+    }
 }
 
 /// The live state the periodic and shutdown savers persist.
@@ -3607,6 +4207,7 @@ struct StateSources {
     processor: Arc<LogProcessor>,
     high_water_seq: Arc<AtomicU64>,
     high_water_ts: Arc<AtomicI64>,
+    stream_positions: StreamPositions,
     alert_pipeline: Arc<ArcSwap<Option<Arc<AlertPipeline>>>>,
     alert_state: Arc<std::sync::RwLock<AlertPipelineState>>,
     risk_layer: Arc<ArcSwap<Option<Arc<RiskLayer>>>>,
@@ -3619,10 +4220,20 @@ impl StateSources {
     /// [`SqliteStateStore::save_all`].
     fn capture(&self) -> StateCut {
         capture_cut(
-            || source_position_from_atomics(&self.high_water_seq, &self.high_water_ts),
+            || {
+                let positions = self
+                    .stream_positions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    source_position_from_atomics(&self.high_water_seq, &self.high_water_ts),
+                    positions.clone(),
+                )
+            },
             || StateCut {
                 correlation: self.processor.export_state(),
                 position: None,
+                stream_positions: BTreeMap::new(),
                 alert_pipeline: self.alert_pipeline.load_full().as_ref().as_ref().map(|p| {
                     let st = self.alert_state.read().unwrap_or_else(|e| e.into_inner());
                     p.snapshot(&st)
@@ -3635,6 +4246,55 @@ impl StateSources {
             },
         )
     }
+}
+
+/// Aborts a spawned task when dropped, unless disarmed first.
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Watch a spawned task and report a panic in it on `fatal`, so the daemon
+/// stops and returns the failure. Aborting the returned handle aborts the
+/// task.
+pub(crate) fn watch_task(
+    label: &'static str,
+    handle: tokio::task::JoinHandle<()>,
+    fatal: mpsc::Sender<DaemonExit>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _abort = AbortOnDrop(Some(handle.abort_handle()));
+        let Err(error) = handle.await else {
+            return;
+        };
+        if !error.is_panic() {
+            return;
+        }
+        let payload = error.into_panic();
+        let reason = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned());
+        let message = match reason {
+            Some(reason) => format!("the {label} task panicked: {reason}"),
+            None => format!("the {label} task panicked"),
+        };
+        tracing::error!("{message}");
+        let _ = fatal
+            .send(DaemonExit::logged(crate::exit_code::RUNTIME_ERROR, message))
+            .await;
+    })
 }
 
 fn spawn_input_source<S: rsigma_runtime::EventSource>(
@@ -3660,13 +4320,43 @@ fn spawn_input_source<S: rsigma_runtime::EventSource>(
 /// snapshots are synchronous, so they are taken back to back with no `.await`
 /// in between.
 fn capture_cut(
-    position: impl FnOnce() -> Option<SourcePosition>,
+    position: impl FnOnce() -> (Option<SourcePosition>, BTreeMap<String, SourcePosition>),
     snapshots: impl FnOnce() -> StateCut,
 ) -> StateCut {
-    let position = position();
+    let (position, stream_positions) = position();
     StateCut {
         position,
+        stream_positions,
         ..snapshots()
+    }
+}
+
+/// The acked position in each stream the daemon reads, by stream name.
+type StreamPositions = Arc<std::sync::Mutex<BTreeMap<String, SourcePosition>>>;
+
+/// Move `stream`'s position forward to an acked message.
+#[cfg(feature = "daemon-nats")]
+fn advance_stream_position(
+    positions: &std::sync::Mutex<BTreeMap<String, SourcePosition>>,
+    stream: &str,
+    sequence: u64,
+    timestamp: i64,
+) {
+    let mut positions = positions.lock().unwrap_or_else(|e| e.into_inner());
+    match positions.get_mut(stream) {
+        Some(position) => {
+            position.sequence = position.sequence.max(sequence);
+            position.timestamp = position.timestamp.max(timestamp);
+        }
+        None => {
+            positions.insert(
+                stream.to_string(),
+                SourcePosition {
+                    sequence,
+                    timestamp,
+                },
+            );
+        }
     }
 }
 
@@ -3787,8 +4477,12 @@ struct ResolvedSinkFormat {
 /// which carry no incidents. Unlike the `on_full` warn-and-default path, an
 /// unusable parameter is a startup config error, so a daemon never silently
 /// emits a format the operator did not ask for.
-fn resolve_sink_format(params: &[(&str, &str)], base: &str, role: SinkRole) -> ResolvedSinkFormat {
-    let format = format_from_params(params, base, role);
+fn resolve_sink_format(
+    params: &[(&str, &str)],
+    base: &str,
+    role: SinkRole,
+) -> Result<ResolvedSinkFormat, DaemonExit> {
+    let format = format_from_params(params, base, role)?;
     if base.starts_with("otlp")
         && params
             .iter()
@@ -3798,10 +4492,13 @@ fn resolve_sink_format(params: &[(&str, &str)], base: &str, role: SinkRole) -> R
             spec = base,
             "ocsf_incident_class= and ocsf_assignee_group= are not supported on OTLP sinks"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            "ocsf_incident_class= and ocsf_assignee_group= are not supported on OTLP sinks",
+        ));
     }
-    let ocsf = ocsf_options_from_params(params, base, role, format);
-    ResolvedSinkFormat { format, ocsf }
+    let ocsf = ocsf_options_from_params(params, base, role, format)?;
+    Ok(ResolvedSinkFormat { format, ocsf })
 }
 
 fn ocsf_options_from_params(
@@ -3809,14 +4506,14 @@ fn ocsf_options_from_params(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> rsigma_runtime::ocsf::OcsfOptions {
+) -> Result<rsigma_runtime::ocsf::OcsfOptions, DaemonExit> {
     use rsigma_runtime::ocsf::{OcsfIncidentClass, OcsfOptions, OcsfVersion};
-    let version: Option<OcsfVersion> = ocsf_param(params, "ocsf_version", base, role, format);
+    let version: Option<OcsfVersion> = ocsf_param(params, "ocsf_version", base, role, format)?;
     let incident_class: Option<OcsfIncidentClass> =
-        ocsf_param(params, "ocsf_incident_class", base, role, format);
+        ocsf_param(params, "ocsf_incident_class", base, role, format)?;
     let version = version.unwrap_or_default();
     let class = incident_class.unwrap_or_default();
-    let group = ocsf_raw_param(params, "ocsf_assignee_group", base, role, format);
+    let group = ocsf_raw_param(params, "ocsf_assignee_group", base, role, format)?;
     match class {
         OcsfIncidentClass::IncidentFinding => {
             let Some(group) = group else {
@@ -3824,13 +4521,19 @@ fn ocsf_options_from_params(
                     spec = base,
                     "ocsf_incident_class=2005 requires ocsf_assignee_group=<name>"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    "ocsf_incident_class=2005 requires ocsf_assignee_group=<name>",
+                ));
             };
             match OcsfOptions::new(version).with_incident_finding(group) {
-                Ok(opts) => opts,
+                Ok(opts) => Ok(opts),
                 Err(_) => {
                     tracing::error!(spec = base, "ocsf_assignee_group= must not be empty");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        "ocsf_assignee_group= must not be empty",
+                    ))
                 }
             }
         }
@@ -3840,13 +4543,19 @@ fn ocsf_options_from_params(
                     spec = base,
                     "ocsf_assignee_group= is only valid with ocsf_incident_class=2005"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    "ocsf_assignee_group= is only valid with ocsf_incident_class=2005",
+                ));
             }
-            OcsfOptions::new(version)
+            Ok(OcsfOptions::new(version))
         }
         _ => {
             tracing::error!(spec = base, "unsupported OCSF incident class");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::logged(
+                crate::exit_code::CONFIG_ERROR,
+                "unsupported OCSF incident class",
+            ))
         }
     }
 }
@@ -3858,15 +4567,20 @@ fn ocsf_raw_param<'a>(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> Option<&'a str> {
+) -> Result<Option<&'a str>, DaemonExit> {
     let mut values = params
         .iter()
         .filter(|(k, _)| *k == key)
         .map(|(_, value)| *value);
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
     if values.next().is_some() {
         tracing::error!(spec = base, "{key}= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= may be specified only once"),
+        ));
     }
     if format != SinkFormat::Ocsf {
         tracing::error!(
@@ -3874,9 +4588,12 @@ fn ocsf_raw_param<'a>(
             channel = role.label(),
             "{key}= is only valid with format=ocsf"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= is only valid with format=ocsf"),
+        ));
     }
-    Some(value)
+    Ok(Some(value))
 }
 
 /// Parse one optional OCSF sink parameter, exiting when it repeats, appears
@@ -3887,15 +4604,20 @@ fn ocsf_param<T: std::str::FromStr<Err = String>>(
     base: &str,
     role: SinkRole,
     format: SinkFormat,
-) -> Option<T> {
+) -> Result<Option<T>, DaemonExit> {
     let mut values = params
         .iter()
         .filter(|(k, _)| *k == key)
         .map(|(_, value)| *value);
-    let value = values.next()?;
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
     if values.next().is_some() {
         tracing::error!(spec = base, "{key}= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= may be specified only once"),
+        ));
     }
     if format != SinkFormat::Ocsf {
         tracing::error!(
@@ -3903,25 +4625,38 @@ fn ocsf_param<T: std::str::FromStr<Err = String>>(
             channel = role.label(),
             "{key}= is only valid with format=ocsf"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            format!("{key}= is only valid with format=ocsf"),
+        ));
     }
-    Some(value.parse().unwrap_or_else(|e: String| {
+    value.parse().map(Some).map_err(|e: String| {
         tracing::error!(spec = base, value, error = %e, "Invalid {key}");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
-    }))
+        DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            format!("Invalid {key}: {e}"),
+        )
+    })
 }
 
-fn format_from_params(params: &[(&str, &str)], base: &str, role: SinkRole) -> SinkFormat {
+fn format_from_params(
+    params: &[(&str, &str)],
+    base: &str,
+    role: SinkRole,
+) -> Result<SinkFormat, DaemonExit> {
     let mut formats = params
         .iter()
         .filter(|(key, _)| *key == "format")
         .map(|(_, value)| *value);
     let Some(value) = formats.next() else {
-        return SinkFormat::default();
+        return Ok(SinkFormat::default());
     };
     if formats.next().is_some() {
         tracing::error!(spec = base, "format= may be specified only once");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            "format= may be specified only once",
+        ));
     }
 
     if role != SinkRole::Findings {
@@ -3930,18 +4665,24 @@ fn format_from_params(params: &[(&str, &str)], base: &str, role: SinkRole) -> Si
             channel = role.label(),
             "format= is only supported on findings sinks"
         );
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::logged(
+            crate::exit_code::CONFIG_ERROR,
+            "format= is only supported on findings sinks",
+        ));
     }
 
     match value {
-        "ndjson" => SinkFormat::Ndjson,
-        "ocsf" => SinkFormat::Ocsf,
+        "ndjson" => Ok(SinkFormat::Ndjson),
+        "ocsf" => Ok(SinkFormat::Ocsf),
         other => {
             tracing::error!(
                 value = other,
                 "Unknown sink format (supported: ndjson, ocsf)"
             );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
+            Err(DaemonExit::logged(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Unknown sink format '{other}' (supported: ndjson, ocsf)"),
+            ))
         }
     }
 }
@@ -3967,24 +4708,32 @@ fn on_full_from_params(params: &[(&str, &str)]) -> OnFull {
 /// `client_key`, and `tls_domain` query parameters on an `otlps`/`otlphttps`
 /// sink URL. A read failure is a fatal config error.
 #[cfg(feature = "daemon-otlp")]
-fn build_otlp_tls(params: &[(&str, &str)]) -> rsigma_runtime::OtlpClientTls {
-    let read_pem = |key: &str| -> Option<Vec<u8>> {
-        params.iter().find(|(k, _)| *k == key).map(|(_, path)| {
-            std::fs::read(path).unwrap_or_else(|e| {
-                tracing::error!(key, path, error = %e, "Failed to read OTLP TLS material");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            })
+fn build_otlp_tls(params: &[(&str, &str)]) -> Result<rsigma_runtime::OtlpClientTls, DaemonExit> {
+    let read_pem = |key: &str| -> Result<Option<Vec<u8>>, DaemonExit> {
+        let Some(path) = params
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, path)| *path)
+        else {
+            return Ok(None);
+        };
+        std::fs::read(path).map(Some).map_err(|e| {
+            tracing::error!(key, path, error = %e, "Failed to read OTLP TLS material");
+            DaemonExit::logged(
+                crate::exit_code::CONFIG_ERROR,
+                format!("Failed to read OTLP TLS material '{path}': {e}"),
+            )
         })
     };
-    rsigma_runtime::OtlpClientTls {
-        ca_pem: read_pem("ca"),
-        client_cert_pem: read_pem("client_cert"),
-        client_key_pem: read_pem("client_key"),
+    Ok(rsigma_runtime::OtlpClientTls {
+        ca_pem: read_pem("ca")?,
+        client_cert_pem: read_pem("client_cert")?,
+        client_key_pem: read_pem("client_key")?,
         domain: params
             .iter()
             .find(|(k, _)| *k == "tls_domain")
             .map(|(_, v)| v.to_string()),
-    }
+    })
 }
 
 /// Parse the per-attempt export deadline from a `timeout` query parameter on
@@ -4014,21 +4763,26 @@ fn otlp_timeout_from_params(
 
 /// Build a single Sink from an output spec string, plus its full-queue policy.
 /// Parse the `tenant=` query parameter on a sink spec.
-fn tenant_filter_from_params(params: &[(&str, &str)]) -> Option<TenantId> {
-    let value = params
+fn tenant_filter_from_params(params: &[(&str, &str)]) -> Result<Option<TenantId>, DaemonExit> {
+    let Some(value) = params
         .iter()
         .find(|(key, _)| *key == "tenant")
-        .map(|(_, value)| *value)?;
+        .map(|(_, value)| *value)
+    else {
+        return Ok(None);
+    };
     if value.is_empty() {
-        eprintln!("error: sink 'tenant=' needs a tenant id");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            "error: sink 'tenant=' needs a tenant id",
+        ));
     }
     match TenantId::new(value) {
-        Ok(tenant) => Some(tenant),
-        Err(error) => {
-            eprintln!("error: sink tenant=: {error}");
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
+        Ok(tenant) => Ok(Some(tenant)),
+        Err(error) => Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("error: sink tenant=: {error}"),
+        )),
     }
 }
 
@@ -4063,32 +4817,38 @@ fn check_tenant_routing(base: &str, params: &[(&str, &str)], role: SinkRole) -> 
 }
 
 /// Split a file path around a whole-component `{tenant}` token.
-fn tenant_file_template(path: &str) -> Option<(String, String)> {
-    let start = path.find("{tenant}")?;
+fn tenant_file_template(path: &str) -> Result<Option<(String, String)>, DaemonExit> {
+    let Some(start) = path.find("{tenant}") else {
+        return Ok(None);
+    };
     let end = start + "{tenant}".len();
     let before_ok = start == 0 || path.as_bytes().get(start - 1) == Some(&b'/');
     let after_ok = end == path.len() || path.as_bytes().get(end) == Some(&b'/');
     if !before_ok || !after_ok {
-        eprintln!("error: file sink path '{path}' must use '{{tenant}}' as a whole path component");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!(
+                "error: file sink path '{path}' must use '{{tenant}}' as a whole path component"
+            ),
+        ));
     }
-    Some((path[..start].to_string(), path[end..].to_string()))
+    Ok(Some((path[..start].to_string(), path[end..].to_string())))
 }
 
 /// Parse `?max_open=` for a per-tenant file sink (default 64).
-fn max_open_from_params(params: &[(&str, &str)]) -> usize {
+fn max_open_from_params(params: &[(&str, &str)]) -> Result<usize, DaemonExit> {
     match params
         .iter()
         .find(|(key, _)| *key == "max_open")
         .map(|(_, value)| *value)
     {
-        None => 64,
+        None => Ok(64),
         Some(value) => match value.parse::<usize>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                eprintln!("error: sink 'max_open=' must be a positive integer");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            }
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(DaemonExit::new(
+                crate::exit_code::CONFIG_ERROR,
+                "error: sink 'max_open=' must be a positive integer",
+            )),
         },
     }
 }
@@ -4098,20 +4858,43 @@ async fn build_sink(
     pretty: bool,
     role: SinkRole,
     #[cfg_attr(not(feature = "daemon-nats"), allow(unused))] config: &DaemonConfig,
-) -> (Sink, OnFull) {
+) -> Result<(Sink, OnFull), DaemonExit> {
     let (base, params) = split_query(spec);
     if let Err(message) = check_tenant_routing(base, &params, role) {
-        eprintln!("error: {message}");
-        std::process::exit(crate::exit_code::CONFIG_ERROR);
+        return Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!("error: {message}"),
+        ));
     }
     let on_full = on_full_from_params(&params);
-    let resolved = resolve_sink_format(&params, base, role);
+    let resolved = resolve_sink_format(&params, base, role)?;
     let format = resolved.format;
     let ocsf = resolved.ocsf;
-    let tenant_filter = tenant_filter_from_params(&params);
+    let tenant_filter = tenant_filter_from_params(&params)?;
+
+    if base == "embedded://" {
+        let sender = config
+            .embedded
+            .as_ref()
+            .and_then(|channels| channels.output.clone())
+            .ok_or_else(|| {
+                DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    "--output embedded:// is only available to embedded daemons",
+                )
+            })?;
+        return Ok((
+            Sink::Embedded(
+                rsigma_runtime::EmbeddedSink::new(sender, format, pretty)
+                    .with_ocsf_options(ocsf)
+                    .with_tenant_filter(tenant_filter),
+            ),
+            on_full,
+        ));
+    }
 
     if base == "stdout" || base == "stdout://" {
-        return (
+        return Ok((
             Sink::Stdout(
                 StdoutSink::new(pretty)
                     .with_format(format)
@@ -4119,16 +4902,16 @@ async fn build_sink(
                     .with_tenant_filter(tenant_filter),
             ),
             on_full,
-        );
+        ));
     }
 
     if let Some(path) = base.strip_prefix("file://") {
-        if let Some((before, after)) = tenant_file_template(path) {
-            let max_open = max_open_from_params(&params);
+        if let Some((before, after)) = tenant_file_template(path)? {
+            let max_open = max_open_from_params(&params)?;
             return match FileSink::open_template(before, after, max_open) {
                 Ok(file_sink) => {
                     tracing::info!(path = %path, max_open, "Per-tenant file sink opened");
-                    (
+                    Ok((
                         Sink::File(
                             file_sink
                                 .with_format(format)
@@ -4136,11 +4919,14 @@ async fn build_sink(
                                 .with_tenant_filter(tenant_filter),
                         ),
                         on_full,
-                    )
+                    ))
                 }
                 Err(e) => {
                     tracing::error!(path, error = %e, "Failed to build per-tenant file sink");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to build per-tenant file sink: {e}"),
+                    ))
                 }
             };
         }
@@ -4148,7 +4934,7 @@ async fn build_sink(
         return match FileSink::open(path) {
             Ok(file_sink) => {
                 tracing::info!(path = %path.display(), "File sink opened");
-                (
+                Ok((
                     Sink::File(
                         file_sink
                             .with_format(format)
@@ -4156,11 +4942,14 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     ),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(path = %path.display(), error = %e, "Failed to open file sink");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to open file sink: {e}"),
+                ))
             }
         };
     }
@@ -4177,7 +4966,7 @@ async fn build_sink(
                     subject = subject,
                     "NATS sink started"
                 );
-                (
+                Ok((
                     Sink::Nats(Box::new(
                         nats_sink
                             .with_format(format)
@@ -4185,7 +4974,7 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     )),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(
@@ -4193,7 +4982,10 @@ async fn build_sink(
                     url = %rsigma_runtime::egress::display_url(&url),
                     "Failed to connect NATS sink"
                 );
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to connect NATS sink: {e}"),
+                ))
             }
         };
     }
@@ -4223,11 +5015,15 @@ async fn build_sink(
             let gzip = params
                 .iter()
                 .any(|(k, v)| *k == "compression" && *v == "gzip");
-            let tls = tls_enabled.then(|| build_otlp_tls(&params));
-            let timeout = otlp_timeout_from_params(&params).unwrap_or_else(|e| {
+            let tls = if tls_enabled {
+                Some(build_otlp_tls(&params)?)
+            } else {
+                None
+            };
+            let timeout = otlp_timeout_from_params(&params).map_err(|e| {
                 tracing::error!(spec = base, error = %e, "Invalid OTLP sink timeout");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
-            });
+                DaemonExit::logged(crate::exit_code::CONFIG_ERROR, e)
+            })?;
             return match rsigma_runtime::OtlpSink::new(protocol, endpoint, gzip, tls) {
                 Ok(sink) => {
                     let sink = sink
@@ -4247,11 +5043,14 @@ async fn build_sink(
                         format = format.as_str(),
                         "OTLP sink started"
                     );
-                    (Sink::Otlp(Box::new(sink)), on_full)
+                    Ok((Sink::Otlp(Box::new(sink)), on_full))
                 }
                 Err(e) => {
                     tracing::error!(endpoint, error = %e, "Failed to build OTLP sink");
-                    std::process::exit(crate::exit_code::CONFIG_ERROR);
+                    Err(DaemonExit::logged(
+                        crate::exit_code::CONFIG_ERROR,
+                        format!("Failed to build OTLP sink: {e}"),
+                    ))
                 }
             };
         }
@@ -4262,7 +5061,7 @@ async fn build_sink(
         return match rsigma_runtime::UnixSocketSink::connect(std::path::Path::new(path)).await {
             Ok(unix_sink) => {
                 tracing::info!(path, "Unix socket sink started");
-                (
+                Ok((
                     Sink::Unix(Box::new(
                         unix_sink
                             .with_format(format)
@@ -4270,11 +5069,14 @@ async fn build_sink(
                             .with_tenant_filter(tenant_filter),
                     )),
                     on_full,
-                )
+                ))
             }
             Err(e) => {
                 tracing::error!(path, error = %e, "Failed to connect unix socket sink");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                Err(DaemonExit::logged(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Failed to connect unix socket sink: {e}"),
+                ))
             }
         };
     }
@@ -4283,7 +5085,12 @@ async fn build_sink(
         output = base,
         "Unsupported output sink (supported: stdout, file://<path>, nats://, otlp://, otlphttp://, unix://)"
     );
-    std::process::exit(crate::exit_code::CONFIG_ERROR);
+    Err(DaemonExit::logged(
+        crate::exit_code::CONFIG_ERROR,
+        format!(
+            "Unsupported output sink '{base}' (supported: stdout, file://<path>, nats://, otlp://, otlphttp://, unix://)"
+        ),
+    ))
 }
 
 /// The connection the source control subject listens on: the server of a
@@ -4334,6 +5141,89 @@ fn configured_tenants(config: &DaemonConfig) -> std::collections::HashSet<rsigma
 // ---------------------------------------------------------------------------
 // State restore decision
 // ---------------------------------------------------------------------------
+
+/// The replay policy of one tenant's stream: its own
+/// `--tenant-replay-from-sequence`, or else the daemon's.
+#[cfg(feature = "daemon-nats")]
+fn binding_replay_policy(
+    binding: &super::tenancy::NatsTenantBinding,
+    replay_policy: &rsigma_runtime::ReplayPolicy,
+) -> rsigma_runtime::ReplayPolicy {
+    match binding.replay_from_sequence {
+        Some(sequence) => rsigma_runtime::ReplayPolicy::FromSequence(sequence),
+        None => replay_policy.clone(),
+    }
+}
+
+/// With one stream per tenant, decide each tenant's restore against its own
+/// stream's stored position and its own replay start. Returns the tenants
+/// whose correlation state is not restored.
+#[cfg(feature = "daemon-nats")]
+fn tenants_not_restored(
+    mode: StateRestoreMode,
+    bindings: &[super::tenancy::NatsTenantBinding],
+    stored: &BTreeMap<String, SourcePosition>,
+    replay_policy: &rsigma_runtime::ReplayPolicy,
+) -> Vec<TenantId> {
+    bindings
+        .iter()
+        .filter(|binding| {
+            let stream = rsigma_runtime::nats_stream_name(&binding.subject);
+            let policy = binding_replay_policy(binding, replay_policy);
+            !decide_state_restore(mode, stored.get(&stream).copied(), &policy)
+        })
+        .map(|binding| binding.tenant.clone())
+        .collect()
+}
+
+/// With a single `nats_tenants` entry, the global position is that entry's
+/// stream's position. A database saved before stream positions were stored
+/// holds only the global one, so it stands for the stream's.
+#[cfg(feature = "daemon-nats")]
+fn single_stream_fallback(
+    bindings: &[super::tenancy::NatsTenantBinding],
+    stored: &mut BTreeMap<String, SourcePosition>,
+    stored_position: Option<SourcePosition>,
+) {
+    if let ([binding], Some(position)) = (bindings, stored_position) {
+        stored
+            .entry(rsigma_runtime::nats_stream_name(&binding.subject))
+            .or_insert(position);
+    }
+}
+
+/// The stored positions of the streams whose tenants' correlation state is
+/// restored. A cleared tenant's stream is left out: its state no longer covers
+/// the old position.
+#[cfg(feature = "daemon-nats")]
+fn restored_stream_positions(
+    bindings: &[super::tenancy::NatsTenantBinding],
+    cleared: &[TenantId],
+    stored: &BTreeMap<String, SourcePosition>,
+) -> BTreeMap<String, SourcePosition> {
+    bindings
+        .iter()
+        .filter(|binding| !cleared.contains(&binding.tenant))
+        .filter_map(|binding| {
+            let stream = rsigma_runtime::nats_stream_name(&binding.subject);
+            stored.get(&stream).map(|position| (stream, *position))
+        })
+        .collect()
+}
+
+/// Drop `tenants`' entries from a correlation snapshot, in every ruleset.
+#[cfg(feature = "daemon-nats")]
+fn without_tenants(snapshot: &mut rsigma_eval::CorrelationSnapshot, tenants: &[TenantId]) {
+    snapshot.tenants.retain(|entry| {
+        entry
+            .tenant
+            .as_ref()
+            .is_none_or(|tenant| !tenants.contains(tenant))
+    });
+    for nested in snapshot.rulesets.values_mut() {
+        without_tenants(nested, tenants);
+    }
+}
 
 /// Decide whether to restore correlation state from SQLite.
 fn decide_state_restore(
@@ -5115,6 +6005,217 @@ async fn list_dispositions(
     }
 }
 
+/// `GET /api/v1/maintenance` lists maintenance windows.
+async fn list_maintenance(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Query(query): Query<super::tenancy::TenantQuery>,
+) -> Response {
+    let tenant = match read_tenant(
+        &state,
+        identity.as_ref().map(|e| &e.0),
+        query.tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let windows: Vec<_> = state
+        .processor
+        .maintenance_windows()
+        .into_iter()
+        .filter(|window| tenant.is_none() || window.tenant.is_none() || window.tenant == tenant)
+        .collect();
+    let count = windows.len();
+    Json(serde_json::json!({ "windows": windows, "count": count })).into_response()
+}
+
+/// Why the processor refused an API maintenance window.
+enum MaintenanceRejection {
+    Request(rsigma_eval::MaintenanceRequestError),
+    Invalid(rsigma_eval::MaintenanceError),
+    WindowLimit(usize),
+    TenantQuota(usize),
+}
+
+impl From<rsigma_eval::MaintenanceError> for MaintenanceRejection {
+    fn from(error: rsigma_eval::MaintenanceError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl IntoResponse for MaintenanceRejection {
+    fn into_response(self) -> Response {
+        use rsigma_eval::MaintenanceError;
+        let (status, body) = match self {
+            Self::Request(error @ rsigma_eval::MaintenanceRequestError::TooLarge) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::Request(rsigma_eval::MaintenanceRequestError::Invalid { error, hint }) => {
+                let mut body = serde_json::json!({ "error": error });
+                if let Some(hint) = hint {
+                    body["hint"] = hint.into();
+                }
+                (StatusCode::BAD_REQUEST, body)
+            }
+            Self::Invalid(error @ MaintenanceError::DuplicateId(_)) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::Invalid(error @ MaintenanceError::NoCorrelations) => (
+                StatusCode::CONFLICT,
+                serde_json::json!({
+                    "error": error.to_string(),
+                    "hint": "maintenance windows apply to correlation rules",
+                }),
+            ),
+            Self::Invalid(error) => (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": error.to_string() }),
+            ),
+            Self::WindowLimit(max) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "error": format!("maintenance window limit reached ({max})"),
+                    "hint": "raise max_maintenance_windows in the maintenance file",
+                }),
+            ),
+            Self::TenantQuota(quota) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({
+                    "error": format!("this tenant's maintenance quota is reached ({quota})"),
+                    "hint": "raise daemon.tenancy.quotas.maintenance",
+                }),
+            ),
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+/// `POST /api/v1/maintenance` creates a window.
+async fn create_maintenance(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    body: String,
+) -> Response {
+    if body.len() > rsigma_eval::MAX_MAINTENANCE_REQUEST_BYTES {
+        return MaintenanceRejection::Request(rsigma_eval::MaintenanceRequestError::TooLarge)
+            .into_response();
+    }
+    if state.processor.stats().correlation_rules == 0 {
+        return MaintenanceRejection::Invalid(rsigma_eval::MaintenanceError::NoCorrelations)
+            .into_response();
+    }
+    let limits = state.maintenance_limits.load_full();
+    let mut request = match rsigma_eval::MaintenanceRequest::parse(&body) {
+        Ok(request) => request,
+        Err(error) => return MaintenanceRejection::Request(error).into_response(),
+    };
+    let body_tenant = request.take_tenant();
+    let tenant = match super::tenancy::write_tenant(
+        state.tenancy_enabled,
+        identity.as_ref().map(|e| &e.0),
+        body_tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let window = match request.into_window(tenant, now, limits.max_duration, || {
+        format!(
+            "api-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(now)
+        )
+    }) {
+        Ok(window) => window,
+        Err(error) => return MaintenanceRejection::Request(error).into_response(),
+    };
+    let id = window.id.clone();
+    let target = window.tenant.clone();
+    let admit = |loaded: &[rsigma_eval::MaintenanceWindow]| {
+        let api = || {
+            loaded
+                .iter()
+                .filter(|w| w.origin == rsigma_eval::MaintenanceOrigin::Api)
+        };
+        if api().count() >= limits.max_windows {
+            return Err(MaintenanceRejection::WindowLimit(limits.max_windows));
+        }
+        if let Some(quota) = limits.max_per_tenant
+            && api().filter(|w| w.tenant == target).count() >= quota
+        {
+            return Err(MaintenanceRejection::TenantQuota(quota));
+        }
+        Ok(())
+    };
+    let response = match state.processor.add_maintenance_window(window, admit) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "status": "created", "id": id })),
+        )
+            .into_response(),
+        Err(rejection) => rejection.into_response(),
+    };
+    super::audit::with_audit_target(response, target.as_ref())
+}
+
+/// `DELETE /api/v1/maintenance/{id}` removes an API window in the caller's
+/// tenant scope. Static windows belong to the maintenance file.
+async fn delete_maintenance(
+    State(state): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(query): Query<super::tenancy::TenantQuery>,
+) -> Response {
+    let tenant = match read_tenant(
+        &state,
+        identity.as_ref().map(|e| &e.0),
+        query.tenant.as_deref(),
+    ) {
+        Ok(tenant) => tenant,
+        Err(response) => return response,
+    };
+    let owners: Vec<Option<rsigma_eval::TenantId>> = state
+        .processor
+        .maintenance_windows()
+        .into_iter()
+        .filter(|window| {
+            window.id == id
+                && window.origin == rsigma_eval::MaintenanceOrigin::Api
+                && (tenant.is_none() || window.tenant == tenant)
+        })
+        .map(|window| window.tenant)
+        .collect();
+    if owners.len() > 1 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("several tenants have a maintenance window with id '{id}'"),
+                "hint": "name one with ?tenant=<id>",
+                "id": id,
+            })),
+        )
+            .into_response();
+    }
+    match owners.into_iter().next() {
+        Some(owner)
+            if state
+                .processor
+                .remove_maintenance_window(owner.as_ref(), &id) =>
+        {
+            super::audit::with_audit_target(
+                Json(serde_json::json!({ "status": "deleted", "id": id })).into_response(),
+                owner.as_ref(),
+            )
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("no maintenance window with id '{id}'") })),
+        )
+            .into_response(),
+    }
+}
+
 /// `GET /api/v1/silences` — operator silences and their state.
 async fn list_silences(
     State(state): State<AppState>,
@@ -5426,7 +6527,7 @@ async fn trigger_reload(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn list_sources(State(state): State<AppState>) -> impl IntoResponse {
     let mut sources_info = Vec::new();
-    for entry in state.source_registry.entries() {
+    for entry in state.source_registry.load().entries() {
         sources_info.push(serde_json::json!({
             "source_id": entry.source.id,
             "origin": entry.origin.to_string(),
@@ -5463,7 +6564,7 @@ async fn resolve_source_by_id(
             Json(serde_json::json!({ "error": "no dynamic sources configured" })),
         );
     };
-    if state.source_registry.get(&source_id).is_none() {
+    if state.source_registry.load().get(&source_id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "unknown source", "source_id": source_id })),
@@ -5488,12 +6589,17 @@ async fn invalidate_source_cache(
     };
 
     resolver.invalidate(&source_id);
-    if state.source_registry.get(&source_id).is_some_and(|entry| {
-        matches!(
-            entry.source.source_type,
-            rsigma_eval::pipeline::sources::SourceType::Watchlist { .. }
-        )
-    }) {
+    if state
+        .source_registry
+        .load()
+        .get(&source_id)
+        .is_some_and(|entry| {
+            matches!(
+                entry.source.source_type,
+                rsigma_eval::pipeline::sources::SourceType::Watchlist { .. }
+            )
+        })
+    {
         state
             .metrics
             .watchlist_refresh_pending
@@ -5540,18 +6646,18 @@ impl FieldsQuery {
 }
 
 /// Parse the `--on-unknown` policy string, exiting on an invalid value.
-fn parse_on_unknown_policy(s: &str) -> OnUnknown {
+fn parse_on_unknown_policy(s: &str) -> Result<OnUnknown, DaemonExit> {
     match s.to_ascii_lowercase().as_str() {
-        "warn" => OnUnknown::Warn,
-        "drop" => OnUnknown::Drop,
-        "passthrough" => OnUnknown::Passthrough,
-        "error" => OnUnknown::Error,
-        other => {
-            eprintln!(
+        "warn" => Ok(OnUnknown::Warn),
+        "drop" => Ok(OnUnknown::Drop),
+        "passthrough" => Ok(OnUnknown::Passthrough),
+        "error" => Ok(OnUnknown::Error),
+        other => Err(DaemonExit::new(
+            crate::exit_code::CONFIG_ERROR,
+            format!(
                 "Invalid --on-unknown policy '{other}' (expected warn, drop, passthrough, or error)"
-            );
-            std::process::exit(crate::exit_code::CONFIG_ERROR);
-        }
+            ),
+        )),
     }
 }
 
@@ -5571,13 +6677,15 @@ fn build_routing_spec(
     schema_config: Option<&Path>,
     on_unknown_override: Option<&str>,
     partition_rules: bool,
-) -> RoutingSpec {
+) -> Result<RoutingSpec, DaemonExit> {
     let (signatures, routing) = match schema_config {
         Some(path) => match load_schema_config(path) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("Error loading schema config: {e}");
-                std::process::exit(crate::exit_code::CONFIG_ERROR);
+                return Err(DaemonExit::new(
+                    crate::exit_code::CONFIG_ERROR,
+                    format!("Error loading schema config: {e}"),
+                ));
             }
         },
         None => (Vec::new(), None),
@@ -5591,7 +6699,7 @@ fn build_routing_spec(
 
     let mut routing = routing.unwrap_or_default();
     if let Some(policy) = on_unknown_override {
-        routing.on_unknown = parse_on_unknown_policy(policy);
+        routing.on_unknown = parse_on_unknown_policy(policy)?;
     }
     if routing.bindings.is_empty() {
         tracing::warn!(
@@ -5605,16 +6713,17 @@ fn build_routing_spec(
         .iter()
         .map(|names| {
             let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
-            crate::load_pipelines(&paths)
+            crate::try_load_pipelines(&paths)
+                .map_err(|message| DaemonExit::new(crate::exit_code::CONFIG_ERROR, message))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
-    RoutingSpec {
+    Ok(RoutingSpec {
         classifier,
         plan,
         pipeline_sets,
         partition_rules,
-    }
+    })
 }
 
 fn observation_disabled_response() -> Response {
@@ -6197,6 +7306,7 @@ async fn ingest_events(
                 ack_token: AckToken::Noop,
                 tenant: tenant.clone(),
                 format: None,
+                event_id: None,
             };
             // Mirror `spawn_source`'s accounting so the input-queue-depth and
             // back-pressure metrics are accurate for the HTTP push source too,
@@ -6786,7 +7896,7 @@ mod tests {
         let seq = AtomicU64::new(5);
         let ts = AtomicI64::new(50);
         let cut = capture_cut(
-            || source_position_from_atomics(&seq, &ts),
+            || (source_position_from_atomics(&seq, &ts), BTreeMap::new()),
             || {
                 // An ack lands while the snapshots are being taken; they may
                 // include its event, but the position must not claim it.
@@ -7007,6 +8117,7 @@ mod tests {
     #[cfg(feature = "daemon-nats")]
     mod nats_auto {
         use super::*;
+        use crate::daemon::tenancy::NatsTenantBinding;
         use rsigma_runtime::ReplayPolicy;
 
         #[test]
@@ -7099,6 +8210,174 @@ mod tests {
                 None,
                 &ReplayPolicy::FromSequence(42),
             ));
+        }
+
+        fn binding(id: &str, replay_from_sequence: Option<u64>) -> NatsTenantBinding {
+            NatsTenantBinding {
+                subject: format!("tenants.{id}.events"),
+                tenant: TenantId::new(id).unwrap(),
+                credentials_file: None,
+                replay_from_sequence,
+            }
+        }
+
+        fn at(id: &str, sequence: u64, timestamp: i64) -> (String, SourcePosition) {
+            (
+                rsigma_runtime::nats_stream_name(&format!("tenants.{id}.events")),
+                SourcePosition {
+                    sequence,
+                    timestamp,
+                },
+            )
+        }
+
+        fn names(tenants: &[TenantId]) -> Vec<&str> {
+            tenants.iter().map(TenantId::as_str).collect()
+        }
+
+        #[test]
+        fn each_tenant_is_decided_against_its_own_stream() {
+            // acme's stream was acked up to 50,000, globex's up to 900.
+            let stored = BTreeMap::from([at("acme", 50_000, 5000), at("globex", 900, 4000)]);
+            let auto = StateRestoreMode::Auto;
+            let resume = &ReplayPolicy::Resume;
+
+            // globex replays forward from 901: restored; acme resumes.
+            let bindings = [binding("acme", None), binding("globex", Some(901))];
+            assert!(tenants_not_restored(auto, &bindings, &stored, resume).is_empty());
+
+            // globex replays its own stream backward: only globex is cleared.
+            let bindings = [binding("acme", None), binding("globex", Some(500))];
+            let cleared = tenants_not_restored(auto, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["globex"]);
+
+            // A time between the two streams' last acks: acme's acks reach
+            // past it, so acme is cleared; globex's do not.
+            let between = time::OffsetDateTime::from_unix_timestamp(4500).unwrap();
+            let bindings = [binding("acme", None), binding("globex", None)];
+            let cleared =
+                tenants_not_restored(auto, &bindings, &stored, &ReplayPolicy::FromTime(between));
+            assert_eq!(names(&cleared), ["acme"]);
+
+            // A tenant with no stored position for its stream is not restored
+            // under a replay, as with a single stream.
+            let bindings = [binding("initech", Some(10))];
+            let cleared = tenants_not_restored(auto, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["initech"]);
+
+            // --keep-state and --clear-state still decide for every tenant.
+            let bindings = [binding("acme", None), binding("globex", Some(500))];
+            let keep = StateRestoreMode::ForceKeep;
+            assert!(tenants_not_restored(keep, &bindings, &stored, resume).is_empty());
+            let clear = StateRestoreMode::ForceClear;
+            let cleared = tenants_not_restored(clear, &bindings, &stored, resume);
+            assert_eq!(names(&cleared), ["acme", "globex"]);
+        }
+
+        #[test]
+        fn a_restored_stream_keeps_its_stored_position() {
+            let stored = BTreeMap::from([at("acme", 50, 5000), at("globex", 9, 4000)]);
+            let bindings = [binding("acme", None), binding("globex", None)];
+
+            // Both restored: both streams start from their stored position,
+            // so a quiet stream still has one at the next save.
+            let seeded = restored_stream_positions(&bindings, &[], &stored);
+            assert_eq!(seeded, stored);
+
+            // A cleared tenant's stream starts with no position.
+            let cleared = [TenantId::new("globex").unwrap()];
+            let seeded = restored_stream_positions(&bindings, &cleared, &stored);
+            assert_eq!(seeded, BTreeMap::from([at("acme", 50, 5000)]));
+        }
+
+        #[test]
+        fn one_stream_stands_for_the_global_position() {
+            let global = Some(SourcePosition {
+                sequence: 75,
+                timestamp: 7000,
+            });
+
+            // A database saved before stream positions: one entry decides
+            // against the global position, so a forward replay restores.
+            let bindings = [binding("acme", None)];
+            let mut stored = BTreeMap::new();
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert_eq!(stored, BTreeMap::from([at("acme", 75, 7000)]));
+            let forward = &ReplayPolicy::FromSequence(1000);
+            let auto = StateRestoreMode::Auto;
+            assert!(tenants_not_restored(auto, &bindings, &stored, forward).is_empty());
+
+            // A stored stream position wins over the global one.
+            let mut stored = BTreeMap::from([at("acme", 80, 8000)]);
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert_eq!(stored, BTreeMap::from([at("acme", 80, 8000)]));
+
+            // Several streams: the global position belongs to none of them.
+            let bindings = [binding("acme", None), binding("globex", None)];
+            let mut stored = BTreeMap::new();
+            single_stream_fallback(&bindings, &mut stored, global);
+            assert!(stored.is_empty());
+        }
+
+        #[test]
+        fn a_cleared_tenant_leaves_the_snapshot_in_every_ruleset() {
+            let entry = |id: Option<&str>| {
+                rsigma_eval::TenantStateSnapshot::empty(id.map(|id| TenantId::new(id).unwrap()))
+            };
+            let snapshot_of = |tenants, rulesets| rsigma_eval::CorrelationSnapshot {
+                version: 2,
+                windows: HashMap::new(),
+                last_alert: HashMap::new(),
+                event_buffers: HashMap::new(),
+                event_ref_buffers: HashMap::new(),
+                tenants,
+                rulesets,
+                maintenance: Vec::new(),
+            };
+            let nested = snapshot_of(
+                vec![entry(Some("acme")), entry(Some("globex"))],
+                BTreeMap::new(),
+            );
+            let mut snapshot = snapshot_of(
+                vec![entry(None), entry(Some("acme")), entry(Some("globex"))],
+                BTreeMap::from([("windows".to_string(), nested)]),
+            );
+
+            without_tenants(&mut snapshot, &[TenantId::new("globex").unwrap()]);
+
+            fn kept(snapshot: &rsigma_eval::CorrelationSnapshot) -> Vec<Option<&str>> {
+                snapshot
+                    .tenants
+                    .iter()
+                    .map(|entry| entry.tenant.as_ref().map(TenantId::as_str))
+                    .collect()
+            }
+            assert_eq!(kept(&snapshot), [None, Some("acme")]);
+            assert_eq!(kept(&snapshot.rulesets["windows"]), [Some("acme")]);
+        }
+
+        #[test]
+        fn an_ack_moves_only_its_own_stream_forward() {
+            let positions = std::sync::Mutex::new(BTreeMap::new());
+            advance_stream_position(&positions, "rsigma-tenants-acme-events", 10, 100);
+            advance_stream_position(&positions, "rsigma-tenants-globex-events", 3, 90);
+            // An ack that arrives out of order never moves a stream back.
+            advance_stream_position(&positions, "rsigma-tenants-acme-events", 7, 80);
+            let positions = positions.into_inner().unwrap();
+            assert_eq!(
+                positions["rsigma-tenants-acme-events"],
+                SourcePosition {
+                    sequence: 10,
+                    timestamp: 100,
+                }
+            );
+            assert_eq!(
+                positions["rsigma-tenants-globex-events"],
+                SourcePosition {
+                    sequence: 3,
+                    timestamp: 90,
+                }
+            );
         }
     }
 

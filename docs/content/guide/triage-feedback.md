@@ -1,5 +1,6 @@
 ---
 description: "Capture analyst verdicts on Sigma alerts and compute a live per-rule false-positive ratio with RSigma's triage feedback loop, the key SOC quality metric."
+sandbox: daemon
 ---
 
 # Triage Feedback Loop
@@ -55,7 +56,7 @@ curl -sS http://127.0.0.1:9090/api/v1/dispositions
 There are two ways in, and both are idempotent:
 
 - **The endpoint.** `POST /api/v1/dispositions` for push-style ingest from whatever delivered the alert.
-- **A pull source.** `--disposition-source <PATH>` (or `daemon.dispositions.source`) points at a dynamic-source file (the same format as `--source`) whose payload is the disposition records. File, HTTP, and NATS transports are supported, refreshed per the source's policy. See [Disposition Source Recipes](disposition-recipes.md) for copy-paste, tested configs that pull verdicts from TheHive, Jira, and GitHub Issues.
+- **A pull source.** `--disposition-source <PATH>` (or `daemon.dispositions.source`) points at a dynamic-source file (the same format as `--source`) whose payload is the disposition records. File, HTTP, and NATS transports are supported, refreshed per the source's policy. The pull-source file is re-read on every full reload (`SIGHUP`, `POST /api/v1/reload`, or a file change); changed declarations replace the running subscription, and a file that declares nothing stops it. A load or prepare error keeps the running subscription and increments `rsigma_reloads_failed_total`. {{ added "0.30.0" }} See [Disposition Source Recipes](disposition-recipes.md) for copy-paste, tested configs that pull verdicts from TheHive, Jira, and GitHub Issues.
 
 Redelivery is safe: dispositions deduplicate on `(fingerprint or incident_id, verdict, rule_id)`, falling back to `(rule_id, timestamp, analyst)` when no alert identity is carried, so a file re-read, a NATS redelivery, or an HTTP re-poll never double counts. The `rule_id` is part of the identity key so an incident-scoped verdict that fans out to contributing rules does not collapse those per-rule records into one.
 
@@ -102,7 +103,7 @@ daemon:
 
 ## Limits
 
-The store holds counts only for rules the daemon runs and for at most `max_rules` rules per tenant and `max_rules_total` across all tenants, so a flood of made-up rule ids cannot grow it or the per-rule metric series. {{ added "unreleased" }} A disposition is rejected, with the reason in the summary's `errors`, when its `rule_id` is not a loaded rule (with tenancy, not one a ruleset evaluating its tenant holds; a rule only another tenant runs gets the same error as an unknown one), when it would add a rule past `max_rules` for its tenant or past `max_rules_total`, when an identity field (`rule_id`, `fingerprint`, `incident_id`, `analyst`) is over 256 bytes, or when its `timestamp` is more than 5 minutes ahead (up to 5 minutes ahead is placed at ingest time) or older than the window. `POST /api/v1/dispositions` accepts at most 1000 records per request and answers `413` for more; a pull source may carry any number, and its payload is ingested off the async runtime. `rsigma_disposition_tracked_rules` shows the rules counted across all tenants.
+The store holds counts only for rules the daemon runs and for at most `max_rules` rules per tenant and `max_rules_total` across all tenants, so a flood of made-up rule ids cannot grow it or the per-rule metric series. {{ added "0.29.0" }} A disposition is rejected, with the reason in the summary's `errors`, when its `rule_id` is not a loaded rule (with tenancy, not one a ruleset evaluating its tenant holds; a rule only another tenant runs gets the same error as an unknown one), when it would add a rule past `max_rules` for its tenant or past `max_rules_total`, when an identity field (`rule_id`, `fingerprint`, `incident_id`, `analyst`) is over 256 bytes, or when its `timestamp` is more than 5 minutes ahead (up to 5 minutes ahead is placed at ingest time) or older than the window. `POST /api/v1/dispositions` accepts at most 1000 records per request and answers `413` for more; a pull source may carry any number, and its payload is ingested off the async runtime. `rsigma_disposition_tracked_rules` shows the rules counted across all tenants.
 
 A dispositioned rule that a reload removes stops accepting new dispositions; its counts already in the window stay until they age out.
 

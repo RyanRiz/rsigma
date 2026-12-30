@@ -19,10 +19,10 @@ The crate that produces the `rsigma` binary.
 | `mcp` | no | `rsigma-mcp` (pulls in `rmcp`, `schemars`), `tokio` | `mcp serve`, the Model Context Protocol server exposing the toolchain to AI agents. Opt-in: build with `--features mcp`. The prebuilt binaries and Docker image (`--all-features`) include it. See the [MCP server guide](../guide/mcp-server.md). |
 | `daemon-nats` | no | `daemon` + `async-nats`, `tokio-stream`, `time`, `rsigma-runtime/nats` | NATS JetStream as `--input` and `--output` (and DLQ). All `--nats-*` flags. `RSIGMA_CONSUMER_GROUP`. See [NATS Streaming](../guide/nats-streaming.md). |
 | `daemon-otlp` | no | `daemon` + `prost`, `tonic`, `flate2`, `rsigma-runtime/otlp` | OTLP/HTTP and OTLP/gRPC receivers on `/v1/logs`, plus the OTLP output sink that exports detections over OTLP/HTTP and OTLP/gRPC. See [OTLP Integration](../guide/otlp-integration.md). |
-| `daemon-tls` | no | `daemon` + `rustls` (aws-lc-rs), `tokio-rustls`, `rustls-pki-types`, `x509-parser`, `hyper`, `hyper-util`, `tower-service` | Server-side TLS termination for the API listener (HTTP REST, `/metrics`, OTLP/HTTP, OTLP/gRPC) with optional mTLS client verification, SIGHUP-triggered cert hot-reload, and two extra Prometheus metrics. See [TLS termination](security.md#tls-termination-for-the-api-listener). |
+| `daemon-tls` | no | `daemon` + `rustls` (aws-lc-rs with hybrid ML-KEM), `tokio-rustls`, `rustls-pki-types`, `x509-parser`, `hyper`, `hyper-util`, `tower-service` | Server-side TLS termination for the API listener (HTTP REST, `/metrics`, OTLP/HTTP, OTLP/gRPC) with optional mTLS client verification, SIGHUP-triggered cert hot-reload, key exchange policies, and four extra Prometheus metrics. The aws-lc-rs provider offers hybrid ML-KEM first on TLS 1.3. See [TLS termination](security.md#tls-termination-for-the-api-listener) and [Post-quantum cryptography](security.md#post-quantum-cryptography). {{ added "0.30.0" }} |
 | `logfmt` | no | `rsigma-runtime/logfmt` | `--input-format logfmt` for the daemon and `engine eval`. |
 | `cef` | no | `rsigma-runtime/cef` | `--input-format cef` for ArcSight-style logs. |
-| `evtx` | no | `rsigma-runtime/evtx` (dep on the `evtx` crate) | Native `.evtx` file input via `engine eval -e @file.evtx`. See [Input Formats](../guide/input-formats.md#evtx-windows-event-log-feature-gated). |
+| `evtx` | no | `rsigma-runtime/evtx` (dep on the `evtx` crate) | Native `.evtx` file input for `engine eval`, `rule backtest`, `rule draft`, and `rule tune`. [`--evtx-shape`](../guide/input-formats.md#choose-a-record-shape) selects `flat` (default), `nested`, or `both`. {{ added "unreleased" }} |
 | `daachorse-index` | no | `rsigma-eval/daachorse-index`, optionally `rsigma-runtime/daachorse-index` | The `--cross-rule-ac` flag for very large rule sets dominated by shared positive substrings. See [Performance Tuning](../guide/performance-tuning.md#cross-rule-aho-corasick-pre-filter). |
 | `hunt-postgres` | no | `tokio-postgres`, `tokio-postgres-rustls`, `rustls-native-certs`, `tokio`, `tokio-stream` | `hunt run --emit events`: read-only hunt execution against PostgreSQL/TimescaleDB with TLS and DSN redaction. `hunt run --emit sql` works without it. See [Hunting in the archive](../guide/hunting.md). {{ added "0.22.0" }} |
 | `taxii-sync` | no | `rstix` (`taxii-store`, `store-fs`, `validate`), `tokio` | `taxii sync` (paginated TAXII ingest) and `taxii store` (local bundle JSON → [`FsStore`](../library/rstix.md#rstix-graph-marking-store)) with validate-on-ingest (`producer_strict`). See [`taxii sync`](../cli/taxii/sync.md) and [`taxii store`](../cli/taxii/store.md). {{ added "0.23.0" }} |
@@ -39,7 +39,7 @@ The detection and correlation engine. Used as a library and re-exported by `rsig
 
 | Feature | Default | Pulls in | What it enables |
 |---------|---------|----------|-----------------|
-| `parallel` | no | `rayon` | Parallel batch evaluation inside `Engine::evaluate_batch`. The CLI enables this by default through its dependency declaration. |
+| `parallel` | no | `rayon` | Parallel batch evaluation inside `Engine::evaluate_batch`. The CLI enables this through its dependency declaration. `rsigma_eval::init_detection_pool` sets the worker count. {{ added "unreleased" }} |
 | `daachorse-index` | no | `daachorse` | Cross-rule Aho-Corasick pre-filter. See above. |
 
 ## `rsigma-runtime`
@@ -52,7 +52,7 @@ The streaming runtime (event sources, sinks, daemon plumbing, dynamic pipelines)
 | `otlp` | no | `opentelemetry-proto`, `prost` | OTLP log decoding. |
 | `logfmt` | no | (none beyond the parser) | `logfmt` input parser. |
 | `cef` | no | (none beyond the parser) | `cef` input parser. |
-| `evtx` | no | `evtx` | `.evtx` file reader. |
+| `evtx` | no | `evtx` | `EvtxFileReader` and `EvtxShape` for parallel chunk decoding and ordered records, flat by default. {{ added "unreleased" }} |
 | `uds` | no | (Unix only) | Unix-domain socket event source and sink. Pulled in by the CLI `daemon` feature on Unix. |
 | `daachorse-index` | no | `rsigma-eval/daachorse-index` | Cross-rule AC support when used from `rsigma-runtime` consumers. |
 | `stix-enrich` | no | `rstix` (`store`, `store-fs`) | `type: stix` enricher primitive and [`EnricherResources::stix_store`](../library/runtime.md#post-evaluation-enrichment). Pulled in by the CLI `stix-enrich` feature. {{ added "0.23.0" }} |
@@ -76,6 +76,15 @@ The conversion engine. Used as a library and re-exported by `rsigma-cli`.
 | `fix` | yes | `yamlpath`, `yamlpatch` | The source-preserving `lint::fix` module and crate-root `apply_fixes_to_source`/`SourceFixOutcome` re-exports. Disable default features for parser/evaluator-only `wasm32-unknown-unknown` builds. Parsing, validation, lint diagnostics, and fix metadata remain available without it. |
 | `fmt` | yes | `tree-sitter`, `tree-sitter-yaml` | The comment-preserving formatter: the `fmt` module and crate-root `format_yaml`, `format_yaml_range`, `FormatOutcome`, `RangeEdit`, and `FormatError` re-exports. `rsigma rule fmt` and LSP formatting need it. Disable default features for `wasm32-unknown-unknown` builds. |
 | `schema` | no | `schemars` | `schemars::JsonSchema` derives on the config-facing types, including `RulesetSpec` and its selector and overlay types. `rsigma-cli` enables it so `config schema` covers the `rulesets:` section. {{ added "0.28.0" }} |
+
+## `rsigma-ir`
+
+The intermediate representation and the [IR document](../guide/ir-documents.md) format. Both features are off by default.
+
+| Feature | Default | Pulls in | What it enables |
+|---------|---------|----------|-----------------|
+| `schema` | no | `schemars`, `rsigma-parser/schema` | `schemars::JsonSchema` derives on `IrDocument` and every HIR type it reaches, and `document::document_schema`, which generates the committed `crates/rsigma-ir/schema/ir-document.schema.json` with every object closed. {{ added "0.30.0" }} |
+| `fix` | no | `rsigma-parser/fix` | `document::fix_document` and `FixedDocument`: apply the safe lint fixes to an IR document's rules and re-encode it. `rsigma-cli`, `rsigma-mcp`, and `rsigma-lsp` enable it for `rule lint --fix`, `fix_rules`, and the editor fix-all action. {{ added "0.30.0" }} |
 
 ## `rsigma-mcp`
 
@@ -102,6 +111,14 @@ STIX 2.1 library crate. **Data Model + Serialization** is complete with `serde` 
 | `taxii-store` | no | `taxii`, `store` | TAXII collection ingest into a `StixStore`. |
 
 Without the `serde` feature, only **Core Foundation** APIs are available (typed IDs, vocab tables, programmatic model types; no bundle parsing). Enable `pattern` for the Pattern Engine (implies `serde`). Enable `validate` for the Validation Pipeline (`cargo build -p rstix --features validate`).
+
+## `rsigma-py`
+
+The [Python bindings](../library/python.md), built with maturin into the `rsigma` wheel.
+
+| Feature | Default | Pulls in | What it enables |
+|---------|---------|----------|-----------------|
+| `daemon` | yes | the `rsigma` CLI library with its default features | `rsigma.Daemon`, the in-process daemon. Without it, `rsigma.Daemon` is absent and `rsigma.__features__` does not contain `"daemon"`. Build without it with `maturin develop --no-default-features`. {{ added "0.30.0" }} |
 
 ## Building with features
 
@@ -138,7 +155,7 @@ If a feature combination matters to you (and especially if a build with `--no-de
 
 {{ added "0.22.0" }}
 
-The binary embeds the `rsigma` crate's enabled Cargo features at compile time. `--help` is not a detector: several features have no unique flag (`evtx`, `logfmt`, `cef`, `daemon-otlp`), and `--input-format` is a free string so clap never lists the gated values.
+The binary embeds the `rsigma` crate's enabled Cargo features at compile time. `--help` is not a detector: several features have no unique flag (`logfmt`, `cef`, `daemon-otlp`), and `--input-format` is a free string so clap never lists the gated values.
 
 ```bash
 # One enabled feature per line (script-friendly).
@@ -157,3 +174,9 @@ rsigma --help
 - [Installation](../getting-started/installation.md) for prebuilt binaries (which use `--all-features`) and source builds.
 - [Performance Tuning](../guide/performance-tuning.md) for when `daachorse-index` actually pays off.
 - [NATS Streaming](../guide/nats-streaming.md), [OTLP Integration](../guide/otlp-integration.md), [Input Formats](../guide/input-formats.md) for what each feature gates in practice.
+
+## `maintenance-schedules`
+
+{{ added "0.30.0" }}
+
+Recurring maintenance windows use `croner` and `chrono-tz` behind the `maintenance-schedules` feature, enabled by the `rsigma` CLI's default features. Without it, a window with a `schedule` is rejected with an error naming the feature.

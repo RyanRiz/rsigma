@@ -62,7 +62,7 @@ An envelope that pairs the resolved tree with the per-leaf source map.
 }
 ```
 
-`ignored_keys` {{ added "0.27.0" }} lists the protected keys dropped from project files as `{ "file", "key" }` objects. `skipped_files` {{ added "unreleased" }} lists discovered files that failed the [ownership check](../../reference/configuration.md#file-ownership) as `{ "file", "reason" }` objects. `refused_delegations` {{ added "unreleased" }} lists the `convert` groups `backend build` would refuse to hand to sigma-cli, as `{ "group", "message" }` objects. JSON mode prints no stderr warning for any of them.
+`ignored_keys` {{ added "0.27.0" }} lists the protected keys dropped from project files as `{ "file", "key" }` objects. `skipped_files` {{ added "0.29.0" }} lists discovered files that failed the [ownership check](../../reference/configuration.md#file-ownership) as `{ "file", "reason" }` objects. `refused_delegations` {{ added "0.29.0" }} lists the `convert` groups `backend build` would refuse to hand to sigma-cli, as `{ "group", "message" }` objects. JSON mode prints no stderr warning for any of them.
 
 ### YAML mode
 
@@ -91,7 +91,7 @@ rsigma config show --format yaml > effective.yaml
 
 Diff what your repo's `.rsigmarc` adds on top of the user defaults:
 
-```bash
+```bash {sandbox-exit=1}
 diff <(rsigma config show --config ~/.config/rsigma/config.yaml --format yaml) \
      <(rsigma config show --format yaml)
 ```

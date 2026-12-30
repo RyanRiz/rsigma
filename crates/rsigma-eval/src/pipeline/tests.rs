@@ -4174,3 +4174,49 @@ fn fifo_pipeline_bounded_error() {
     let error = result.unwrap_err().to_string();
     assert!(error.contains("not a regular file"), "{error}");
 }
+
+#[test]
+fn detection_item_processing_item_applied_follows_map_cidr() {
+    let rule = conformance_rule("  sel:\n    F|cidr: 192.168.0.0/16\n    G|cidr: 10.0.0.0/8");
+    let pipeline = parse_pipeline(
+        "name: applied\ntransformations:\n  - id: widen\n    type: map_cidr\n    mapping:\n      '192.168.0.0/16': ['192.168.0.0/16', '209.0.0.0/16']\n  - type: field_name_prefix\n    prefix: p_\n    detection_item_conditions:\n      - type: processing_item_applied\n        processing_item_id: widen\n",
+    )
+    .unwrap();
+    let transformed = transform_rule(&[pipeline], &rule).unwrap();
+    let names: Vec<_> = conformance_items(&transformed.rule)
+        .iter()
+        .map(|item| item.field.name.as_deref().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["p_F", "G"]);
+}
+
+#[test]
+fn apply_modifiers_first_applies_map_cidr() {
+    let rule = apply_first(
+        "  sel:\n    F|cidr: 10.0.0.0/8",
+        "  - id: widen\n    type: map_cidr\n    mapping:\n      '10.0.0.0/8': ['10.0.0.0/8', '209.0.0.0/16']\n",
+    );
+    let items = conformance_items(&rule);
+    assert_eq!(item_texts(&items[0]), ["10.0.0.0/8", "209.0.0.0/16"]);
+}
+
+#[test]
+fn seeded_state_is_kept_and_overwritten() {
+    let mut collection = rsigma_parser::parse_sigma_yaml(
+        "title: Rule\nlogsource:\n    product: windows\ndetection:\n    selection:\n        CommandLine|contains: whoami\n    condition: selection\n",
+    )
+    .unwrap();
+    let mut rule = collection.rules.remove(0);
+    let pipeline = parse_pipeline(
+        "name: state\ntransformations:\n  - type: set_state\n    key: table\n    value: from_pipeline\n",
+    )
+    .unwrap();
+    let mut seed = PipelineState::default();
+    seed.state
+        .insert("table".to_string(), serde_json::json!("seeded"));
+    seed.state
+        .insert("other".to_string(), serde_json::json!("kept"));
+    let state = apply_pipelines_with_state_from(&[pipeline], &mut rule, seed).unwrap();
+    assert_eq!(state.state["table"], serde_json::json!("from_pipeline"));
+    assert_eq!(state.state["other"], serde_json::json!("kept"));
+}

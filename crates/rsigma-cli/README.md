@@ -12,6 +12,12 @@ This binary is part of the [rsigma workspace].
 cargo install rsigma
 ```
 
+The same binary, built with every feature, is on PyPI as `rsigma-cli`:
+
+```bash
+pip install rsigma-cli
+```
+
 ## Quick Start
 
 ```bash
@@ -72,6 +78,7 @@ These flags work with every subcommand, mirroring how `--log-format` does, and t
 |------|---------|-------------|
 | `--output-format <FORMAT>` | TTY-aware (pretty `json` on a terminal, `ndjson` when piped) | One of `json`, `ndjson`, `table`, `csv`, `tsv`. `engine eval`, `rule fields`, and `rule lint` honour every value; `backend convert` honours `json` (wraps queries) and warns + falls back to raw text for `table`/`csv`/`tsv`. |
 | `--color <CHOICE>` | `auto` | One of `auto`, `always`, `never`. `auto` honours `NO_COLOR` and disables colour when stdout is not a TTY. |
+| `--tls-client-kx-policy <POLICY>` | `prefer-pq` | One of `prefer-pq`, `require-pq`, `cnsa2`. Key exchange policy for every outbound TLS connection. `require-pq` accepts only post-quantum groups; `cnsa2` restricts key exchange to ML-KEM-1024, cipher suites to AES-256-GCM, and certificate algorithms to ECDSA P-384 or ML-DSA-87. Config key: `global.tls_client_kx_policy`; env: `RSIGMA_GLOBAL__TLS_CLIENT_KX_POLICY`. |
 | `--quiet`, `-q` | off | Suppress every non-data line (progress, stats, fallback warnings). Errors still go to stderr. |
 | `--no-stats` | off | Suppress only the trailing summary; progress messages still appear. |
 | `--log-format <FORMAT>` | unset | When set, initialises a stderr `tracing` subscriber in `text` or `json`. Diagnostic logs only; does not affect stdout. |
@@ -174,11 +181,11 @@ Parse a Sigma YAML file and output the AST as JSON.
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
 | `path` | positional | required | Path to a Sigma YAML file |
-| `--pretty` / `-p` | flag | `false` | Pretty-print JSON output even when stdout is not a terminal |
+| `--pretty` / `-p` | flag | | Accepted for compatibility; has no effect. Use `--output-format json` for pretty JSON through a pipe |
 
 ```bash
 rsigma rule parse rule.yml                  # pretty JSON on a terminal, compact JSON when piped
-rsigma rule parse rule.yml --pretty | less  # pretty JSON through a pipe
+rsigma rule parse rule.yml --output-format json | less  # pretty JSON through a pipe
 ```
 
 ### `rule validate`: Validate a rule file or a directory of rules
@@ -291,7 +298,7 @@ Run rsigma as a long-running daemon that continuously reads NDJSON from stdin, e
 Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and supports hot-reload: adding, modifying, or removing `.yml`/`.yaml` files in the rules directory or any pipeline file passed via `-p` triggers an automatic reload (rules and pipelines are re-read together). SIGHUP and the `/api/v1/reload` endpoint also trigger reloads. The daemon is designed for production deployment behind a log collector (e.g. `hel run | rsigma engine daemon ...`) or an event bus.
 
 > [!TIP]
-> Correlation rules also work in `engine eval` mode within a single run (via stdin or `@file`), but `engine daemon` mode is recommended for continuous stateful tracking with hot-reload and state persistence.
+> `engine eval` correlates events within one file or stdin stream. Use `engine daemon` for continuous correlation with hot-reload and state persistence.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
@@ -307,7 +314,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--jsonpath` | string | none | JSONPath (RFC 9535) query (conflicts with `--jq`) |
 | `--include-event` | flag | `false` | Include full event JSON in each detection match. Enrichers that read `${detection.fields.*}` or `${detection.event.*}` do not need it; the daemon retains events for them and strips them before delivery |
 | `--pretty` | flag | `false` | Pretty-print JSON output |
-| `--api-addr` | string | `0.0.0.0:9090` | Address for health, metrics, and management API server |
+| `--api-addr` | string | `127.0.0.1:9090` | Address for health, metrics, and management API server |
 | `--api-token-env` | string | none | Require bearer-token auth on the API; the named environment variable holds the single accepted token (full admin permissions). For per-token roles and granular `resource:action` permissions use the `daemon.api.auth` config block instead (mutually exclusive). `GET /healthz` and `GET /readyz` stay open. |
 | `--allow-plaintext` | flag | `false` | Permit plaintext on a non-loopback `--api-addr`. Loopback and `unix://` always allow plaintext. |
 | `--allow-unauthenticated` | flag | `false` | Permit an unauthenticated API on a non-loopback `--api-addr`. Without it, a public bind needs bearer tokens or `--tls-client-ca`. |
@@ -342,7 +349,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--keep-state` | flag | `false` | Force restore correlation state on startup, even during replay (conflicts with `--clear-state`) |
 | `--timestamp-fallback` | string | `"wallclock"` | `wallclock` (substitute current time) or `skip` (omit from correlation) when events lack parseable timestamps |
 | `--max-future-skew` | duration | **5m** | How far an event timestamp may be ahead of the wall clock; events further ahead skip correlation, a smaller lead is clamped (`daemon.correlation.max_future_skew`) |
-| `--source` | repeatable | `[]` | External source file(s) or directory of source files. Loads dynamic source declarations independently of pipeline files. See [External source files](#external-source-files) |
+| `--source` | repeatable | `[]` | External source file(s) or directory of source files. Loads dynamic source declarations independently of pipeline files. Reloads without a restart on file change, `SIGHUP`, and `POST /api/v1/reload`; the paths are read at startup. See [External source files](#external-source-files) |
 | `--allow-remote-include` | flag | `false` | Allow `include` directives in dynamic pipelines to reference remote (HTTP/NATS) sources. Local sources (file/command) are always permitted |
 | `--strict-rules` | flag | `false` | Refuse to load a rule set in which any rule fails to parse. Without it, rules that fail to parse are skipped and only a load in which every rule fails is refused. A refused startup load exits with code 2; a refused reload keeps the current rules |
 
@@ -350,7 +357,8 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `--replay-from-sequence` | integer | none | Replay from a specific JetStream stream sequence number |
+| `--replay-from-sequence` | integer | none | Replay from a specific JetStream stream sequence number; refused with more than one `nats_tenants` entry, whose streams number their messages apart |
+| `--tenant-replay-from-sequence` | `TENANT=SEQ` | none | Replay one tenant's `nats_tenants` stream from a sequence of that stream; repeat per tenant, the tenants not named resume |
 | `--replay-from-time` | string | none | Replay from a timestamp (ISO 8601, e.g. `2026-01-15T10:00:00Z`) |
 | `--replay-from-latest` | flag | `false` | Start from the latest message, skipping stream history |
 | `--consumer-group` | string | none | Shared durable consumer name for load balancing across daemon instances (env: `RSIGMA_CONSUMER_GROUP`) |
@@ -361,6 +369,7 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--nats-nkey` | string | none | NKey seed (env: `NATS_NKEY`) |
 | `--nats-tls-cert` | path | none | Client certificate for mutual TLS (requires `--nats-tls-key`); also requires TLS on NATS connections |
 | `--nats-tls-key` | path | none | Client private key for mutual TLS (requires `--nats-tls-cert`) |
+| `--nats-tls-ca` | path | none | CA certificate (PEM) the server's certificate must chain to, trusted instead of the system's roots; also requires TLS on NATS connections |
 | `--nats-require-tls` | flag | `false` | Require TLS on NATS connections |
 
 **TLS flags** (require `daemon-tls` feature):
@@ -372,9 +381,10 @@ Unlike `engine eval`, the daemon stays alive after stdin reaches EOF and support
 | `--tls-key-password` | string | none | Password for an encrypted `--tls-key` (env: `RSIGMA_TLS_KEY_PASSWORD`). Currently rejected with a clear hint pointing at `openssl rsa` for offline decryption. |
 | `--tls-client-ca` | path | none | PEM bundle of trusted CAs for inbound client certificate verification (mTLS). |
 | `--tls-min-version` | string | `"1.3"` | Minimum TLS protocol version: `1.2` or `1.3`. |
+| `--tls-kx-policy` | string | `"prefer-pq"` | Key exchange policy for the API listener: `prefer-pq`, `require-pq`, or `cnsa2`. `require-pq` and `cnsa2` need TLS 1.3; `cnsa2` also requires an ECDSA P-384 or ML-DSA-87 served chain (config: `daemon.api.tls.kx_policy`). |
 | `--tls-handshake-timeout` | duration | `10s` | Time allowed to complete the TLS handshake. Handshakes run off the accept path, at most 256 at once (config: `daemon.api.tls.handshake_timeout`) |
 
-Every build refuses to start on a non-loopback TCP `--api-addr` without `--tls-cert`/`--tls-key` or an explicit `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or an explicit `--allow-unauthenticated`. With TLS configured, the same socket serves HTTP REST, `/metrics`, OTLP/HTTP, and OTLP/gRPC over a single TLS connection via ALPN (advertises both `h2` and `http/1.1`). Crypto provider is `aws-lc-rs`, matching the NATS client TLS path. Certificate hot-reload is cross-platform: any of the hot-reload triggers below re-reads the cert/key from disk and atomically swaps the active `rustls::ServerConfig` via `Arc<ArcSwap<…>>` without dropping inflight TLS connections.
+Every build refuses to start on a non-loopback TCP `--api-addr` without `--tls-cert`/`--tls-key` or an explicit `--allow-plaintext`, and without authentication (bearer tokens or `--tls-client-ca`) or an explicit `--allow-unauthenticated`. With TLS configured, the same socket serves HTTP REST, `/metrics`, OTLP/HTTP, and OTLP/gRPC over a single TLS connection via ALPN (advertises both `h2` and `http/1.1`). Crypto provider is `aws-lc-rs` with hybrid ML-KEM offered first on TLS 1.3; `--tls-kx-policy` can require post-quantum groups or CNSA 2.0 algorithms. Certificate hot-reload is cross-platform: any of the hot-reload triggers below re-reads the cert/key from disk and atomically swaps the active `rustls::ServerConfig` via `Arc<ArcSwap<…>>` without dropping inflight TLS connections.
 
 \* Feature-gated: `logfmt` requires the `logfmt` feature, `cef` requires the `cef` feature.
 
@@ -574,7 +584,7 @@ The `tracing` spans installed on hot paths (batch processing, source resolution,
 
 **State persistence:** when `--state-db` is set, correlation state (window entries, suppression timestamps, event buffers) is persisted to a SQLite database. State is loaded on startup, saved periodically (default every 30s, configurable via `--state-save-interval`), and saved on graceful shutdown. This allows correlation windows to survive daemon restarts. For example, an `event_count` correlation that saw 2 of 3 required events before a restart will resume from 2 after restarting. The database uses WAL journal mode and stores a single JSON snapshot row. Correlation entries are keyed by stable rule identifiers (id/name), so state survives rule reloads even if internal ordering changes.
 
-**State restore during replay:** when restarting with a NATS replay flag (`--replay-from-sequence`, `--replay-from-time`, `--replay-from-latest`), the daemon automatically decides whether to restore or clear correlation state based on the replay direction. The last-acked NATS stream sequence and timestamp are stored in SQLite alongside the snapshot. If the replay starts after the stored position (forward catch-up), state is restored safely. If the replay starts at or before the stored position (backward replay or forensic investigation), state is cleared to prevent double-counting. Use `--keep-state` to override the automatic decision and always restore, or `--clear-state` to always start fresh.
+**State restore during replay:** when restarting with a NATS replay flag (`--replay-from-sequence`, `--replay-from-time`, `--replay-from-latest`), the daemon automatically decides whether to restore or clear correlation state based on the replay direction. The last-acked NATS stream sequence and timestamp are stored in SQLite alongside the snapshot. If the replay starts after the stored position (forward catch-up), state is restored safely. If the replay starts at or before the stored position (backward replay or forensic investigation), state is cleared to prevent double-counting. Use `--keep-state` to override the automatic decision and always restore, or `--clear-state` to always start fresh. With `daemon.input.nats_tenants`, each tenant's stream keeps its own stored position and each tenant is decided against it: the tenants whose replay would count events twice have their correlation state cleared and the others' is restored, and alert-pipeline, risk, and disposition state are restored only when every tenant's is.
 
 **Timestamp fallback:** the `--timestamp-fallback` flag controls how correlation windows handle events without parseable timestamp fields. The default `wallclock` substitutes the current time (suitable for live streaming). The `skip` mode omits the event from correlation state updates while still firing stateless detections, which prevents wall-clock times from corrupting temporal windows during forensic replay of historical data.
 
@@ -649,16 +659,18 @@ Optional server-side `--level` (minimum severity) and `--rule` (case-insensitive
 
 ### `engine eval`: Evaluate events against rules
 
-Evaluate JSON events against Sigma detection and correlation rules.
+Evaluate events from files, directories, stdin, or an inline JSON argument against Sigma detection and correlation rules.
 
 > [!TIP]
-> Eval mode builds correlation state in memory for the duration of a single run, so correlation rules fire when multiple events are processed together (via stdin or `@file`). State is not persisted between runs. For continuous correlation over time, use `daemon` mode.
+> Each file is independent. Eval finalizes correlations at the end of each file and starts the next with empty windows. To correlate across files, send one ordered NDJSON stream to stdin.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Path to Sigma rule file or directory |
-| `--event` / `-e` | string | none | A single event as a JSON string, or `@path` to read from a file. Supports NDJSON files and `.evtx` (Windows Event Log) files (requires `evtx` feature). If omitted, reads NDJSON from stdin |
-| `--output` / `-o` | path | stdout | Write results to a file instead of stdout (created or truncated). NDJSON unless `--output-format` is set; the summary stays on stderr |
+| `--event`/`-e` | string | stdin | One inline JSON event or repeated `-e @path` arguments for files and directories. Inline JSON cannot be repeated or mixed with paths |
+| `--evtx-shape` | string | `flat` | Record layout for `.evtx` files: `flat`, `nested`, or `both`. Overrides `eval.evtx_shape` |
+| `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for parallel detection on regular NDJSON and EVTX files and for EVTX decoding. CLI only |
+| `--output`/`-o` | path | stdout | Create or truncate the results file after checking all inputs. NDJSON unless `--output-format` is set; the summary stays on stderr |
 | `--pretty` | flag | **false** | Pretty-print JSON output |
 | `--pipeline` / `-p` | repeatable | `[]` | Processing pipeline YAML file(s), applied in priority order |
 | `--jq` | string | none | jq filter to extract event payload (conflicts with `--jsonpath`) |
@@ -675,12 +687,13 @@ Evaluate JSON events against Sigma detection and correlation rules.
 | `--syslog-tz` | string | `"+00:00"` | Default timezone for RFC 3164 syslog (e.g. `+05:00`, `-08:00`) |
 | `--syslog-strip-bom` | bool | `true` | Strip a leading UTF-8 BOM from RFC 5424 syslog messages. Pass `false` to keep it byte-for-byte |
 | `--fail-on-detection` | flag | `false` | Exit with code 1 when any detection or correlation fires. Useful for CI/CD pipelines |
+| `--strict-rules` | flag | `false` | Exit with code 2 when any rule fails to parse. Without it, rules that fail to parse are skipped and only a load in which every rule fails exits 2 |
 | `--bloom-prefilter` | flag | `false` | Enable bloom-filter pre-filtering of positive substring matchers (see `crates/rsigma-eval/README.md` for the trade-off) |
 | `--bloom-max-bytes` | integer | **1048576** | Memory budget for the bloom index (no effect without `--bloom-prefilter`) |
 | `--cross-rule-ac` | flag | `false` | Enable cross-rule Aho-Corasick pre-filter (requires `--features daachorse-index`; see `crates/rsigma-eval/README.md`) |
 | `--logsource-routing` | flag | `false` | Enable conflict-based logsource pruning: skip rules whose `product`/`service`/`category` conflicts with the event's logsource (fail-open; see `docs/guide/logsource-routing.md`) |
 | `--logsource-field-map` | string | unset | Event field names per dimension, as `product=...,service=...,category=...` (default `product`/`service`/`category`) |
-| `--event-logsource` | string | unset | Static event logsource when the field is absent, as `product=windows,...` (an `-e @file.evtx` input implies `product: windows`) |
+| `--event-logsource` | string | unset | Static event logsource when the field is absent, as `product=windows,...`. With logsource routing enabled, only EVTX files default to Windows when no product is set |
 | `--observe-fields` | flag | `false` | Record the field keys of every evaluated event and emit a coverage report at end-of-run (gap signal + broken-coverage signal). Same JSON shape as the daemon's `GET /api/v1/fields` endpoint |
 | `--observe-fields-max-keys` | integer | **10000** | Hard ceiling on distinct field names tracked. Overflow is counted via `overflow_dropped` in the report. No effect without `--observe-fields` |
 | `--observe-fields-report` | path | none | Path to write the report. Defaults to stderr when omitted so detections on stdout stay machine-consumable. No effect without `--observe-fields` |
@@ -703,24 +716,26 @@ cat events.ndjson | rsigma engine eval -r path/to/rules/
 rsigma engine eval -r rules/ -p sysmon.yml -p custom.yml -e '...'
 ```
 
-The `@file` syntax is equivalent to piping the file via stdin but avoids the pipe:
+**Directories and multiple files:**
 
 ```bash
-# These are equivalent:
-rsigma engine eval -r rules/ -e @events.ndjson
-cat events.ndjson | rsigma engine eval -r rules/
+rsigma engine eval -r rules/ -e @logs/ -e @events.jsonl -o matches.ndjson
 ```
+
+Eval reads paths in argument order and walks each directory recursively, sorting files by relative path. It reads `.ndjson` and `.jsonl` as JSON lines, applies `--evtx-shape` to every `.evtx` file, and uses `--input-format` for other files. Keep `-o` outside all input directories, even for a new output file. Eval rejects symlinks and hard links to any input file.
 
 **EVTX (Windows Event Log) files** (requires `evtx` feature):
 
-Files with a `.evtx` extension are automatically detected and parsed as binary Windows Event Log files. Each record is converted to JSON and evaluated against the loaded rules.
+Files with a `.evtx` extension expose flat Windows fields such as `EventID`, `Computer`, and `TargetUserName` by default. For rules, filters, or pipelines that use `Event.System.*` or `Event.EventData.*`, add `--evtx-shape nested` to restore the previous layout. Use `--evtx-shape both` for mixed rules. With `flat` and `both`, correlation prefers `TimeCreated` over generic defaults unless you specify a timestamp field.
+
+Use the same [EVTX shape](https://rsigma.io/guide/input-formats/#choose-a-record-shape) for `rule backtest` corpora, `rule draft` exemplars and baselines, and `rule tune` false-positive and true-positive files. Only `engine eval` reads `eval.evtx_shape` from config.
 
 ```bash
 # Evaluate Sigma rules against a Windows Event Log file
 rsigma engine eval -r rules/ -e @security.evtx
 
-# With a pipeline and pretty output
-rsigma engine eval -r rules/ -p sysmon.yml -e @Microsoft-Windows-Sysmon.evtx --pretty
+# Add Sysmon EventID conditions by rule category
+rsigma engine eval -r rules/ -p sysmon -e @Microsoft-Windows-Sysmon.evtx --pretty
 ```
 
 **Event extraction (jq / JSONPath):**
@@ -979,6 +994,8 @@ Walks an event corpus (a file or a directory, recursively), evaluates every reco
 |----------|------|---------|-------------|
 | `--rules` / `-r` | path | required | Sigma rule file or directory (or `backtest.rules` in a config file) |
 | `--corpus` | repeatable | required | Corpus file or directory; `.ndjson`/`.jsonl` as NDJSON, `.evtx` via the evtx feature, else `--input-format` |
+| `--evtx-shape` | string | `flat` | Record layout for all `.evtx` corpus files: `flat`, `nested`, or `both` |
+| `--detect-threads` | integer | `RAYON_NUM_THREADS`, then Rayon's default | Workers for detection within each regular NDJSON or EVTX file and for EVTX decoding. CLI only |
 | `--expectations` | path | none | Expectations YAML (per-rule assertions); without it, backtest prints per-rule stats only |
 | `--unexpected` | string | `warn` | Policy for an uncovered fire: `fail`, `warn`, `ignore`. Overrides the expectations-file default |
 | `--pipeline` / `-p` | repeatable | `[]` | Processing pipeline(s) to apply |
@@ -1176,7 +1193,7 @@ Read Sigma YAML (one or more documents) from stdin and output the AST as JSON.
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `--pretty` / `-p` | flag | `false` | Pretty-print JSON output even when stdout is not a terminal |
+| `--pretty` / `-p` | flag | | Accepted for compatibility; has no effect. Use `--output-format json` for pretty JSON through a pipe |
 
 ```bash
 cat rule.yml | rsigma rule stdin
@@ -1201,7 +1218,7 @@ rsigma rule migrate-sources -p pipeline.yml -o sources.yml --dry-run         # p
 
 ## File Discovery
 
-All subcommands that accept a directory path scan recursively for `.yml` and `.yaml` files only.
+Rule directories are scanned recursively for `.yml` and `.yaml` files. Event directories use the input formats below.
 
 - **Rule loading:** Files are parsed individually; parse errors are accumulated (not fatal). Rules, correlations, and filters from all files are merged into a single collection.
 - **Lint config discovery:** Walks ancestor directories from the target path upward, looking for `.rsigma-lint.yml` or `.rsigma-lint.yaml`, no higher than the working directory for a relative path or `$HOME` and the current filesystem for an absolute one. A config above the checkout being linted is skipped when another account could have written it. The `--config` flag overrides auto-discovery.
@@ -1211,9 +1228,10 @@ All subcommands that accept a directory path scan recursively for `.yml` and `.y
 | Mode | Input format | Behavior |
 |------|-------------|----------|
 | `rsigma engine eval -e '...'` | Inline JSON string | Parses the string as a single JSON object and evaluates it |
-| `rsigma engine eval -e @path` | NDJSON file | Reads the file line-by-line as NDJSON (same behavior as stdin) |
-| `rsigma engine eval -e @path.evtx` | EVTX binary file | Parses the binary Windows Event Log file and evaluates each record (requires `evtx` feature) |
-| `rsigma engine eval` (no `--event`) | NDJSON from stdin | Each non-blank line is parsed as JSON. Blank lines are skipped. Exits after EOF |
+| `rsigma engine eval -e @events.ndjson` | NDJSON or JSONL file | Reads one event per line and evaluates regular files in bounded parallel batches. Correlation and output follow input order |
+| `rsigma engine eval -e @path.evtx` | EVTX binary file | Decodes chunks in parallel and evaluates bounded batches in file order (requires `evtx` feature) |
+| `rsigma engine eval -e @logs/ -e @events.jsonl` | Directories and files | Reads paths in argument order and sorts each directory by relative path. Correlation state resets between files |
+| `rsigma engine eval` (no `--event`) | NDJSON from stdin | Evaluates each event immediately, even when stdin is redirected from a file. Skips blank lines and exits after EOF |
 | `rsigma engine daemon` | NDJSON from stdin | Continuous stdin reader; stays alive after EOF. Exposes HTTP APIs for management |
 | `rsigma engine daemon --input http` | NDJSON via HTTP POST | Events sent to `POST /api/v1/events`. Stays alive, exposes all APIs |
 | `rsigma engine daemon --input nats://...` | NATS JetStream | Subscribes to a JetStream subject. At-least-once delivery with deferred ack |
@@ -1268,7 +1286,6 @@ The `event` field is present only when `--include-event` is set.
 - `Event filter: jq 'EXPR'` or `Event filter: jsonpath 'EXPR'` when using `--jq`/`--jsonpath`
 - `No matches.` when a single event yields no matches
 - `Invalid JSON event: ...` on parse error (single event)
-- `Invalid JSON on line N` for NDJSON parse errors (continues processing)
 - `Processed N events, M matches.` (detection-only) or `Processed N events, M detection matches, K correlation matches.` (with correlations)
 
 ## Pipeline Loading
@@ -1982,6 +1999,31 @@ rsigma rule lint rules/ --fail-level warning   # exit 1 on warnings or errors
 rsigma rule lint rules/ --fail-level info      # exit 1 on any finding
 rsigma rule lint rules/                        # default: exit 1 only on errors
 ```
+
+## Library
+
+The crate also builds an `rsigma` library next to the `rsigma` binary. `rsigma::run()` is the whole CLI as a function returning `ExitCode`, and behind the `daemon` feature `rsigma::embed` runs `engine daemon` inside the host process:
+
+```rust,no_run
+use std::time::Duration;
+use rsigma::embed::{EmbedOptions, EmbeddedEvent, start};
+
+let mut daemon = start(
+    vec!["--rules".to_string(), "rules/".to_string()],
+    EmbedOptions::default(),
+)
+.unwrap();
+daemon
+    .push_blocking(EmbeddedEvent {
+        data: br#"{"EventID":4625}"#.to_vec(),
+        event_id: None,
+    })
+    .unwrap();
+let _ = daemon.recv_result_timeout(Duration::from_secs(2));
+daemon.stop(Duration::from_secs(10)).unwrap();
+```
+
+`start` takes `engine daemon` flags without the subcommand words, adds the in-process `embedded://` input (unless `--input` is given) and output, and returns a `DaemonHandle` once the rules are loaded. Errors are a `DaemonExit` with the CLI exit code and message instead of a process exit. The HTTP API opens only with `--api-addr`. The egress policy, the TLS key-exchange policy, and the detection thread pool size are process-wide, so a second daemon in the same process must use the same values. The Python bindings' `rsigma.Daemon` wraps this API. See [Embedding](https://rsigma.io/library/embedding/).
 
 ## License
 

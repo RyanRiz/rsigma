@@ -42,6 +42,22 @@ pub enum Selector {
     Enrichment(Vec<String>),
     /// `correlation.group_key.<field>`: a group-by value (correlation only).
     CorrelationGroupKey(String),
+    /// `correlation.absence.status`: the status of an absence status result,
+    /// `fired` for every other correlation, and absent for detections.
+    CorrelationAbsenceStatus,
+}
+
+/// What a selector resolves to, with a value that was not computed kept
+/// apart from an absent one.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Resolution {
+    /// The selector resolved to this value.
+    Value(Value),
+    /// The selector resolved to nothing.
+    Absent,
+    /// The selector reads the field of an enricher that was skipped or shed
+    /// for the result, so whatever is there was not computed.
+    Unenriched,
 }
 
 /// A selector string that failed to parse, naming the offending selector so
@@ -77,6 +93,9 @@ impl Selector {
         }
         if s == "level" {
             return Ok(Selector::Level);
+        }
+        if s == "correlation.absence.status" {
+            return Ok(Selector::CorrelationAbsenceStatus);
         }
         if let Some(rest) = s.strip_prefix("correlation.group_key.") {
             if rest.is_empty() {
@@ -119,6 +138,7 @@ impl Selector {
             Selector::Match(field) => format!("match.{field}"),
             Selector::Enrichment(path) => format!("enrichment.{}", path.join(".")),
             Selector::CorrelationGroupKey(field) => format!("correlation.group_key.{field}"),
+            Selector::CorrelationAbsenceStatus => "correlation.absence.status".to_string(),
         }
     }
 
@@ -170,28 +190,59 @@ impl Selector {
                     .map(|(_, v)| Value::String(v.clone())),
                 ResultBody::Detection(_) => None,
             },
+            Selector::CorrelationAbsenceStatus => match &result.body {
+                ResultBody::Correlation(c) => Some(Value::String(
+                    c.absence
+                        .as_ref()
+                        .and_then(|absence| absence.status)
+                        .map_or_else(|| "fired".to_string(), absence_status_text),
+                )),
+                ResultBody::Detection(_) => None,
+            },
         }
     }
 
-    /// Whether this selector reads the field of an enricher that `result`'s
-    /// `enrichment_status` lists as skipped or shed. `enrichment_fields` maps
-    /// each `inject_field` path to its enricher id; the longest prefix of an
-    /// `enrichment.<path>` selector found there names the enricher.
-    pub(crate) fn reads_unenriched(
+    /// Resolve this selector against a result, telling a value that was not
+    /// computed apart from one that is absent.
+    ///
+    /// `fields` maps each `inject_field` path to the ids of the enrichers
+    /// that write it. An `enrichment.<path>` selector is
+    /// [`Unenriched`](Resolution::Unenriched) when any enricher listed for
+    /// the longest prefix of `path` found there is in `result`'s
+    /// `enrichment_status`, whatever another enricher wrote at that path.
+    pub(crate) fn resolve_checked(
         &self,
         result: &EvaluationResult,
-        enrichment_fields: &HashMap<Vec<String>, String>,
+        fields: &HashMap<Vec<String>, Vec<String>>,
+    ) -> Resolution {
+        if self.is_unenriched(result, fields) {
+            return Resolution::Unenriched;
+        }
+        match self.resolve(result) {
+            Some(value) => Resolution::Value(value),
+            None => Resolution::Absent,
+        }
+    }
+
+    /// Whether [`resolve_checked`](Self::resolve_checked) finds this
+    /// selector [`Unenriched`](Resolution::Unenriched), without resolving
+    /// its value.
+    pub(crate) fn is_unenriched(
+        &self,
+        result: &EvaluationResult,
+        fields: &HashMap<Vec<String>, Vec<String>>,
     ) -> bool {
         let Selector::Enrichment(path) = self else {
             return false;
         };
-        if result.enrichment_status.is_empty() {
-            return false;
-        }
-        (1..=path.len())
-            .rev()
-            .find_map(|len| enrichment_fields.get(&path[..len]))
-            .is_some_and(|id| result.enrichment_status.contains_key(id))
+        !result.enrichment_status.is_empty()
+            && (1..=path.len())
+                .rev()
+                .find_map(|len| fields.get(&path[..len]))
+                .is_some_and(|ids| {
+                    ids.iter()
+                        .any(|id| result.enrichment_status.contains_key(id))
+                })
     }
 
     /// Resolve this selector to the text matchers compare: a string value
@@ -242,7 +293,24 @@ impl Selector {
                     .map(|(_, v)| Cow::Borrowed(v.as_str())),
                 ResultBody::Detection(_) => None,
             },
+            Selector::CorrelationAbsenceStatus => match &result.body {
+                ResultBody::Correlation(c) => Some(Cow::Owned(
+                    c.absence
+                        .as_ref()
+                        .and_then(|absence| absence.status)
+                        .map_or_else(|| "fired".to_string(), absence_status_text),
+                )),
+                ResultBody::Detection(_) => None,
+            },
         }
+    }
+}
+
+fn absence_status_text(status: rsigma_eval::AbsenceStatus) -> String {
+    match status {
+        rsigma_eval::AbsenceStatus::Retracted => "retracted".to_string(),
+        rsigma_eval::AbsenceStatus::Stalled => "stalled".to_string(),
+        rsigma_eval::AbsenceStatus::Resumed => "resumed".to_string(),
     }
 }
 
@@ -296,6 +364,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -322,6 +391,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -419,6 +489,99 @@ mod tests {
             Some(serde_json::json!("203.0.113.4"))
         );
         assert_eq!(sel.resolve(&detection()), None);
+    }
+
+    fn fields(entries: &[(&str, &[&str])]) -> HashMap<Vec<String>, Vec<String>> {
+        entries
+            .iter()
+            .map(|(path, ids)| {
+                (
+                    split_path(path),
+                    ids.iter().map(|id| id.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn with_status(mut result: EvaluationResult, ids: &[&str]) -> EvaluationResult {
+        for id in ids {
+            result.enrichment_status.insert(id.to_string(), "shed");
+        }
+        result
+    }
+
+    #[test]
+    fn two_enrichers_same_field_either_shed_is_unenriched() {
+        let fields = fields(&[("geo", &["geo_a", "geo_b"])]);
+        let sel = Selector::parse("enrichment.geo.country").unwrap();
+        for shed in ["geo_a", "geo_b"] {
+            assert_eq!(
+                sel.resolve_checked(&with_status(detection(), &[shed]), &fields),
+                Resolution::Unenriched,
+                "{shed} shed"
+            );
+        }
+        assert_eq!(
+            sel.resolve_checked(&detection(), &fields),
+            Resolution::Value(serde_json::json!("US"))
+        );
+    }
+
+    #[test]
+    fn prefix_match_unenriched() {
+        let sel = Selector::parse("enrichment.geo.country").unwrap();
+        let shed = with_status(detection(), &["geo"]);
+        assert_eq!(
+            sel.resolve_checked(&shed, &fields(&[("geo", &["geo"])])),
+            Resolution::Unenriched
+        );
+        // The longest prefix names the enricher: `geo.country` belongs to
+        // `country`, which ran, not to `geo`.
+        let longer = fields(&[("geo", &["geo"]), ("geo.country", &["country"])]);
+        assert_eq!(
+            sel.resolve_checked(&shed, &longer),
+            Resolution::Value(serde_json::json!("US"))
+        );
+        assert_eq!(
+            sel.resolve_checked(&with_status(detection(), &["country"]), &longer),
+            Resolution::Unenriched
+        );
+    }
+
+    #[test]
+    fn absent_vs_unenriched() {
+        let fields = fields(&[("geo", &["geo"]), ("user", &["user"])]);
+        let shed = with_status(detection(), &["user"]);
+        assert_eq!(
+            Selector::parse("enrichment.user.name")
+                .unwrap()
+                .resolve_checked(&shed, &fields),
+            Resolution::Unenriched
+        );
+        assert_eq!(
+            Selector::parse("enrichment.user.name")
+                .unwrap()
+                .resolve_checked(&detection(), &fields),
+            Resolution::Absent
+        );
+        assert_eq!(
+            Selector::parse("enrichment.other")
+                .unwrap()
+                .resolve_checked(&shed, &fields),
+            Resolution::Absent
+        );
+        assert_eq!(
+            Selector::parse("match.Missing")
+                .unwrap()
+                .resolve_checked(&shed, &fields),
+            Resolution::Absent
+        );
+        assert_eq!(
+            Selector::parse("match.SourceIp")
+                .unwrap()
+                .resolve_checked(&shed, &fields),
+            Resolution::Value(serde_json::json!("10.0.0.5"))
+        );
     }
 
     #[test]

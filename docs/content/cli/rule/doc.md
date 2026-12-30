@@ -30,10 +30,10 @@ The ADS bar (which statuses are enforced and which sections are required) is rea
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `<RULES>...` | required unless `--ruleset` | One or more Sigma rule files or directories of rules. Conflicts with `--ruleset`. |
+| `<RULES>...` | required unless `--ruleset` | One or more Sigma rule files or directories of rules. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md). `--scaffold` on a document needs exactly one detection rule: it prints the template as a `custom_attributes` JSON object, and with `--in-place` adds the missing keys to that rule's `custom_attributes` in the document. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to document instead of rule paths. Conflicts with `--scaffold` and `--in-place`. {{ added "0.28.0" }} |
 | `--scaffold` | off | Emit a `rsigma.ads.*` template for a single rule instead of a report. |
-| `--in-place` | off | With `--scaffold`, merge the template into the rule file's `custom_attributes:` block instead of printing it. The merge is refused, and the file left unchanged, when the result would not parse as the same rule plus the added sections. {{ added "unreleased" }} |
+| `--in-place` | off | With `--scaffold`, merge the template into the rule file's `custom_attributes:` block instead of printing it. The merge is refused, and the file left unchanged, when the result would not parse as the same rule plus the added sections. {{ added "0.29.0" }} |
 | `--format <FORMAT>` | `auto` | `auto` renders through `--output-format`; `markdown` emits the canonical ADS document per rule. |
 | `--missing-only` | off | Report only rules below the configured ADS bar. Filters the output only; the exit code is unchanged. |
 | `--fail-on-missing` | off | Exit 1 when any requested rule is below the bar. Makes `rule doc` a standalone CI gate. |
@@ -73,7 +73,7 @@ rsigma rule doc --scaffold rules/windows/whoami.yml --in-place
 |------|---------|
 | `0` | Success. Every requested rule met the bar, or a plain render, or a scaffold. |
 | `1` | `--fail-on-missing` found at least one rule below the configured ADS bar. |
-| `2` | A rule path could not be read. |
+| `2` | A rule path could not be read, or every rule failed to parse. {{ added "0.31.0" }} |
 | `3` | A bad flag (e.g. `--scaffold` on a directory) or unreadable config. |
 
 ## See also

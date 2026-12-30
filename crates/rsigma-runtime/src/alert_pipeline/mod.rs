@@ -34,11 +34,12 @@ pub use config::{
     GroupFile, GroupModeLabel, IncludeLabel, ScopeConfig, build_alert_pipeline,
     load_alert_pipeline_file, parse_alert_pipeline_config,
 };
+pub use dedup::AbsenceKey;
 pub use dedup::DedupStore;
 pub use grouping::{
     Caps, GroupMode, IncidentRef, IncidentResult, IncidentStore, IncludeMode, SampleMode,
 };
-pub use identity::IdentityKey;
+pub use identity::{IdentityKey, record_identity_digest};
 pub use matcher::{MatchOp, Matcher, MatcherError, MatcherSet, MatcherSpec, RegexLimits};
 pub use silence::{
     DEFAULT_MAX_SILENCE_DURATION, MAX_SILENCE_COMMENT_BYTES, MAX_SILENCE_MATCHERS,
@@ -99,8 +100,8 @@ pub struct AlertPipeline {
     max_silences: usize,
     silence_limits: SilenceLimits,
     tenant_quotas: AlertTenantQuotas,
-    /// The enricher id behind each `inject_field` path.
-    enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+    /// The ids of the enrichers behind each `inject_field` path.
+    enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
 }
 
 /// Per-tenant caps on alert-pipeline state. `None` leaves only the global cap
@@ -129,7 +130,7 @@ impl AlertPipeline {
         inhibit: Option<InhibitConfig>,
         max_silences: usize,
         silence_limits: SilenceLimits,
-        enrichment_fields: Arc<HashMap<Vec<String>, String>>,
+        enrichment_fields: Arc<HashMap<Vec<String>, Vec<String>>>,
     ) -> Self {
         AlertPipeline {
             scope,
@@ -315,6 +316,42 @@ impl AlertPipeline {
                     kept_uids.push(finding_uid.unwrap_or_default());
                 }
             };
+            let resolving = result
+                .as_correlation()
+                .and_then(|body| body.absence.as_ref())
+                .and_then(|absence| absence.status)
+                .is_some_and(|status| {
+                    matches!(
+                        status,
+                        rsigma_eval::AbsenceStatus::Retracted | rsigma_eval::AbsenceStatus::Resumed
+                    )
+                });
+            if resolving && let Some(absence) = dedup::AbsenceKey::of(&result) {
+                let status = result
+                    .as_correlation()
+                    .and_then(|body| body.absence.as_ref())
+                    .and_then(|absence| absence.status);
+                let reason = if status == Some(rsigma_eval::AbsenceStatus::Retracted) {
+                    "retraction"
+                } else {
+                    "resume"
+                };
+                if self.dedup.is_some()
+                    && let Some(summary) = state.dedup.resolve_absence(&absence, reason)
+                {
+                    state.resolved_dedup.push(summary);
+                    metrics.on_alert_retraction_resolution("dedup", 1);
+                }
+                if let Some(gcfg) = self.group.as_ref() {
+                    for emission in state.incidents.retract(&absence, gcfg) {
+                        state
+                            .resolved_incidents
+                            .push((emission.result, emission.links));
+                        metrics.on_alert_retraction_resolution("incident", 1);
+                    }
+                }
+            }
+
             if !self.scope.matches(&result) {
                 keep(result, finding_uid);
                 continue;
@@ -324,25 +361,43 @@ impl AlertPipeline {
             // source. `evaluate` also records non-inhibited results (including
             // ones about to be silenced) as active sources, so a silenced
             // source still inhibits its targets.
-            if let Some(icfg) = self.inhibit.as_ref()
-                && let Some(rule) = state.inhibit.evaluate(
-                    icfg,
-                    &result,
-                    now,
-                    self.tenant_quotas.inhibition_sources,
-                    |rule| {
-                        metrics.on_inhibit_source_refused(rule);
-                    },
-                )
-            {
-                metrics.on_alert_pipeline_inhibited(&rule);
-                continue;
+            if let Some(icfg) = self.inhibit.as_ref() {
+                let inhibited = if resolving {
+                    state.inhibit.evaluate_target(icfg, &result, now, metrics)
+                } else {
+                    state.inhibit.evaluate_counted(
+                        icfg,
+                        &result,
+                        now,
+                        self.tenant_quotas.inhibition_sources,
+                        |rule| {
+                            metrics.on_inhibit_source_refused(rule);
+                        },
+                        metrics,
+                    )
+                };
+                if let Some(rule) = inhibited {
+                    metrics.on_alert_pipeline_inhibited(&rule);
+                    continue;
+                }
             }
 
             // Silencing: an active silence mutes the result before dedup, so a
             // silenced result neither emits nor opens an incident.
-            if state.silences.active_match(&result, now).is_some() {
+            if state
+                .silences
+                .active_match_counted(&result, now, metrics)
+                .is_some()
+            {
                 metrics.on_alert_pipeline_silenced();
+                continue;
+            }
+
+            if resolving {
+                if self.strip_event {
+                    strip_event_payloads(&mut result);
+                }
+                keep(result, finding_uid);
                 continue;
             }
 
@@ -402,8 +457,9 @@ impl AlertPipeline {
             // store is still at its global cap, a first-fire for a new
             // fingerprint passes through un-deduped rather than opening another
             // alert, bounding memory, and counts as a cap refusal.
+            let absence_key = dedup::AbsenceKey::of(&result);
             if let (Some(cfg), Some(key)) = (self.dedup.as_ref(), dedup_key) {
-                if state.dedup.fold(&key, now) {
+                if state.dedup.fold(&key, now, absence_key.clone()) {
                     metrics.on_alert_pipeline_result("folded");
                     continue;
                 }
@@ -425,7 +481,9 @@ impl AlertPipeline {
                         new_fingerprint.unwrap_or_else(|| state.dedup.allocate_fingerprint(&key));
                     let fields = identity::display_values(key.names(), &cfg.fingerprint, &result);
                     let sample = dedup::sample_of(&result);
-                    state.dedup.insert(key, fingerprint, now, sample, fields);
+                    state
+                        .dedup
+                        .insert(key, fingerprint, now, sample, fields, absence_key);
                 }
                 metrics.on_alert_pipeline_result("emitted");
             }
@@ -439,12 +497,21 @@ impl AlertPipeline {
                     on_evict: || metrics.on_tenant_quota_eviction("incidents"),
                 };
                 let slot = group_slot.or_else(|| group_slot_for(&result));
+                if gcfg.mode == GroupMode::EntityGraph
+                    && gcfg
+                        .entities
+                        .iter()
+                        .any(|sel| sel.is_unenriched(&result, &self.enrichment_fields))
+                {
+                    metrics.on_alert_identity_incomplete("entity_graph");
+                }
                 if let Some(id) = state.incidents.assign_with_finding_uid(
                     gcfg,
                     &result,
                     slot,
                     finding_uid.as_deref().filter(|uid| !uid.is_empty()),
                     now,
+                    &self.enrichment_fields,
                     |guard| {
                         metrics.on_alert_pipeline_overmerge(guard_label(guard));
                     },
@@ -927,8 +994,11 @@ mod tests {
     use super::silence::SilenceSnap;
     use super::*;
     use crate::NoopMetrics;
-    use rsigma_eval::{DetectionBody, EvaluationResult, FieldMatch, ResultBody, RuleHeader};
-    use rsigma_parser::Level;
+    use rsigma_eval::{
+        AbsenceDetail, AbsenceStatus, CorrelationBody, DetectionBody, EvaluationResult, FieldMatch,
+        ResultBody, RuleHeader,
+    };
+    use rsigma_parser::{CorrelationType, Level};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -956,6 +1026,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -1048,8 +1119,8 @@ mod tests {
     fn enriched_pipeline(yaml: &str) -> AlertPipeline {
         let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
         let fields = HashMap::from([
-            (vec!["geo".to_string()], "geoip".to_string()),
-            (vec!["asn".to_string()], "asn_lookup".to_string()),
+            (vec!["geo".to_string()], vec!["geoip".to_string()]),
+            (vec!["asn".to_string()], vec!["asn_lookup".to_string()]),
         ]);
         build_alert_pipeline(file, Arc::new(fields)).unwrap()
     }
@@ -1135,6 +1206,173 @@ mod tests {
         assert_eq!(metrics.count("dedup"), 0);
     }
 
+    /// Runs every consumer of selector values on a detection whose `geoip`
+    /// enricher was shed. `geo` is written by `geoip` and `geo_backup`, so
+    /// the shed detection either holds the country `geo_backup` wrote or no
+    /// country at all; neither is a value any consumer may act on.
+    #[test]
+    fn unenriched_never_acts_as_value() {
+        let fields: Arc<HashMap<Vec<String>, Vec<String>>> = Arc::new(HashMap::from([(
+            vec!["geo".to_string()],
+            vec!["geoip".to_string(), "geo_backup".to_string()],
+        )]));
+        let with_geo = |mut r: EvaluationResult| {
+            r.header.enrichments = Some(serde_json::Map::from_iter([(
+                "geo".to_string(),
+                serde_json::json!({"country": "US"}),
+            )]));
+            r
+        };
+        let complete = |ip: &str, level: Level| with_geo(detection(ip, level));
+        let shed = |ip: &str, level: Level, written: bool| {
+            let mut r = detection(ip, level);
+            if written {
+                r = with_geo(r);
+            }
+            r.enrichment_status.insert("geoip".to_string(), "shed");
+            r
+        };
+        let build = |yaml: &str| {
+            let file: AlertPipelineFile = yaml_serde::from_str(yaml).unwrap();
+            let p = build_alert_pipeline(file, Arc::clone(&fields)).unwrap();
+            let mut st = AlertPipelineState::default();
+            st.set_enrichment_fields(Arc::clone(&fields));
+            st.silences.set_static(p.static_silences().to_vec());
+            (p, st)
+        };
+        let inhibit = "inhibit_rules:\n  - name: crit\n    source_match:\n      - selector: level\n        op: \"=\"\n        value: critical\n    target_match:\n      - selector: level\n        op: \"=\"\n        value: high\n    equal: [enrichment.geo.country]\n    duration: 5m\n";
+
+        type Case<'a> = (&'a str, Box<dyn Fn(bool) + 'a>);
+        let cases: Vec<Case> = vec![
+            (
+                "identity",
+                Box::new(|written| {
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let (p, mut st) = build(
+                        "dedup:\n  fingerprint: [rule, enrichment.geo.country]\n  resolve_timeout: 1h\n",
+                    );
+                    let kept = p.process(
+                        vec![
+                            shed("10.0.0.1", Level::High, written),
+                            shed("10.0.0.2", Level::High, written),
+                            complete("10.0.0.1", Level::High),
+                        ],
+                        &mut st,
+                        0,
+                        &metrics,
+                    );
+                    assert_eq!(kept.len(), 3, "no fold");
+                    assert_eq!(metrics.count("dedup"), 2);
+                }),
+            ),
+            (
+                "entity_graph",
+                Box::new(|written| {
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let (p, mut st) = build(
+                        "group:\n  mode: entity_graph\n  entities: [enrichment.geo.country]\n",
+                    );
+                    p.process(
+                        vec![
+                            shed("10.0.0.1", Level::High, written),
+                            complete("10.0.0.2", Level::High),
+                        ],
+                        &mut st,
+                        0,
+                        &metrics,
+                    );
+                    assert_eq!(st.incidents.len(), 2, "no edge");
+                    assert_eq!(metrics.count("entity_graph"), 1);
+                }),
+            ),
+            (
+                "inhibit",
+                Box::new(|written| {
+                    for (source, target, muted) in [
+                        (
+                            shed("10.0.0.1", Level::Critical, written),
+                            complete("10.0.0.1", Level::High),
+                            false,
+                        ),
+                        (
+                            complete("10.0.0.1", Level::Critical),
+                            shed("10.0.0.1", Level::High, written),
+                            false,
+                        ),
+                        (
+                            shed("10.0.0.1", Level::Critical, written),
+                            shed("10.0.0.1", Level::High, written),
+                            false,
+                        ),
+                        (
+                            complete("10.0.0.1", Level::Critical),
+                            complete("10.0.0.1", Level::High),
+                            true,
+                        ),
+                    ] {
+                        let metrics = crate::metrics::IncompleteIdentities::default();
+                        let (p, mut st) = build(inhibit);
+                        let kept = p.process(vec![source, target], &mut st, 0, &metrics);
+                        assert_eq!(kept.len(), if muted { 1 } else { 2 }, "muted: {muted}");
+                        assert_eq!(metrics.count("inhibit") > 0, !muted);
+                    }
+                }),
+            ),
+            (
+                "silence",
+                Box::new(|written| {
+                    for (op, value) in [("!=", "x"), ("=~", ".*"), ("!~", "x")] {
+                        let metrics = crate::metrics::IncompleteIdentities::default();
+                        let (p, mut st) = build(&format!(
+                            "silences:\n  - matchers:\n      - selector: enrichment.geo.country\n        op: \"{op}\"\n        value: \"{value}\"\n"
+                        ));
+                        let kept = p.process(
+                            vec![
+                                shed("10.0.0.1", Level::High, written),
+                                complete("10.0.0.2", Level::High),
+                            ],
+                            &mut st,
+                            0,
+                            &metrics,
+                        );
+                        assert_eq!(kept.len(), 1, "{op} {value}");
+                        assert!(
+                            !kept[0].enrichment_status.is_empty(),
+                            "{op} {value}: the shed result is not silenced"
+                        );
+                        assert_eq!(metrics.count("silence"), 1, "{op} {value}");
+                    }
+                }),
+            ),
+            (
+                "risk",
+                Box::new(|written| {
+                    let file: crate::RiskFile = yaml_serde::from_str(
+                        "score:\n  default_score: 10\nobjects:\n  - type: country\n    selector: enrichment.geo.country\n",
+                    )
+                    .unwrap();
+                    let layer = crate::build_risk_layer(file, Arc::clone(&fields)).unwrap();
+                    let metrics = crate::metrics::IncompleteIdentities::default();
+                    let out = layer.process(
+                        vec![shed("10.0.0.1", Level::High, written)],
+                        &mut crate::RiskState::default(),
+                        0,
+                        &metrics,
+                    );
+                    let enrichments = out.kept[0].header.enrichments.as_ref().unwrap();
+                    assert_eq!(enrichments.get("risk.objects"), None, "no entity");
+                    assert_eq!(metrics.count("risk"), 1);
+                }),
+            ),
+        ];
+        for (consumer, case) in &cases {
+            for written in [true, false] {
+                eprintln!("consumer {consumer}, value written: {written}");
+                case(written);
+            }
+        }
+    }
+
     #[test]
     fn dedup_then_group_compose() {
         let p = pipeline(
@@ -1188,6 +1426,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         strip_event_payloads(&mut result);
         let correlation = result.as_correlation().unwrap();
@@ -1256,6 +1495,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         let before = serde_json::to_value(&result.body).unwrap();
         strip_auto_retained_event(&mut result);
@@ -1812,6 +2052,7 @@ mod tests {
                 absence: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         };
         p.process_with_capture(vec![correlation], &mut st, 0, &NoopMetrics, Some(&mut sink));
         assert_eq!(
@@ -2123,5 +2364,290 @@ mod tests {
             (0, 3),
             "a new incident evicts the least recently seen one"
         );
+    }
+
+    fn absence(
+        user: &str,
+        status: Option<AbsenceStatus>,
+        window_start: i64,
+        deadline: i64,
+    ) -> EvaluationResult {
+        EvaluationResult {
+            header: RuleHeader {
+                rule_title: "Login without MFA".to_string(),
+                rule_id: Some("login-without-mfa".to_string()),
+                tenant_id: None,
+                level: Some(Level::High),
+                tags: Vec::new(),
+                custom_attributes: Arc::new(HashMap::new()),
+                enrichments: None,
+                ruleset: None,
+            },
+            body: ResultBody::Correlation(CorrelationBody {
+                correlation_type: CorrelationType::TemporalOrdered,
+                group_key: vec![("User".to_string(), user.to_string())],
+                aggregated_value: 1.0,
+                timespan_secs: 60,
+                events: None,
+                event_refs: None,
+                event_sources: None,
+                absence: Some(AbsenceDetail {
+                    missing: vec!["mfa".to_string()],
+                    window_start,
+                    deadline,
+                    status,
+                }),
+            }),
+            enrichment_status: Default::default(),
+            identity_digest: None,
+        }
+    }
+
+    #[test]
+    fn a_retraction_resolves_an_active_dedup_alert() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let fired = p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(st.dedup.len(), 1);
+
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(st.dedup.len(), 0);
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1);
+        assert_eq!(
+            resolved.dedup_lines[0]["enrichments"]["dedup_resolved_by"],
+            "retraction"
+        );
+    }
+
+    #[test]
+    fn an_alert_backed_by_two_absence_alerts_stays_active_until_both_retract() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("bob", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+
+        p.process(
+            vec![absence("bob", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            20,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 0);
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_silenced_retraction_still_resolves_but_is_not_delivered() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\nsilences:\n  - id: quiet\n    matchers:\n      - selector: correlation.absence.status\n        op: \"=\"\n        value: retracted\n",
+        );
+        let mut st = AlertPipelineState::default();
+        st.silences.set_static(p.static_silences().to_vec());
+        let fired = p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(fired.len(), 1);
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert!(kept.is_empty());
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_retraction_resolves_an_alert_a_reload_moved_out_of_scope() {
+        let before = pipeline(
+            "scope:\n  levels: [high]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let mut st = AlertPipelineState::default();
+        before.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+
+        let after = pipeline(
+            "scope:\n  levels: [critical]\ndedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n",
+        );
+        let kept = after.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(st.dedup.len(), 0);
+        assert_eq!(st.take_resolved().dedup_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_retraction_from_another_ruleset_leaves_the_alert_active() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let in_ruleset = |name: &str, status| {
+            let mut result = absence("alice", status, 100, 160);
+            result.header.ruleset = Some(Arc::from(name));
+            result
+        };
+        p.process(vec![in_ruleset("prod", None)], &mut st, 0, &NoopMetrics);
+        p.process(
+            vec![in_ruleset("staging", Some(AbsenceStatus::Retracted))],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        assert_eq!(st.dedup.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_retraction_with_no_active_alert_passes_through() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        let kept = p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(st.take_resolved().dedup_lines.is_empty());
+    }
+
+    #[test]
+    fn a_resume_resolves_the_stall_alert() {
+        let p = pipeline("dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\n");
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Stalled), 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Resumed), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1);
+        assert_eq!(
+            resolved.dedup_lines[0]["enrichments"]["dedup_resolved_by"],
+            "resume"
+        );
+    }
+
+    #[test]
+    fn an_incident_left_with_no_contributions_resolves_on_retraction() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+        );
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut st,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = st.take_resolved();
+        assert_eq!(resolved.incidents.len(), 1);
+        assert_eq!(resolved.incidents[0].trigger, "retracted");
+        assert_eq!(resolved.incidents[0].state, "resolved");
+        assert_eq!(resolved.incidents[0].retracted_count, 1);
+        let again = st.take_resolved();
+        assert!(again.incidents.is_empty() && again.finding_links.is_empty());
+    }
+
+    #[test]
+    fn absence_ledgers_survive_a_json_snapshot_round_trip() {
+        let p = pipeline(
+            "dedup:\n  fingerprint: [rule]\n  resolve_timeout: 1h\ngroup:\n  by: [rule]\n  group_wait: 0s\n  group_interval: 0s\n",
+        );
+        let mut st = AlertPipelineState::default();
+        p.process(
+            vec![absence("alice", None, 100, 160)],
+            &mut st,
+            0,
+            &NoopMetrics,
+        );
+        let json = serde_json::to_string(&p.snapshot(&st)).expect("the snapshot serializes");
+        let snap: AlertPipelineSnapshot = serde_json::from_str(&json).unwrap();
+
+        let mut restored = AlertPipelineState::default();
+        assert!(p.restore(&mut restored, snap, 5, false));
+        p.process(
+            vec![absence("alice", Some(AbsenceStatus::Retracted), 100, 160)],
+            &mut restored,
+            10,
+            &NoopMetrics,
+        );
+        let resolved = restored.take_resolved();
+        assert_eq!(resolved.dedup_lines.len(), 1, "the dedup ledger survived");
+        assert_eq!(resolved.incidents.len(), 1, "the incident ledger survived");
+        assert_eq!(resolved.incidents[0].trigger, "retracted");
+    }
+
+    #[test]
+    fn the_absence_status_selector_resolves_fired_and_status_values() {
+        let fired = absence("alice", None, 100, 160);
+        let retracted = absence("alice", Some(AbsenceStatus::Retracted), 100, 160);
+        let selector = Selector::parse("correlation.absence.status").unwrap();
+        assert_eq!(
+            selector.resolve(&fired).unwrap(),
+            serde_json::json!("fired")
+        );
+        assert_eq!(
+            selector.resolve(&retracted).unwrap(),
+            serde_json::json!("retracted")
+        );
+        assert_eq!(selector.resolve(&detection("10.0.0.1", Level::High)), None);
     }
 }

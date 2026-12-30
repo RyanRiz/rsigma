@@ -100,13 +100,15 @@ async fn tools_list_exposes_all_core_tools() {
         "author_ads",
         "reverse_convert",
         "tune_rules",
+        "test_exemplars",
+        "lower_rules",
     ] {
         assert!(
             names.contains(&expected.to_string()),
             "missing tool {expected}"
         );
     }
-    assert_eq!(tools.len(), 16, "expected exactly 16 tools, got {names:?}");
+    assert_eq!(tools.len(), 17, "expected exactly 17 tools, got {names:?}");
 
     // parse_rule advertises an input schema with the `yaml` property.
     let parse_rule = tools.iter().find(|t| t.name == "parse_rule").unwrap();
@@ -132,6 +134,7 @@ async fn tools_list_gains_operate_reads_when_daemon_url_is_set() {
         "list_risk_entities",
         "get_rule_quality",
         "list_silences",
+        "list_maintenance_windows",
     ] {
         assert!(
             names.contains(&expected.to_string()),
@@ -140,8 +143,8 @@ async fn tools_list_gains_operate_reads_when_daemon_url_is_set() {
     }
     assert_eq!(
         tools.len(),
-        22,
-        "expected 16 engineer tools plus 6 operate reads, got {names:?}"
+        24,
+        "expected 17 engineer tools plus 7 operate reads, got {names:?}"
     );
     assert!(
         !names
@@ -160,11 +163,12 @@ async fn tools_list_gains_write_tools_only_when_gated_on() {
     let tools = client.list_all_tools().await.expect("list tools");
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     assert!(names.contains(&"create_silence".to_string()));
+    assert!(names.contains(&"create_maintenance_window".to_string()));
     assert!(names.contains(&"post_disposition".to_string()));
     assert_eq!(
         tools.len(),
-        24,
-        "expected 16 engineer tools plus 6 reads plus 2 writes, got {names:?}"
+        27,
+        "expected 17 engineer tools plus 7 reads plus 3 writes, got {names:?}"
     );
 
     client.cancel().await.ok();
@@ -229,7 +233,7 @@ async fn resources_list_and_read_round_trip() {
         })
         .expect("text resource");
     let catalogue: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(catalogue.as_array().unwrap().len(), 103);
+    assert_eq!(catalogue.as_array().unwrap().len(), 107);
 
     let ads = client
         .read_resource(ReadResourceRequestParams::new("rsigma://ads/schema"))

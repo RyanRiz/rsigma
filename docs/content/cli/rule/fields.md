@@ -16,7 +16,7 @@ rsigma rule fields [OPTIONS] [--rules <RULES> | --ruleset <NAME>]
 
 ## Description
 
-Walks every rule under `--rules`, optionally applies one or more processing pipelines, then prints a table by default (or uses `--output-format json|ndjson|csv|tsv` when set) of every distinct field name those rules touch along with the count of rules that reference each field. `--json` is a deprecated alias for `--output-format json`.
+Walks every rule under `--rules`, optionally applies one or more processing pipelines, then prints a table by default (or uses `--output-format json|ndjson|csv|tsv` when set) of every distinct field name those rules touch, sorted by name, with the count of rules that reference each field and the kinds of rule it appears in (`detection`, `correlation`, `filter`). The table is preceded on stderr by a summary line of rule, pipeline, and field counts. `--json` is a deprecated alias for `--output-format json`.
 
 Useful for two operational tasks: confirming your event schema covers every field a ruleset depends on (so you know which fields a pipeline must produce or map to), and auditing rule sets before deploying them against a specific log source.
 
@@ -24,7 +24,7 @@ Useful for two operational tasks: confirming your event schema covers every fiel
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-r, --rules <RULES>` | required unless `--ruleset` | Path to a Sigma rule file or directory of rules. Conflicts with `--ruleset`. |
+| `-r, --rules <RULES>` | required unless `--ruleset` | Path to a Sigma rule file or directory of rules. Conflicts with `--ruleset`. Also reads [IR documents](../../guide/ir-documents.md), alone or in directories and ruleset sources. {{ added "0.30.0" }} |
 | `--ruleset <NAME>` | none | Named ruleset from the configuration to inspect instead of `--rules`. Conflicts with `--rules`. {{ added "0.28.0" }} |
 | `--config <PATH>` | discovery | Path to an rsigma config file. Overrides config-file discovery. {{ added "0.28.0" }} |
 | `-p, --pipeline <PIPELINES>` | unset | Processing pipeline(s) to apply before extracting fields. Builtin names (`ecs_windows`, `ecs_linux`, `fibratus_windows`, `sysmon`) or YAML file paths. Repeatable. When set, fields are reported after the pipeline rewrite (so an `ecs_windows` pipeline against Sysmon rules will show `process.command_line`, not `CommandLine`). |
@@ -40,14 +40,18 @@ rsigma rule fields -r rules/
 ```
 
 ```text
-Field                    Rule count
-─────────────────────────────────────
-CommandLine              42
-Image                    38
-ParentImage              12
-User                      7
-EventID                   5
-…
+Rules: 10 detection, 0 correlation, 0 filter | Pipelines: 0 | Unique fields: 8
+
+FIELD               RULES  SOURCES
+------------------  -----  ---------
+CommandLine             6  detection
+EventID                 1  detection
+Image                   5  detection
+User                    1  detection
+eventName               1  detection
+eventSource             1  detection
+eventType               1  detection
+target.displayName      1  detection
 ```
 
 ### See fields as they will look after a pipeline rewrite
@@ -66,7 +70,7 @@ rsigma rule fields -r rules/ --output-format json | jq '.fields[].field'
 
 ### Cross-check against an event schema
 
-```bash
+```bash {sandbox-exit=1}
 rsigma rule fields -r rules/ --output-format json --no-filters \
     | jq -r '.fields[].field' > rule-fields.txt
 diff <(sort rule-fields.txt) <(sort schema-fields.txt)
@@ -76,8 +80,8 @@ diff <(sort rule-fields.txt) <(sort schema-fields.txt)
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success. Per-rule parse errors are reported as a stderr warning but do not change the exit code. |
-| `2` | Rules path could not be read. |
+| `0` | Success. Rules that fail to parse are reported as a stderr warning and skipped, as long as at least one rule loads. |
+| `2` | Rules path could not be read, or every rule failed to parse. {{ added "0.31.0" }} |
 | `3` | Pipeline file could not be loaded. |
 
 For a strict gate that fails on per-rule parse or compile errors, use [`rule validate`](validate.md).

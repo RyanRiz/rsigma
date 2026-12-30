@@ -50,7 +50,7 @@ Each cross-reference is optional and additive. Combine as many as you like in on
 
 ### Atomic Red Team
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics
 ```
 
@@ -61,7 +61,7 @@ A bare `--atomics` fetches the upstream [Atomic Red Team](https://github.com/red
 
 ### SigmaHQ baseline
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the SigmaHQ coverage baseline"}
 rsigma rule coverage -r rules/ --baseline --output-format json | jq '.baseline'
 ```
 
@@ -90,7 +90,7 @@ The report's `targets.uncovered` is the list to work down.
 
 `atomics_without_rule` is the set of techniques you could validate with Atomic Red Team today but have no detection for. `--emit atomics-plan` turns that list into a file: per uncovered technique, the test names, `auto_generated_guid`s, supported platforms, and ready-to-paste `Invoke-AtomicTest` invocations.
 
-```bash
+```bash {sandbox="The sandbox has no internet access to download the Atomic Red Team index"}
 rsigma rule coverage -r rules/ --atomics --emit atomics-plan --platforms windows \
     --output-format tsv > atomics-plan.tsv
 ```
@@ -125,7 +125,7 @@ coverage:
 
 CLI flags always win over the config file. When `-r`/`--rules` is omitted, `coverage.rules` fills it.
 
-A project file (`./rsigma.yaml` or `.rsigmarc`) may set `atomics` and `baseline` only to local files. A URL there is ignored with a warning, because a cloned repository could otherwise make the command download from any address; put the URL in the user config (`~/.config/rsigma/config.yaml`), pass the file with `--config`, or use the flag. Every download follows the [`default` egress policy](../reference/security.md#cli-downloads). {{ added "unreleased" }}
+A project file (`./rsigma.yaml` or `.rsigmarc`) may set `atomics` and `baseline` only to local files. A URL there is ignored with a warning, because a cloned repository could otherwise make the command download from any address; put the URL in the user config (`~/.config/rsigma/config.yaml`), pass the file with `--config`, or use the flag. Every download follows the [`default` egress policy](../reference/security.md#cli-downloads). {{ added "0.29.0" }}
 
 ## See also
 

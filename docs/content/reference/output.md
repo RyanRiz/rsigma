@@ -9,12 +9,12 @@ Structured rsigma commands can emit results in one of five formats. Artifact pro
 ## Selector
 
 ```text
---output-format <FORMAT>   # json | ndjson | table | csv | tsv | ocsf
+--output-format <FORMAT>   # json | ndjson | table | csv | tsv
 ```
 
 | Format | When to use it |
 |--------|----------------|
-| `json` | Default on a TTY for structured commands; a single pretty-printed JSON document (envelope or array). |
+| `json` | Default on a TTY for structured commands; a single JSON document (envelope or array), pretty-printed on a terminal. Streaming commands (`engine eval`, `engine tail`) write one JSON object per result instead. |
 | `ndjson` | Default when piped for structured commands; one compact JSON object per logical record. Stream-friendly. |
 | `table` | Width-aligned text table. Numeric columns are right-aligned. |
 | `csv` | RFC 4180-style comma-separated values. Header row first, then one row per record. |
@@ -35,7 +35,7 @@ Some commands keep a legacy human default when the selector is unset (for exampl
 
 ## Control characters
 
-Event and rule data can hold characters a terminal acts on instead of showing: ANSI escape sequences, carriage returns and line feeds, the other C0 and C1 controls, DEL, the Unicode line and paragraph separators (U+2028, U+2029), and the bidirectional formatting controls that reorder how a line reads. {{ added "unreleased" }}
+Event and rule data can hold characters a terminal acts on instead of showing: ANSI escape sequences, carriage returns and line feeds, the other C0 and C1 controls, DEL, the Unicode line and paragraph separators (U+2028, U+2029), and the bidirectional formatting controls that reorder how a line reads. {{ added "0.29.0" }}
 
 | Format | How these characters are written |
 |--------|----------------------------------|
@@ -43,9 +43,9 @@ Event and rule data can hold characters a terminal acts on instead of showing: A
 | `csv`, `tsv` | Verbatim, quoted where the format needs it, when stdout is piped or redirected and in an `-o/--output` file, so a spreadsheet or parser gets the exact value. When stdout is a terminal, as visible escapes, like `table`. |
 | `json`, `ndjson` | JSON already escapes the C0 controls. When stdout is a terminal, the C1 controls, DEL, the separators, and the bidirectional controls are also written as `\uXXXX` escapes, which parse to the same value. Piped output is unchanged. |
 
-The human views of `rule lint` and `engine explain` write rule and event text with the same visible escapes. So do the per-rule reason lines of the `rule scorecard` table, and the file paths in `rule lint` headers, verbose `OK` lines, and `--fix` messages. {{ added "unreleased" }}
+The human views of `rule lint` and `engine explain` write rule and event text with the same visible escapes. So do the per-rule reason lines of the `rule scorecard` table, and the file paths in `rule lint` headers, verbose `OK` lines, and `--fix` messages. {{ added "0.29.0" }}
 
-`engine tap` writes the fixture unchanged to a file or pipe. When stdout is a terminal and `-o/--output` is unset, a JSON line gets the same `\uXXXX` escapes as `json`, with any control whitespace between its tokens written as a space, and any other line (from a `--stage raw` capture) gets visible escapes. {{ added "unreleased" }}
+`engine tap` writes the fixture unchanged to a file or pipe. When stdout is a terminal and `-o/--output` is unset, a JSON line gets the same `\uXXXX` escapes as `json`, with any control whitespace between its tokens written as a space, and any other line (from a `--stage raw` capture) gets visible escapes. {{ added "0.29.0" }}
 
 ## Color
 
@@ -73,10 +73,8 @@ Use `--color always` in CI to keep colour in build logs; `--color never` to stri
 
 ## Where output lands
 
-The contract is the same across every subcommand:
-
 * **Stdout** carries the data (matches, fields, lint findings, queries, YAML, fixtures).
-* **Stderr** carries diagnostics, progress, the optional stats summary, and any warnings.
+* **Stderr** carries diagnostics, progress, warnings, and, for most commands, the stats summary. The human views of `rule lint` and `rule validate`, and the `table` reports of `rule backtest` and `rule coverage`, print their summary on stdout instead.
 
 This is what lets `rsigma engine eval … | jq '.rule_title'` work cleanly: `jq` only sees the detection objects.
 
@@ -108,8 +106,9 @@ warning: `--output-format csv` is not supported by `rule reverse`; falling back 
 | `engine tail` | TTY-aware json/ndjson | Streaming detections. |
 | `rule lint` | Coloured human view | Explicit `json` emits `{summary, findings}`; `ndjson` one finding per line; `csv`/`tsv` use `PATH,SEVERITY,RULE,LINE,MESSAGE`. |
 | `rule fields` | Table (even when piped) | Hidden `--json` aliases `--output-format json`. |
-| `rule backtest` | TTY-aware or table | Full five-format support for the report. `--finding-format ocsf` writes one class-2004 finding per corpus fire to `--findings`; the report stays on stdout, the summary stays on stderr, and `--report` stays native JSON. {{ added "0.28.0" }} |
-| `rule coverage`/`scorecard`/`visibility`/`hygiene` | TTY-aware or table | Full five-format support. |
+| `rule backtest` | TTY-aware json/ndjson | Full five-format support for the report. `--finding-format ocsf` writes one class-2004 finding per corpus fire to `--findings`; the report stays on stdout, the summary stays on stderr, and `--report` stays native JSON. {{ added "0.28.0" }} |
+| `rule coverage`/`scorecard`/`visibility` | TTY-aware json/ndjson | Full five-format support. |
+| `rule hygiene` | Table on a TTY; NDJSON when piped | Full five-format support. |
 | `rule draft --emit report` | TTY-aware | Full five-format support. |
 | `rule validate` | Human summary | Explicit selector emits `{summary, …}` for `json` and `PATH,STATUS,ERRORS` rows for table/csv/tsv/ndjson. |
 | `backend targets`/`backend formats` | Human listing | Explicit selector emits `PROVIDER,NAME,DESCRIPTION` or `TARGET,KIND,NAME,DESCRIPTION` rows. |

@@ -44,6 +44,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 * **[Rule tuning](https://rsigma.io/guide/rule-tuning/):** Proposes a spec-native filter from false-positive events, verifies that every known true positive still fires, and refuses unsafe separators with `rule tune`
 * **[Built-in linter](https://rsigma.io/guide/linting-rules/):** Validates rules with 90 checks, four severity levels, suppressions, custom tag namespaces, and auto-fix for 14 safe rules
 * **[Formatter](https://rsigma.io/guide/formatting-rules/):** Rewrites rules into one canonical layout with `rule fmt`, keeps comments, and refuses any change to what a rule means
+* **[IR documents](https://rsigma.io/guide/ir-documents/):** Lowers rules to a versioned, schema-checked JSON document with `rule lower`, which every rule input, the linter, the formatter, the MCP tools, and the LSP accept next to Sigma YAML
 * **[ADS metadata](https://rsigma.io/guide/detection-strategy/):** Documents rules with [Palantir ADS](https://github.com/palantir/alerting-detection-strategy-framework) sections under `rsigma.ads.*`, enforced by the linter and scaffolded with `rule doc`
 * **LSP server:** Provides real-time diagnostics, completions, hover documentation, document symbols, quick-fix code actions, and formatting in [VSCode](https://rsigma.io/editors/vscode/), [Neovim](https://rsigma.io/editors/neovim/), and any LSP-capable editor
 * **[MCP server](https://rsigma.io/guide/mcp-server/):** Exposes the toolchain to AI agents (Cursor, Claude Code, ...) as structured MCP tools over stdio or Streamable HTTP with `rsigma mcp serve`
@@ -65,7 +66,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 
 * **[Rule evaluation](https://rsigma.io/guide/evaluating-rules/):** Compiles rules into optimized matchers and evaluates them against events in real time, with stateless detection and stateful correlation (sliding/tumbling/session windows, group-by, chaining, suppression)
 * **[Streaming daemon](https://rsigma.io/guide/streaming-detection/):** Runs as a long-lived detection daemon with hot-reload, Prometheus metrics, stdin/HTTP/NATS/OTLP/Unix-socket input, and async sinks (stdout, file, NATS, OTLP, webhook, Unix socket) with per-sink retry, DLQ, and a per-sink wire format (native NDJSON or [OCSF Detection Finding](https://rsigma.io/guide/ocsf-findings/) JSON)
-* **[Input formats](https://rsigma.io/guide/input-formats/):** Ingests JSON, syslog (RFC 3164/5424), logfmt, CEF, EVTX (Windows Event Log), plain text, and OTLP logs with format auto-detection
+* **[Input formats](https://rsigma.io/guide/input-formats/):** Ingests JSON, syslog (RFC 3164/5424), logfmt, CEF, EVTX (Windows Event Log), plain text, and OTLP logs with format auto-detection. EVTX files expose flat fields by default. Use `--evtx-shape nested` for existing `Event.*` paths or `--evtx-shape both` for mixed rules.
 * **[Processing pipelines](https://rsigma.io/guide/processing-pipelines/):** Maps fields and transforms rules with pySigma-compatible pipelines (transformations, conditions, finalizers)
 * **[Dynamic pipelines](https://rsigma.io/reference/dynamic-sources/):** Populates any pipeline value from external sources (HTTP, files, commands, NATS, TAXII, STIX bundles) with template expansion, auto-refresh, and extraction via jq, JSONPath, or CEL
 * **[STIX indicator sources](https://rsigma.io/guide/threat-intel-watchlists/#stix-indicator-sources):** Polls a TAXII 2.1 collection or reads a STIX bundle and expands the observables into a pipeline value (`stix-source`)
@@ -101,6 +102,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 ### Hunt
 
 * **[Rule conversion](https://rsigma.io/guide/rule-conversion/):** Converts rules into backend-native queries via a pluggable backend trait, with native PostgreSQL/TimescaleDB, LynxDB, and Fibratus backends plus sigma-cli delegation for 30+ pySigma backends (Splunk, Elasticsearch, Microsoft Sentinel, ...)
+* **[pySigma backend](https://rsigma.io/guide/pysigma-backend/):** Runs pySigma output on rsigma with `pip install pysigma-backend-rsigma` or `sigma plugin install rsigma`: `sigma convert -t rsigma` emits IR documents with pySigma's pipelines and filters applied, `RSigmaMatcher` matches events in Python, and the `rsigma_postgres`, `rsigma_lynxdb`, and `rsigma_fibratus` targets convert through rsigma's native backends
 * **[Hunt execution](https://rsigma.io/guide/hunting/):** Runs converted detection rules read-only against a PostgreSQL/TimescaleDB archive with `hunt run` and streams matching rows back as exemplar-shaped NDJSON that `rule draft`, `rule tune`, `rule test`, and `rule backtest` consume directly
 * **[Field catalog](https://rsigma.io/cli/rule/fields/):** Lists every field a ruleset references, before or after pipeline mapping, with `rule fields`
 
@@ -116,6 +118,7 @@ Full documentation, including guides, CLI reference, and library API docs, lives
 | [`rsigma-mcp`](crates/rsigma-mcp/) | Model Context Protocol (MCP) server exposing the toolchain as tools for AI agents |
 | [`rsigma`](crates/rsigma-cli/) | CLI for parsing, validating, linting, formatting, evaluating, converting rules, field catalog, and running a detection daemon |
 | [`rsigma-lsp`](crates/rsigma-lsp/) | Language Server Protocol (LSP) server for IDE support |
+| [`rsigma-py`](crates/rsigma-py/) | Python bindings, published to PyPI as `rsigma` |
 | [`rstix`](crates/rstix/) | STIX 2.1 library: typed objects, bundle parse/stream, semantic validation, and pattern engine |
 
 > [!TIP]
@@ -163,6 +166,8 @@ cargo install --locked rsigma
 cargo install --locked rsigma-lsp
 ```
 
+Or install the CLI from PyPI, built with the same features as the release binaries: `pip install rsigma-cli`.
+
 To build from source:
 
 ```bash
@@ -206,8 +211,11 @@ A pass proves the image was signed by the `docker.yml` release workflow of `time
 # Evaluate a single event against Sigma rules
 rsigma engine eval -r rules/ -e '{"CommandLine": "cmd /c whoami"}'
 
-# Stream NDJSON from stdin (auto-selected when stdout is piped)
+# Stream NDJSON from stdin (read when -e is omitted)
 cat events.ndjson | rsigma engine eval -r rules/
+
+# Scan a directory recursively, then a file. Correlation windows reset between files.
+rsigma engine eval -r rules/ -e @logs/ -e @events.ndjson -o matches.ndjson
 
 # Interactive triage in a terminal: width-aligned table view
 rsigma engine eval -r rules/ -e @events.ndjson --output-format table
@@ -303,6 +311,16 @@ engine.add_collection(&collection).unwrap();
 let event = JsonEvent::borrow(&json!({"CommandLine": "cmd /c whoami"}));
 let matches = engine.evaluate(&event);
 assert_eq!(matches[0].rule_title, "Detect Whoami");
+```
+
+Or from Python with `pip install rsigma`, which also runs the daemon in process ([Python library](https://rsigma.io/library/python/)):
+
+```python
+import rsigma
+
+engine = rsigma.Engine()
+engine.add_directory("rules/")
+matches = engine.evaluate({"CommandLine": "cmd /c whoami"})
 ```
 
 ## Architecture

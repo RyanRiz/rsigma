@@ -244,7 +244,7 @@ async fn run_cases(client: &tokio_postgres::Client, prefix: &str, cases: &[Case]
 }
 
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_executes_cases() {
     let (_container, client) = start_postgres().await;
     let failures = run_cases(&client, "case", &engines::load_cases()).await;
@@ -255,7 +255,7 @@ async fn postgres_executes_cases() {
 /// backslashes and quotes in string constants, which must match the same
 /// rows with `standard_conforming_strings` on and off.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_constants_read_the_same_under_both_string_settings() {
     let names = [r"quote\' OR 1=1 --", r"trailing\", "plain"];
     let rules = format!(
@@ -381,7 +381,7 @@ const TEMPORAL_ORDERED_HITS: &[(&str, &[(&str, i64)])] = &[
 /// `temporal_ordered` matches a group only when its rules hit in `rules`
 /// order, in every window mode, and agrees with eval on which groups fire.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_temporal_ordered_agrees_with_eval() {
     use rsigma_eval::{CorrelationConfig, CorrelationEngine, JsonEvent};
     use std::collections::BTreeSet;
@@ -770,7 +770,7 @@ async fn check_reserved(client: &tokio_postgres::Client, formats: &[&str]) {
 /// and a mixed-case timestamp column. The projected `user` column must hold
 /// the event's value, not the session user.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn postgres_runs_reserved_words_and_select_fields() {
     let (_container, client) = start_postgres().await;
     load_reserved(&client, false).await;
@@ -784,7 +784,7 @@ const TIMESCALEDB_TAG: &str =
 /// over hypertables: every continuous aggregate is created, refreshed, and
 /// read.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn timescaledb_runs_reserved_words_and_select_fields() {
     engines::require_docker();
     let container = Postgres::default()
@@ -865,7 +865,7 @@ const EXTREME_DETECTIONS: &[(&str, &[usize])] = &[
 /// without the overflow errors that would fail the whole query, on every
 /// supported PostgreSQL release.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn jsonb_extreme_numbers_do_not_error() {
     let backend = PostgresBackend::from_options(&HashMap::from([
         ("table".to_string(), "extreme".to_string()),
@@ -937,7 +937,7 @@ fn plan_rows(node: &serde_json::Value) -> f64 {
 /// substring operator pair by pair up to 1024 values of each side, matching
 /// a row with more without comparing them.
 #[tokio::test]
-#[ignore = "engine test: needs Docker; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
 async fn fieldref_work_does_not_grow_with_value_pairs() {
     const VALUES: usize = 3000;
     const CAP: usize = 1024;
@@ -1041,10 +1041,161 @@ async fn fieldref_work_does_not_grow_with_value_pairs() {
     }
 }
 
+/// Substring field references under negation, `|neq`, and array blocks,
+/// each as `(name, detection item, condition, matched rows)` over the rows
+/// of [`over_cap_row_returned_under`]. Row 0 has more than 1024 values and
+/// no match, row 1 a match, and row 2 no match.
+const OVER_CAP_CASES: &[(&str, &str, &str, &[usize])] = &[
+    ("positive", "N|fieldref|contains: M", "sel", &[0, 1]),
+    ("neq", "N|fieldref|contains|neq: M", "sel", &[0, 2]),
+    ("not", "N|fieldref|contains: M", "not sel", &[0, 2]),
+    (
+        "not 1 of",
+        "N|fieldref|contains: M",
+        "not 1 of sel*",
+        &[0, 2],
+    ),
+    (
+        "double not",
+        "N|fieldref|contains: M",
+        "not (not sel)",
+        &[0, 1],
+    ),
+    (
+        "none",
+        "R[none]:\n      Y|fieldref|contains: M",
+        "sel",
+        &[0, 2],
+    ),
+    (
+        "all",
+        "R[all]:\n      Y|fieldref|contains: M",
+        "sel",
+        &[0, 1],
+    ),
+    (
+        "all with a sibling",
+        "S[all]:\n      Y|fieldref|contains: M",
+        "sel",
+        &[0],
+    ),
+];
+
+/// A row whose substring field reference has more than 1024 values is
+/// returned by its rule in every output format and storage mode, however
+/// the condition negates the reference or an array block quantifies it.
+#[tokio::test]
+#[ignore = "engine test: needs Docker; run by the PostgreSQL engine job"]
+async fn over_cap_row_returned_under() {
+    engines::require_docker();
+    let container = Postgres::default()
+        .with_name("timescale/timescaledb")
+        .with_tag(TIMESCALEDB_TAG)
+        .start()
+        .await
+        .expect("failed to start TimescaleDB");
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres password=postgres dbname=postgres"),
+        NoTls,
+    )
+    .await
+    .expect("failed to connect to TimescaleDB");
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE cap_columns (time TIMESTAMPTZ NOT NULL, idx int, "N" jsonb, "M" text, "R" jsonb, "S" jsonb);
+            CREATE TABLE cap_jsonb (time TIMESTAMPTZ NOT NULL, data jsonb NOT NULL);
+            SELECT create_hypertable('cap_columns', 'time');
+            SELECT create_hypertable('cap_jsonb', 'time');
+            "#,
+        )
+        .await
+        .unwrap();
+    let over: Vec<String> = (0..1100).map(|i| format!("a{i}")).collect();
+    for (i, n) in [
+        serde_json::json!(over),
+        serde_json::json!(["x", "a needle here"]),
+        serde_json::json!(["x", "y"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = serde_json::json!([{"Y": n}]);
+        let s = serde_json::json!([{"Y": n}, {"Y": "other"}]);
+        let event = serde_json::json!({"idx": i, "N": n, "M": "needle", "R": r, "S": s});
+        client
+            .execute(
+                "INSERT INTO cap_columns VALUES (now(), $1, $2::text::jsonb, 'needle', $3::text::jsonb, $4::text::jsonb)",
+                &[&(i as i32), &n.to_string(), &r.to_string(), &s.to_string()],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "INSERT INTO cap_jsonb VALUES (now(), $1::text::jsonb)",
+                &[&event.to_string()],
+            )
+            .await
+            .unwrap();
+    }
+    let backends = [
+        (
+            "columns",
+            PostgresBackend::from_options(&HashMap::from([
+                ("table".to_string(), "cap_columns".to_string()),
+                ("array_fields".to_string(), "N,R,S".to_string()),
+            ])),
+        ),
+        (
+            "jsonb",
+            PostgresBackend::from_options(&HashMap::from([
+                ("table".to_string(), "cap_jsonb".to_string()),
+                ("json_field".to_string(), "data".to_string()),
+            ])),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for format in ["default", "view", "timescaledb", "continuous_aggregate"] {
+        for (label, backend) in &backends {
+            for (i, (name, item, condition, expected)) in OVER_CAP_CASES.iter().enumerate() {
+                let yaml = format!(
+                    "title: cap {format} {label} {i}\nsigma-version: 3\nlogsource: {{category: test}}\n\
+                     detection:\n  sel:\n    {item}\n  condition: {condition}\nfields: [idx]\n"
+                );
+                let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+                let output =
+                    rsigma_convert::convert_collection(backend, &collection, &[], format).unwrap();
+                assert!(output.errors.is_empty(), "{name}: {:?}", output.errors);
+                let sql = output.queries[0].queries[0]
+                    .trim_end_matches(';')
+                    .to_string();
+                let context = format!("{format} {label} {name}");
+                let mut matched: Vec<usize> = run_generated(&client, &context, &sql)
+                    .await
+                    .iter()
+                    .map(|r| match r.try_get::<_, i32>("idx") {
+                        Ok(idx) => idx as usize,
+                        Err(_) => r.get::<_, String>("idx").parse().unwrap(),
+                    })
+                    .collect();
+                matched.sort_unstable();
+                if matched != *expected {
+                    failures.push(format!(
+                        "{context}: matched {matched:?}, expected {expected:?}\n{sql}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
 /// Differential test against eval over the SigmaHQ rules whose conditions
 /// need grouping (see `engines::corpus`).
 #[tokio::test]
-#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the PostgreSQL engine workflow"]
+#[ignore = "engine test: needs Docker and a SigmaHQ checkout in RSIGMA_SIGMA_CORPUS; run by the PostgreSQL engine job"]
 async fn postgres_agrees_with_eval_on_sigma_corpus() {
     let Some(corpus) = std::env::var_os("RSIGMA_SIGMA_CORPUS") else {
         assert!(

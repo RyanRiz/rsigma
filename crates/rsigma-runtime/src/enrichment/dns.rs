@@ -349,6 +349,15 @@ impl DnsCache {
         }
     }
 
+    /// The cached result for `query`, without counting a hit or a miss.
+    fn peek(&self, query: &Query) -> Option<Result<Message, NetError>> {
+        self.cache.as_ref()?.get(query, (self.clock)())
+    }
+
+    fn record_hit(&self) {
+        self.metrics.on_enrichment_dns_cache_hit(&self.enricher_id);
+    }
+
     fn insert(&self, query: Query, result: Result<Message, NetError>) {
         if let Some(cache) = &self.cache {
             cache.insert(query, result, (self.clock)());
@@ -443,6 +452,7 @@ enum QueryOutcome {
 ///         evaluation: None,
 ///     }),
 ///     enrichment_status: Default::default(),
+///     identity_digest: None,
 /// };
 /// enricher.enrich(&mut result).await.unwrap();
 /// # }
@@ -652,6 +662,39 @@ impl Enricher for DnsEnricher {
         Some(self.backend.query(&query).await.is_ok())
     }
 
+    async fn cached(&self, result: &EvaluationResult) -> Option<Value> {
+        self.cache.cache.as_ref()?;
+        let rendered = render_enricher_template(&self.key_template, result);
+        let key = rendered.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let queries = query_names(self.record_type, key).ok()?;
+        let mut answers = Vec::new();
+        for (name, record_type) in &queries {
+            let cached = self.cache.peek(&Query::query(name.clone(), *record_type))?;
+            match self.outcome_from_result(cached) {
+                QueryOutcome::Answers(mut values) => answers.append(&mut values),
+                QueryOutcome::Miss => {}
+                QueryOutcome::Error(_) => return None,
+            }
+        }
+        if answers.is_empty() {
+            return None;
+        }
+        let value = self
+            .maybe_extract(
+                Value::Array(answers.into_iter().map(Value::String).collect()),
+                result,
+            )
+            .await
+            .ok()?;
+        for _ in &queries {
+            self.cache.record_hit();
+        }
+        Some(value)
+    }
+
     async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
         let rendered = render_enricher_template(&self.key_template, result);
         let key = rendered.trim();
@@ -756,6 +799,7 @@ mod tests {
                 evaluation: None,
             }),
             enrichment_status: Default::default(),
+            identity_digest: None,
         }
     }
 
@@ -1153,10 +1197,12 @@ mod tests {
             RecordType::TXT,
             vec![(
                 name("example.com."),
-                RData::TXT(hickory_resolver::proto::rr::rdata::TXT::from_bytes(vec![
-                    &b"v=spf1 ip4:192.0.2.0/24"[..],
-                    &b" -all"[..],
-                ])),
+                RData::TXT(
+                    hickory_resolver::proto::rr::rdata::TXT::try_new(
+                        [&b"v=spf1 ip4:192.0.2.0/24"[..], &b" -all"[..]].into_iter(),
+                    )
+                    .unwrap(),
+                ),
             )],
         );
         let wire = message.to_vec().unwrap();
@@ -2021,6 +2067,59 @@ mod tests {
             injected(&batch[0]),
             Some(&serde_json::json!(["192.0.2.10"]))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn breaker_open_serves_cached_value() {
+        for (extract, expected) in [
+            (None, serde_json::json!(["192.0.2.10"])),
+            (
+                Some(ExtractExpr::Jq(".[0]".to_string())),
+                serde_json::json!("192.0.2.10"),
+            ),
+        ] {
+            let backend = ScriptedBackend::new(|query| {
+                if query.name().to_ascii().starts_with("down-") {
+                    Reply::Now(Err(NetError::NoConnections))
+                } else {
+                    answer(query)
+                }
+            });
+            let pipeline = crate::EnrichmentPipeline::new(
+                vec![Box::new(enricher(
+                    DnsRecordType::parse("A").unwrap(),
+                    "${detection.fields.Host}",
+                    None,
+                    extract,
+                    backend.clone(),
+                ))],
+                4,
+            )
+            .with_failure_cache_ttl(Duration::ZERO);
+            let mut batch = vec![host_result("cached.example.com")];
+            pipeline.run(&mut batch).await;
+            for i in 0..20 {
+                let mut batch = vec![host_result(&format!("down-{i}.example.com"))];
+                pipeline.run(&mut batch).await;
+            }
+            let mut batch = vec![host_result("other.example.com")];
+            pipeline.run(&mut batch).await;
+            assert_eq!(
+                batch[0].enrichment_status.get("dns"),
+                Some(&"skipped"),
+                "the breaker is open"
+            );
+
+            let mut batch = vec![host_result("cached.example.com")];
+            pipeline.run(&mut batch).await;
+            assert_eq!(injected(&batch[0]), Some(&expected));
+            assert!(batch[0].enrichment_status.is_empty(), "{:?}", batch[0]);
+            let cached = (name("cached.example.com."), RecordType::A);
+            assert_eq!(
+                backend.queried().iter().filter(|q| **q == cached).count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

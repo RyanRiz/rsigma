@@ -20,7 +20,7 @@ Feed the interesting events (the malicious or noteworthy ones) and get back a co
 
 The draft is verified before it is printed: the emitted YAML is parsed and compiled through the real evaluation engine, and it must match every exemplar (fields that break the match are dropped, bounded by a two-field floor; below the floor the command errors instead of emitting an over-broad rule). With a baseline, the draft is also evaluated against it and the hit count is reported as the estimated false-positive rate.
 
-The emitted text is also checked before anything else: it must parse back as exactly one rule whose title, id, selections, field names, modifiers, values, and condition are the ones the command planned, or the command errors. Field names and values are quoted so YAML reads them back exactly, whatever they contain. A field whose name cannot be a Sigma field (one holding a line break, a control character, or `|`, an escaped bracket, a bare `.`, or a name over 256 bytes) is skipped with a warning naming it. {{ added "unreleased" }}
+The emitted text is also checked before anything else: it must parse back as exactly one rule whose title, id, selections, field names, modifiers, values, and condition are the ones the command planned, or the command errors. Field names and values are quoted so YAML reads them back exactly, whatever they contain. A field whose name cannot be a Sigma field (one holding a line break, a control character, or `|`, an escaped bracket, a bare `.`, or a name over 256 bytes) is skipped with a warning naming it. {{ added "0.29.0" }}
 
 Values containing literal `*` or `?` are escaped so an observed wildcard character never silently broadens the match. When exemplars fall into distinct value groups on the same fields (for example `vssadmin` and `wmic` variants of the same technique), the draft splits into `selection_<name>` blocks combined with `condition: 1 of selection_*`.
 
@@ -31,6 +31,7 @@ For a draft from events, two things stay yours: the metadata (title, description
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-e, --event <EVENT>` | stdin | Exemplars: a single event as a JSON string, or `@path` to an NDJSON file (or `.evtx` in builds with the `evtx` feature). If omitted, reads NDJSON from stdin. |
+| `--evtx-shape <flat\|nested\|both>` | `flat` | Set the [EVTX record shape](../../guide/input-formats.md#choose-a-record-shape) for both `--event` and `--baseline`. Use `nested` to draft with `Event.*` paths or `both` to expose both sets of field names. {{ added "unreleased" }} |
 | `--groups <@PATH>` | unset | Grouped, timed exemplars from one envelope NDJSON file or a directory containing one NDJSON file per group. {{ added "0.22.0" }} |
 | `--negative <@PATH>` | unset | Grouped examples that the drafted correlation must not match. Requires `--groups`. {{ added "0.22.0" }} |
 | `--group-by <FIELD>` | inferred | Correlation entity field. Repeatable for an explicit composite key. |
@@ -88,7 +89,8 @@ The stderr report shows each field's stability class, chosen modifier, and basel
 ### Draft straight from a Windows event log
 
 ```bash
-rsigma rule draft -e @security.evtx --exclude-field 'Event.System.Computer'
+rsigma rule draft -e @security.evtx --exclude-field Computer
+rsigma rule draft -e @security.evtx --evtx-shape nested --exclude-field Event.System.Computer
 ```
 
 Requires a build with the `evtx` feature (the prebuilt binaries include it).
@@ -135,7 +137,7 @@ The window is the maximum positive first-to-last retained-slot span multiplied b
 
 Without `--group-by`, exactly one field must be present and stable within every positive group and distinct across groups. Zero or multiple candidates return an ambiguity error. Composite keys always require repeated `--group-by`.
 
-Each group is verified in a fresh correlation engine. Positive groups must fire only after all slots are consumed, and negative groups must never fire. The correlation document embeds a median-span positive group under `rsigma.exemplars`, so `rule test` replays the draft directly. The emitted collection must also parse back as exactly the planned slot rules and correlation, with the embedded events unchanged; an event key too long for a plain YAML key is written in the explicit `? key` form. {{ added "unreleased" }}
+Each group is verified in a fresh correlation engine. Positive groups must fire only after all slots are consumed, and negative groups must never fire. The correlation document embeds a median-span positive group under `rsigma.exemplars`, so `rule test` replays the draft directly. The emitted collection must also parse back as exactly the planned slot rules and correlation, with the embedded events unchanged; an event key too long for a plain YAML key is written in the explicit `? key` form. {{ added "0.29.0" }}
 
 ## Draft from a STIX indicator
 

@@ -14,7 +14,7 @@ use super::schema::{
 
 pub(crate) const CONFIG_VERSION: u32 = 1;
 pub(crate) const LOG_FORMAT: &str = "text";
-pub(crate) const API_ADDR: &str = "0.0.0.0:9090";
+pub(crate) const API_ADDR: &str = "127.0.0.1:9090";
 pub(crate) const INPUT_SOURCE: &str = "stdin";
 pub(crate) const STDIN_MODE: &str = "batch";
 pub(crate) const INPUT_FORMAT: &str = "auto";
@@ -42,6 +42,8 @@ pub(crate) const MAX_ABSENCE_ENTRIES: usize = 100_000;
 pub(crate) const MAX_FUTURE_SKEW: &str = "5m";
 pub(crate) const TIMESTAMP_FALLBACK: &str = "wallclock";
 pub(crate) const STATE_SAVE_INTERVAL: u64 = 30;
+/// How long saved indicators of a removed watchlist stay in the archive.
+pub(crate) const WATCHLIST_ARCHIVE_MAX_AGE: &str = "90d";
 pub(crate) const OBSERVE_FIELDS_MAX_KEYS: usize = 10_000;
 /// Live event-tap defaults (`daemon.tap.*`). The tap is opt-in: it exfiltrates
 /// raw event traffic, so it ships disabled and is enabled with
@@ -116,6 +118,11 @@ pub(crate) const RUNTIME_PLACEHOLDERS: &str = "warn";
 /// feature to avoid a dead-code warning in builds without it.
 #[cfg(feature = "daemon-tls")]
 pub(crate) const TLS_MIN_VERSION: &str = "1.3";
+/// Default TLS key exchange policy for the daemon and MCP listeners. Only
+/// consumed by the `--tls-kx-policy` flags, so it is gated on the same
+/// `daemon-tls` feature to avoid a dead-code warning in builds without it.
+#[cfg(feature = "daemon-tls")]
+pub(crate) const TLS_KX_POLICY: &str = "prefer-pq";
 /// Default TLS handshake deadline for the daemon API listener.
 #[cfg(feature = "daemon-tls")]
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: &str = "10s";
@@ -155,6 +162,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             log_format: Some(LOG_FORMAT.to_string()),
             color: None,
             output_format: None,
+            tls_client_kx_policy: None,
             allow_project_overwrite: None,
         }),
         daemon: Some(DaemonPartial {
@@ -167,6 +175,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             stix_store_allow_custom: false,
             alert_pipeline: None,
             risk: None,
+            stall_after: None,
             api: Some(ApiPartial {
                 addr: Some(API_ADDR.to_string()),
                 tls: None,
@@ -217,10 +226,16 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
                 timestamp_fallback: Some(TIMESTAMP_FALLBACK.to_string()),
                 emit_detections: Some(false),
                 no_detections: None,
+                absence_max_lag: Some("0s".to_string()),
+                absence_retract: None,
+                reorder_window: Some("0s".to_string()),
+                max_reorder_events: Some(100_000),
+                maintenance: None,
             }),
             state: Some(StatePartial {
                 db: None,
                 save_interval: Some(STATE_SAVE_INTERVAL),
+                watchlist_archive_max_age: Some(WATCHLIST_ARCHIVE_MAX_AGE.to_string()),
             }),
             engine: Some(EnginePartial {
                 bloom_prefilter: Some(false),
@@ -291,10 +306,14 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
             rules: None,
             pipelines: Some(Vec::new()),
             input_format: Some(INPUT_FORMAT.to_string()),
+            evtx_shape: Some(Default::default()),
+            timestamp_fields: None,
+            timestamp_fallback: Some(TIMESTAMP_FALLBACK.to_string()),
             syslog_tz: Some(SYSLOG_TZ.to_string()),
             syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
             output: None,
             fail_on_detection: Some(false),
+            strict_rules: Some(false),
             runtime_placeholders: Some(RUNTIME_PLACEHOLDERS.to_string()),
             runtime_placeholder_budget: Some(
                 rsigma_eval::matcher::DEFAULT_RUNTIME_PLACEHOLDER_BUDGET,
